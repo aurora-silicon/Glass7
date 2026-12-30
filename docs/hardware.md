@@ -175,6 +175,16 @@ emulator has no Apple controller, so it cannot verify the bridge. The
 J516c firmware registers the callback and still proxies COM1 to the boot
 CPU. The cause of the hardware disconnects remains open.
 
+On a later J516c run of Glass7 `4b0339fdaa7d`, USB stayed connected through
+shutdown. The last heartbeat showed both CPUs running at 85 s and 800×600.
+Aura first observed both fans above 1,000 RPM 9.50 s into the automatic
+spin-up interval and deferred control for one poll. The next poll came at
+10.56 s, past the 10 s deadline. Aura disarmed boost and the monitor stopped
+the guest. The worker parked, the SMC acknowledged close and Aura verified
+fan release. Replaying `receipt.py` with `--require-smp-jit --require-display`
+confirmed dual translation but failed the desktop, bridge and display checks.
+This stop does not explain the earlier USB disconnect at Welcome.
+
 ### Offline AGX checks
 
 The first render build stopped in UEFI PrePi before CSM, GPU or disk startup.
