@@ -1,0 +1,165 @@
+# J516c test record
+
+Windows 8.0 was part of the original bring-up. Results for that edition below are historical. Current qualification covers Vista SP2, 7 SP1 and 8.1 Update x64.
+
+The test machine was a MacBook Pro with M3 Max, model Mac15,9, board 0x46, chip 0x6031. For the original tests, Aura and Mu ran from RAM with one translated x86-64 processor and 2 GiB assigned to Windows. All five ANS storage switches were off. The input device firmware came from the local machine support files. No guest disk upload was enabled.
+
+## Windows PE
+
+| x64 edition | User mode | Live SMC and trackpad block | Onboard Wi-Fi and DHCP | Firmware sessions |
+| --- | --- | --- | --- | --- |
+| Vista SP2 | Passed | Passed | Passed | 1 |
+| Windows 7 SP1 | Passed | Passed | Passed | 1 |
+| Windows 8 | Passed | Passed | Passed | 1 |
+| Windows 8.1 Update | Passed | Passed | Passed | 1 |
+
+The test-signed G7.SYS driver read changing SMC sequence numbers, valid charge, temperature and both fan channels. It returned a valid firmware trackpad record. These checks do not exercise the physical keyboard or gestures. The firmware released manual fan control on runs that used it. Each session ended with the power-close acknowledgment.
+
+The firmware selected the approved network on the built-in radio before the guest started. Windows used its inbox driver for the firmware's Ethernet interface. The firmware matched a DHCP acknowledgment and observed a Windows packet using the leased address. It blocked that packet as intended. General network access, interactive network selection and the optional G7NET PCnet driver have separate acceptance criteria.
+
+The standalone storage test booted a 24 GiB disposable disk, read its final sector, tested a write across the 4 GiB boundary and verified its neighbor. The original image hash was unchanged. The [lab guide](j516c.md) describes the procedure and separate desktop checks.
+
+## Revisions and artifacts
+
+The host compatibility check resolved 295 named imports across eight x64 binaries against each of the four installation images. A Windows PE pass on this board does not establish installed-desktop, GPU acceleration or other Mac support.
+
+Mu base `f7f88f02b73211e4451894990981be99b3d84dab`. The following prefixes identify private SHA-256 receipts. Keep the raw inputs, firmware and guest logs outside Git.
+
+| Target | Check | Firmware | Boot image | Serial capture |
+| --- | --- | --- | --- | --- |
+| COW | disk | `71533111a76cb20e` | `31326ba95c9b75d5` | `a2050b44a390e70f` |
+| Vista SP2 | PE + driver + DHCP | `29c1eff4c1c54d9e` | `8f8b0c4053b5e3ee` | `fcdc1199c1f61760` |
+| Windows 7 SP1 | PE + driver + DHCP | `29c1eff4c1c54d9e` | `65eec5255b09082a` | `466582bcf10c728c` |
+| Windows 8 | PE + driver + DHCP | `29c1eff4c1c54d9e` | `5aa2a996efe1e429` | `1f800200321ddde5` |
+| Windows 8.1 Update | PE + driver + DHCP | `29c1eff4c1c54d9e` | `496e46c1b1209ad8` | `3f6518109c9073c7` |
+
+## Additional device runs
+
+On Vista SP2 and Windows 7 SP1, a second Windows PE image loaded the test-signed Glass7 NDIS 6.0 miniport on the PCnet interface. G7NETBIND checked the started device, its driver service, link and usable lease. The firmware independently confirmed DHCP and use of the assigned address. The onboard radio still handles association through firmware.
+
+On Vista SP2, Windows 7 SP1, Windows 8 and Windows 8.1 Update, a separate offline test booted a disposable installed system. The desktop probe required an x64 shell outside MiniNT and a matching OS build. The signed bridge returned changing SMC samples and a trackpad record. These four baseline runs had no wireless profile. The disks were provisioned offline on a host, then cold-booted on the J516c. The last observed firmware display modes were 800×600 on Vista and 7 and 1024×768 on 8 and 8.1.
+
+The optional PCnet tests for Windows 8 and 8.1 both stopped with a guest SError before a confirmed miniport lease. The hypervisor recorded CPU exit and fan release. The normal power-close acknowledgment was absent. Neither run counts as a pass. An offline Vista desktop test also stopped with a guest SError, so the incident is not isolated to PCnet. The root cause is unresolved. Use the inbox Ethernet path for PE networking on Windows 8 and 8.1.
+
+| Target | Check | Firmware | Boot image | Serial capture |
+| --- | --- | --- | --- | --- |
+| Vista SP2 | PE + G7NET + DHCP | `426c0160842fc7d5` | `034dab6553d7c837` | `f6663828ece839b5` |
+| Windows 7 SP1 | PE + G7NET + DHCP | `426c0160842fc7d5` | `0862e2eab1c36d99` | `1a5d08a98a0f7462` |
+| Vista SP2 | Installed desktop + driver | `731d7269159a4fc4` | `d256b986334a67e0` | `7d7bdff7810368b9` |
+| Windows 7 SP1 | Installed desktop + driver | `731d7269159a4fc4` | `b5706b7bdd39cf75` | `bd6778ae465d1706` |
+| Windows 8 | Installed desktop + driver | `731d7269159a4fc4` | `6aca6569cc4a75f1` | `2f878b0d62ffe3dc` |
+| Windows 8.1 Update | Installed desktop + driver | `731d7269159a4fc4` | `b9ce73613ec31c6d` | `b444c0efdc838238` |
+| Windows 8 | PE + G7NET stopped with SError | `426c0160842fc7d5` | `ff105ac085a5877b` | `1c15c24dc81d371f` |
+| Windows 8.1 Update | PE + G7NET stopped with SError | `426c0160842fc7d5` | `7545330d736ae258` | `e79afa52ac8c76d8` |
+| Vista SP2 | Offline desktop stopped with SError | `731d7269159a4fc4` | `d256b986334a67e0` | `f654185eebefb55e` |
+
+## Driver signing and power timing
+
+On the original Vista SP2 and 7 SP1 installed images, the first test certificate produced service error 577 in the offline guest. The [legacy test-signing option](../tools/sign/) reproduces the digest choices used for the passing disposable copies. Test signing was confined to the guests. A separate Windows 7 hardware attempt stopped when the firmware disarmed fan boost. The guard recorded a clean SMC close. The same disk later passed. Both this Windows 7 stop and the Windows 8.1 stop below occurred during fan spin-up. Aura logged both fan modes as automatic and an ownership mask of zero. It verified release on exit. The specific reason for disarming boost remains open.
+
+During cold disk reads, the translated PC clock can pause while USB transfers continue. The SMC poll interval now follows the physical counter, with a check during sustained reads. The guest clock and cooling thresholds are unchanged. On the same Windows 7 image, the old build emitted two power samples between the 5 s and 10 s guest markers. The updated build emitted 30. These markers measure guest time. The largest gap seen by the host guard in the early part of this retest was 2.544 s at roughly 0.5 s polling resolution. This is a single boot observation, not a timing guarantee.
+
+| Target | Check | Firmware | Boot image | Serial capture |
+| --- | --- | --- | --- | --- |
+| Windows 7 SP1 | Offline desktop and power timing | `ff1c65491d840057` | `b5706b7bdd39cf75` | `278d51dbb6d45064` |
+
+## Installed desktops with the onboard radio
+
+These boots used the built-in BCM4388. Firmware scanned for the saved profile and associated before starting Windows. Windows saw an Ethernet device and used its inbox driver. A pass required the desktop shell, live SMC and trackpad checks, DHCP acknowledgment and a Windows frame using the leased source in one session. The firmware dropped the frame. No general Internet access or interactive picker behavior was tested.
+
+The first Windows 7 boot reached the shell with the driver and radio link up. It was stopped without a DHCP acknowledgment after more than two minutes at the desktop. A second disposable copy added an adapter check and a renewal command after the desktop probe. Windows used the lease before the probe reported the desktop, so the command did not cause that lease. The reason for the difference remains unknown. A single pass does not establish reliable reconnection.
+
+The first Windows 8.1 network run reached the shell with live driver readings and no DHCP acknowledgment. It was stopped after two guest minutes at the desktop. A second disk had the inbox Ethernet adapter installed in advance on an isolated QEMU hub. On its first boot the guard stopped the session when firmware disarmed fan boost. On the next boot with identical disk and firmware hashes, the guest used its lease before the desktop check and the diagnostic renewal command. Preinstalling the adapter is a tested configuration. The effect of that step in isolation is unknown.
+
+| Target | Check | Firmware | Boot image | Serial capture |
+| --- | --- | --- | --- | --- |
+| Vista SP2 | Installed desktop + driver + DHCP | `0a2450b0b61b06af` | `d256b986334a67e0` | `f960f06a2707b7e6` |
+| Windows 7 SP1 | Installed desktop + driver + DHCP | `0a2450b0b61b06af` | `30a81a7615868338` | `379b2f8e583af99f` |
+| Windows 8 | Installed desktop + driver + DHCP | `0a2450b0b61b06af` | `6aca6569cc4a75f1` | `d06daa9eeb54c434` |
+| Windows 8.1 Update | Installed desktop + driver + DHCP | `0a2450b0b61b06af` | `ec7fb72ea7b3d02d` | `b278adef68f951dc` |
+
+The desktop runs used host-provisioned images. Vista and 7 used the legacy test certificates on disposable copies. The private diagnostic command files differed from the current default offline bundle. The table identifies the exact images tested. The firmware hashes distinguish the offline, radio and power timing builds.
+
+A clean standalone build reproduced all ten guest outputs, including the two PCI probes and the network INF. The NTFS staging tests passed all eight groups, including 52 failure checks. These host checks are separate from the hardware runs.
+
+## Follow-up on the three supported versions
+
+The 2026-12-29 retest used the same J516c. The base revisions were public Mu
+`f7f88f02b73211e4451894990981be99b3d84dab` and Aura
+`04149b730ff4ec393541b5bcbbbebb3ef9db1e79` with the [read-only fault
+diagnostic](../firmware/aura-serror.patch). All five ANS switches remained
+off. The table lists prefixes of the firmware, disposable image and serial
+SHA-256 digests. A repeated image digest identifies an unchanged boot input.
+
+| Target | Test | Result | Firmware | Boot image | Serial |
+| --- | --- | --- | --- | --- | --- |
+| 8.1 Update | PE PCnet before guard | guest SError | `5e736daaa9a2e8e3` | `7545330d736ae258` | `d0555c27262f14f5` |
+| 8.1 Update | offline desktop before guard | guest SError | `32500ed1c6968484` | `82d032308d950d09` | `c96a03a8706e0857` |
+| 7 SP1 | Desktop, built-in radio and DHCP | Pass | `a29dad33bd5c87e4` | `fd75c1543d5c7dc7` | `e5f4e262bb53d2a3` |
+| 8.1 Update | Desktop, built-in radio and DHCP | Pass | `a29dad33bd5c87e4` | `ba8961322390ae31` | `5288f58b98919553` |
+| 8.1 Update | PE, G7NET and DHCP with guard | Pass | `7afc79eec550adb3` | `7545330d736ae258` | `4f97c19dc3972bb2` |
+| 8.1 Update | Offline display with guard at 1280×1024 | Pass | `9b43eec3662db0ca` | `82d032308d950d09` | `e54488d1e8f5d91b` |
+| Vista SP2 | Offline display with guard at 1280×1024 | Pass | `9b43eec3662db0ca` | `51259a1978f476b2` | `723ff57d6e7596b8` |
+| 7 SP1 | Offline display with guard at 1280×1024 | Pass | `af5a0b6ff82f5a80` | `dbd9805604664c0f` | `24909fcdfb59a954` |
+| 7 SP1 | Two translated CPUs | Incomplete | `cdd57dd41b249806` | `dbd9805604664c0f` | `66b47fa6acd680cf` |
+| Synthetic disk | AGX color readback | Pass | `fab8295d3797911a` | `31326ba95c9b75d5` | `0705f904c9c5c5df` |
+| Synthetic disk | AGX depth readback | Pass | `abdb4fc8c8fa9ffb` | `31326ba95c9b75d5` | `707beac1ad8ebec3` |
+
+Both 8.1 failures reported an L2 access fault at the same device aperture.
+One occurred with networking disabled. An existing GCD guard covered another
+region, which prevented the fallback page table walk. The [J516c
+fix](../firmware/j516c-mmio.patch) protects the first mapped device page of
+that unused aperture and restores it on exit. The PE rerun recorded the guard,
+loaded G7NET and verified a lease. These results do not identify the exact
+instruction that initiated the asynchronous fault or explain every older stop.
+
+The installed Windows 7 and 8.1 radio tests used the inbox Ethernet driver,
+a firmware join on the onboard radio and disposable disks. Both reported a
+lease on the first Windows check with zero renewals. The firmware saw DHCPACK
+and blocked subsequent traffic from the leased address. No Internet access,
+interactive network picker, keyboard or physical trackpad test is implied.
+The new polling interval covers fan spin-up during disk I/O. The supervisor
+checks release after the last manual takeover. A single successful run
+does not establish long-term thermal stability.
+
+In disconnected QEMU snapshots, all three guests ran G7WORK with two
+processors and a 4,096-pixel GDI check. G7GFX changed modes, checked five
+window pixels and restored the previous mode at 1920×1080 on Vista and 7
+and 1920×1200 on 8.1. The first 8.1 run failed when the test window used
+scaled coordinates. The rerun used the per-monitor DPI manifest.
+A clean build matched all 12 guest outputs. The three installation image
+export checks resolved all 388 imports per edition.
+
+The preliminary two-CPU Windows 7 test entered the kernel and ran instructions
+on both CPUs. The operator stopped that run before the desktop. The worker
+parked and firmware returned fan control. A separate synthetic disk run
+verified the 24 GiB volatile disk across the 4 GiB boundary.
+
+### Two-CPU Windows 7 retest
+
+The shared-clock build brought up both processors on the J516c. It ran for
+30 minutes with the interpreter, logged 25,160,983,084 instructions on CPU 0
+and 27,980,088,812 on CPU 1, and reached the 800×600 mode. The maximum
+reported temperature was 85.2 °C. The timer expired without a shell report
+or the per-CPU workload, so this run failed desktop qualification. The worker
+parked before SMC close. Fan release and return to the proxy were verified.
+Use the default single-CPU translator for desktop testing.
+
+### Offline AGX checks
+
+The first render build stopped in UEFI PrePi before CSM, GPU or disk startup.
+The DXE code-page allocation failed with a 66,741,120-byte decompressed FVMAIN.
+Allocating the block map with the volatile cache brought that size down to
+65,692,544 bytes. Both new images then passed the disk check, including a
+write and read across the 4 GiB boundary. The cache capacities were unchanged.
+
+The first GPU probes had no radio overlay or join profile, but the Mu wireless
+DART handoff was still compiled in. Those probes are excluded from qualification.
+The two reported AGX runs used `--without wireless` and `--without storage`.
+The pre-guest test booted RTKit, submitted work to the M3 Max GPU, checked
+readback and confirmed GPU power-off before x86 execution. Two 128×128
+color passes covered 32,768 pixels. Three Z32F passes covered 49,152 pixels
+with zero color or depth mismatches. Mesa revision
+`0c1abc0aaa158b7634f426c27fe46c9f6c8dc296` generated the shader bundle.
+The render and depth library digests matched independent clean builds.
+These tests do not exercise a Windows graphics API or prove guest acceleration.

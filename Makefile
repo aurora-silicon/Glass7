@@ -14,3 +14,21 @@ build/g7pnp-x86.exe: tools/g7pnp.c
 build/g7pnp-x64.exe: tools/g7pnp.c
 	mkdir -p build
 	$(CC64) $(FLAGS) -Wl,--entry,entry -o $@ $< $(LIBS)
+
+.PHONY: lab-x64
+lab-x64: build/g7pnp-x64.exe build/x64/G7REPORT.EXE build/x64/G7WORK.EXE
+
+build/x64/G7WORK.EXE: tools/g7work.c
+	mkdir -p build/x64
+	$(CC64) $(FLAGS) -Wl,--entry,entry -o $@ $< -lntdll -luser32 -lgdi32 -lkernel32
+
+build/x64/G7REPORT.EXE: tools/g7report.c include/gxp.h include/gxp_boards.h
+	mkdir -p build/x64
+	$(CC64) $(FLAGS) -Iinclude -Wl,--entry,entry -o $@ $< -lntdll -luser32 -ladvapi32 -lkernel32
+
+# Share a single NT6 payload across disposable Vista through 8.1 guests.
+.PHONY: desktop-x64 drivers-x64 bridge-x64 smc-x64 wifi-x64 graphics-x64 network-x64
+desktop-x64: lab-x64 bridge-x64 smc-x64 wifi-x64 graphics-x64
+drivers-x64: desktop-x64 network-x64
+bridge-x64 smc-x64 wifi-x64 graphics-x64 network-x64:
+	$(MAKE) -C drivers/$(@:-x64=) all

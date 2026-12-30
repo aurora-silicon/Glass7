@@ -1,0 +1,204 @@
+/* SPDX-License-Identifier: MIT
+ * Included once in the opt-in offline J516c Glass7 AuroraCsm host.
+ * Runs a single-shot bounded AGX G15C hardware self-test on the BSP before
+ * x86/x86_64 guest startup, then unconditionally powers the GPU off before
+ * the guest executes or the Stage-1 MMIO guard activates.
+ *
+ * No guest pointer, shader, command, or capability bit crosses to Windows.
+ */
+static EFI_CPU_ARCH_PROTOCOL *G7AgxCpu;
+static BOOLEAN G7AgxRan;
+static BOOLEAN G7AgxAdmitted;
+
+extern int g7_agx_start (const UINT64 *ranges);
+extern void g7_agx_stop (void);
+extern int g7_agx_run_selftest (void);
+
+void g7_agx_log (const char *phase, UINT64 a, UINT64 b, UINT64 c) {
+  DEBUG ((DEBUG_ERROR, "[G7AGX] %a %lx %lx %lx\r\n", phase, a, b, c));
+}
+
+void g7_agx_delay (unsigned us) {
+  MicroSecondDelay (us);
+}
+
+static BOOLEAN G7AgxProp (const char *node, const char *name, UINT64 *v, UINTN bytes) {
+  UINTN size = 0;
+  const VOID *p = dt_get_prop (node, name, &size);
+  if (p == NULL || size != bytes || bytes > sizeof (*v)) return FALSE;
+  *v = 0;
+  CopyMem (v, p, bytes);
+  return TRUE;
+}
+
+/* Verify that EL1 Stage-1 translation resolves identity-mapped to the
+ * advertised physical address with expected attributes. Only an absent
+ * translation (Translation Fault L0..L3, PAR[6:3]==0b0001) may be populated
+ * when allowMissing is TRUE. Never override RO, AF, or aliased mappings. */
+static BOOLEAN G7AgxMapped (UINT64 pa, UINT64 length, BOOLEAN writable, BOOLEAN nc, BOOLEAN allowMissing) {
+  if (!length || ((pa | length) & 4095ULL) || pa + length < pa) return FALSE;
+  for (UINT64 p = pa; p < pa + length; p += 4096ULL) {
+    UINT64 par;
+    if (writable)
+      __asm__ volatile ("at s1e1w, %1\n\tisb\n\tmrs %0, par_el1" : "=r"(par) : "r"(p) : "memory");
+    else
+      __asm__ volatile ("at s1e1r, %1\n\tisb\n\tmrs %0, par_el1" : "=r"(par) : "r"(p) : "memory");
+    if (allowMissing && (par & 1ULL) && ((par >> 3) & 15ULL) == 1ULL) continue;
+    if ((par & 1ULL) || (par & 0x0000fffffffff000ULL) != p || (nc && (par >> 56) != 0x44ULL)) {
+      g7_agx_log ("mapping-failed", p, par, nc ? 1ULL : 0ULL);
+      return FALSE;
+    }
+    if (allowMissing && writable && (par >> 56) == 0xffULL)
+      WriteBackInvalidateDataCacheRange ((VOID *)(UINTN)p, 4096);
+  }
+  return TRUE;
+}
+
+int g7_agx_overlap (void *unused, UINT64 base, UINT64 size) {
+  UINTN bytes = 0, key = 0, stride = 0;
+  UINT32 version = 0;
+  EFI_MEMORY_DESCRIPTOR *map;
+  int conflict = 1;
+  (void)unused;
+  if (gBS->GetMemoryMap (&bytes, NULL, &key, &stride, &version) != EFI_BUFFER_TOO_SMALL ||
+      stride < sizeof (EFI_MEMORY_DESCRIPTOR) || bytes > 0x400000) return 1;
+  bytes += 8 * stride;
+  map = AllocatePool (bytes);
+  if (map == NULL) return 1;
+  if (!EFI_ERROR (gBS->GetMemoryMap (&bytes, map, &key, &stride, &version)) && stride && bytes % stride == 0) {
+    conflict = 0;
+    for (UINTN offset = 0; offset < bytes; offset += stride) {
+      EFI_MEMORY_DESCRIPTOR *m = (EFI_MEMORY_DESCRIPTOR *)((UINT8 *)map + offset);
+      if (base < m->PhysicalStart + (m->NumberOfPages << EFI_PAGE_SHIFT) &&
+          m->PhysicalStart < base + size && m->Type != EfiReservedMemoryType &&
+          m->Type != EfiMemoryMappedIO) {
+        g7_agx_log ("ram-overlap", base, size, m->Type);
+        conflict = 1;
+        break;
+      }
+    }
+  }
+  FreePool (map);
+  return conflict;
+}
+
+int g7_agx_map (UINT64 base, UINT64 bytes, unsigned access) {
+  if (!G7AgxCpu || !G7AgxMapped (base, bytes, access != 0, FALSE, access == 0 || access == 2)) return -1;
+  if (access == 1) return 0;
+  /* Map firmware text RO and carveouts/DMA WC+XP. Never access __DATA. */
+  UINT64 attrs = EFI_MEMORY_WC | EFI_MEMORY_XP | (access == 0 ? EFI_MEMORY_RO : 0ULL);
+  EFI_STATUS st = G7AgxCpu->SetMemoryAttributes (G7AgxCpu, base, bytes, attrs);
+  if (EFI_ERROR (st) || !G7AgxMapped (base, bytes, access != 0, TRUE, FALSE)) {
+    g7_agx_log ("wc-failed", base, bytes, (UINT64)st);
+    return -1;
+  }
+  if (access != 0) InvalidateDataCacheRange ((VOID *)(UINTN)base, bytes);
+  return 0;
+}
+
+UINT64 g7_agx_reserve (UINT64 bytes, UINT64 cached) {
+  if (!bytes || ((bytes | cached) & 0x3fffULL) || bytes > (2048ULL << 20) || cached >= bytes) return 0;
+  VOID *pool = AllocateAlignedReservedPages (EFI_SIZE_TO_PAGES (bytes), 0x4000);
+  if (pool == NULL) return 0;
+  UINT64 pa = (UINTN)pool;
+  if ((pa & 0x3fffULL) || pa < (1ULL << 40) || pa > (1ULL << 42) - bytes) return 0;
+  ZeroMem (pool, bytes);
+  /* Keep CPU-only host state in the cached tail, outside the Normal-NC DMA arena. */
+  bytes -= cached;
+  WriteBackInvalidateDataCacheRange (pool, bytes);
+  if (g7_agx_map (pa, bytes, 3)) return 0;
+  return pa;
+}
+
+static VOID G7AgxSelfTest (UEFI_CSM_HOST_CTX *H) {
+  UINT64 r[21] = {0};
+  struct { UINT64 phys, virt, remap; UINT32 size, flags; } seg;
+  UINTN len = 0;
+  const VOID *segments;
+  dt_node_t *sgx, *asc;
+  BOOLEAN hasDisposableHdd;
+  BOOLEAN hasDisposableIso;
+
+  if (G7AgxRan) return;
+  G7AgxRan = TRUE;
+
+  g7_agx_log ("mode", (UINT64)G7_AGX_MODE_ID, 0, 0);
+
+  /* Strict disposable single-CPU offline NT6 boot gate:
+   * accept ONLY 1 vCPU, no USB/physical disk, offline (no NIC/SNP), active
+   * Aura HvXfer, and either Glass7's volatile RAM-backed glass7.hdd or
+   * read-only HvXfer glass7.iso. */
+  hasDisposableHdd = (H != NULL && H->RamDiskHdd != NULL && H->Iso.Kind == ISO_SRC_NONE);
+  hasDisposableIso = (H != NULL && H->Iso.Kind == ISO_SRC_HV_XFER && H->Iso.SizeBytes != 0ULL);
+  if (H == NULL || H->NumVcpus != 1u || H->UsbHddBlk != NULL ||
+      H->AuraXferBase == 0ULL || H->CsmNicEnable || H->HostSnpReady ||
+      (!hasDisposableHdd && !hasDisposableIso) ||
+      EFI_ERROR (gBS->LocateProtocol (&gEfiCpuArchProtocolGuid, NULL, (VOID **)&G7AgxCpu)) ||
+      !G7AgxCpu) {
+    g7_agx_log ("profile-refused",
+                H ? (UINT64)H->NumVcpus : 0ULL,
+                (hasDisposableHdd ? 1ULL : 0ULL) | (hasDisposableIso ? 2ULL : 0ULL),
+                H ? (UINT64)H->Iso.Kind : 0ULL);
+    return;
+  }
+
+  sgx = dt_get ("/arm-io/sgx");
+  asc = dt_get ("/arm-io/gfx-asc");
+  if (!sgx || !asc || !G7AgxProp ("/chosen", "chip-id", r, 4) ||
+      !G7AgxProp ("/chosen", "board-id", r + 1, 4) ||
+      r[0] != 0x6031ULL || r[1] != 0x46ULL ||
+      dt_node_reg (sgx, 0, r + 2, r + 3) ||
+      dt_node_reg (asc, 0, r + 4, r + 5)) {
+    g7_agx_log ("identity-refused", r[0], r[1], 0);
+    return;
+  }
+
+  /* Pinned T6031 G15C RTKit firmware identities (v27.2 / 26B123 and v27.3 / 26C60). */
+  static CONST CHAR8 Uuids[][37] = {
+    "87E2E970-B383-304E-BE0A-9D6888A8379B", "72FEEEBD-EBEE-3556-99FE-9CF5922235F2",
+    "8F3FAA9A-E9D9-3C62-A89C-017299736C0E", "EB1A4C78-9AB9-36E9-93E7-E43A4A324BC1"
+  };
+  const VOID *uuid = dt_get_prop ("/arm-io/gfx-asc/iop-gfx-nub0", "uuid", &len);
+  if (uuid && len == sizeof (Uuids[0])) {
+    for (UINTN i = 0; i < ARRAY_SIZE (Uuids); ++i)
+      if (CompareMem (uuid, Uuids[i], len) == 0) r[20] = i < 2 ? 41ULL : 60ULL;
+  }
+  if (!r[20]) {
+    g7_agx_log ("unsupported-image", 0, 0, 0);
+    return;
+  }
+
+  if (r[3] > 0x2000000ULL) r[3] = 0x2000000ULL;
+  if (r[5] > 0ULL && r[5] <= 0x6c000ULL) r[5] = (r[5] + 0x3fffULL) & ~0x3fffULL;
+  g7_agx_log ("windows", r[2], r[4], r[5]);
+
+#define G7_AGX_REGION(i, prefix) do { \
+  if (!G7AgxProp ("/arm-io/sgx", prefix "-base", &r[6 + (i) * 2], 8) || \
+      !G7AgxProp ("/arm-io/sgx", prefix "-size", &r[7 + (i) * 2], 8)) { \
+    g7_agx_log ("adt-refused", (UINT64)(i), 0, 0); return; } \
+  } while (0)
+  G7_AGX_REGION (0, "gfx-handoff");
+  G7_AGX_REGION (1, "gpu-region");
+  G7_AGX_REGION (2, "gfx-shared-region");
+  G7_AGX_REGION (3, "gfx-shared-l2-region");
+  G7_AGX_REGION (5, "gfx-data");
+  G7_AGX_REGION (6, "gfx-data-shared-ro");
+#undef G7_AGX_REGION
+
+  segments = dt_get_prop ("/arm-io/gfx-asc", "segment-ranges", &len);
+  if (!segments || len < sizeof (seg)) {
+    g7_agx_log ("segments-refused", (UINT64)len, 0, 0);
+    return;
+  }
+  CopyMem (&seg, segments, sizeof (seg));
+  r[14] = seg.phys;
+  r[15] = seg.size;
+
+  G7AgxAdmitted = (g7_agx_start (r) == 0);
+  g7_agx_log ("admitted", G7AgxAdmitted ? 1ULL : 0ULL, r[20], 0);
+  if (G7AgxAdmitted) {
+    int rc = g7_agx_run_selftest ();
+    g7_agx_stop ();
+    g7_agx_log ("selftest-done", (UINT64)G7_AGX_MODE_ID, rc == 0 ? 1ULL : 0ULL, (UINT64)(UINT32)rc);
+  }
+}

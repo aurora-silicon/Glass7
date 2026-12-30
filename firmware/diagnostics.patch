@@ -1,0 +1,25 @@
+--- a/AuroraCsmCpu.c
++++ b/AuroraCsmCpu.c
+@@ -1726,6 +1726,22 @@
+ 
+     case 0xA2: {  // CPUID
+       CSM_U32 Eax, Ebx, Ecx, Edx;
++      // Test guests can report one of three fixed build IDs before serial.sys
++      // binds. Never dereference guest pointers or print arbitrary guest values.
++      if (Is64 && Cpu->Cpl == 3u) {
++        CSM_U32 Leaf = (CSM_U32)Cpu->Regs[X86_RAX];
++        CSM_U32 Build = (CSM_U32)Cpu->Regs[X86_RCX];
++        if (Build == 6002 || Build == 7601 || Build == 9600) {
++          if (Leaf == 0x4f473750u)
++            CsmLogMsg (M, "[G7] WinPE x64 user mode build=%u\n", Build);
++          if (Leaf == 0x4f473744u)
++            CsmLogMsg (M, "[G7] Desktop x64 shell build=%u\n", Build);
++          if (Leaf == 0x4f473753u)
++            CsmLogMsg (M, "[G7] Live SMC x64 build=%u\n", Build);
++          if (Leaf == 0x4f473754u)
++            CsmLogMsg (M, "[G7] Trackpad block x64 build=%u\n", Build);
++        }
++      }
+       CsmCpuid(M, (CSM_U32)Cpu->Regs[X86_RAX], (CSM_U32)Cpu->Regs[X86_RCX], &Eax, &Ebx, &Ecx, &Edx);
+       Cpu->Regs[X86_RAX] = Eax;
+       Cpu->Regs[X86_RBX] = Ebx;

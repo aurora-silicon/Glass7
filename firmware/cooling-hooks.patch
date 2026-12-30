@@ -1,0 +1,39 @@
+--- a/AuroraCsmUefiHost.c
++++ b/AuroraCsmUefiHost.c
+@@ -1965,6 +1965,9 @@
+   MmioWrite32 (D+AURORA_XFER_REG_CMD, AURORA_XFER_CMD_CLOSE);
+   return MmioRead32 (D+AURORA_XFER_REG_STATUS) == 0;
+ }
++STATIC CONST BOOLEAN G9Pci = FALSE;
++STATIC BOOLEAN G9Private = TRUE;
++STATIC VOID G9Shutdown (VOID) {}
+ STATIC BOOLEAN TempSave (UEFI_CSM_HOST_CTX *H) {
+   STATIC UINT32 Seq;
+   CHAR8 Name[48];
+@@ -3174,6 +3177,7 @@
+   if (!CsmMachineInit (M, &Ops, (CSM_U8 *)(UINTN)RamAddr, RamBytes,
+                        (CSM_U8 *)(UINTN)VramAddr, (CSM_U8 *)(UINTN)ScratchAddr,
+                        ScratchBytes, BootMode, WantTso, FALSE)) {
++    G9Shutdown();
+     DEBUG ((DEBUG_ERROR, "[CSM] ERROR: CsmMachineInit failed for %a\r\n", H->Iso.Label));
+     AuroraMtpHwYieldToConIn (&H->Mtp);
+     return EFI_LOAD_ERROR;
+@@ -3396,8 +3400,9 @@
+ #endif
+ 
+     ExitReason = CsmMachineRun (M);
++    if(ExitReason != CSM_EXIT_REBOOT)G9Shutdown();
+     if (ExitReason == CSM_EXIT_REBOOT || ExitReason == CSM_EXIT_SHUTDOWN) {
+-      if (!TempSave (H)) {
++      if (!G9Private && !TempSave (H)) {
+         DEBUG ((DEBUG_ERROR,"[TEMP] Snapshot failure; keeping RAM disk powered\r\n"));
+         for (;;) CpuPause ();
+       }
+@@ -3458,6 +3463,7 @@
+     Ops.BootDeviceOrder = AURORA_CSM_BOOT_HDD_FIRST;
+     goto RestartGuest;
+   }
++  if(G9Pci)G9Shutdown();
+   if (H->MtpReady) {
+     AuroraMtpHwYieldToConIn (&H->Mtp);
+   }

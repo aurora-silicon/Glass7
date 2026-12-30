@@ -22,3 +22,12 @@
 *.key
 .env*
 .DS_Store
+__pycache__/
+*.pyc
+*.pfx
+*.p12
+*.pem
+*.cer
+*.cat
+*.wim
+*.esd

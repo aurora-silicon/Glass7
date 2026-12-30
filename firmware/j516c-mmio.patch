@@ -1,0 +1,45 @@
+--- a/AuroraCsmUefiHost.c
++++ b/AuroraCsmUefiHost.c
+@@ -3488,6 +3488,42 @@
+       // walk live Stage-1 TTBR0_EL1 Device mappings directly and guard unused high
+       // GPU/PCIe/media MMIO windows (>= 0x400000000, or >= 0x4C0000000 when a USB
+       // BlockIo HDD is active) while preserving all active boot/input/Xfer/SNP MMIO.
++      // A successful GCD guard elsewhere skips the fallback below. On J516c
++      // the unused first device page at 16 GiB can then stay accessible
++      // (L2C access fault during WinPE). Never probe the aperture by reading it.
++      // Restrict this to the live board, a device mapping with AF set, and
++      // a volatile boot. Keep the ordinary guard/restore list and capacity.
++      if (GuardedCount > 0u && GuardedCount < 32u && H->UsbHddBlk == NULL) {
++        CONST UINT64  Start = 0x400000000ULL;
++        CONST UINT64  Size  = 0x4000ULL;
++        UINT32        Chip, Board;
++        if (GxpReadChosenU32 ("chip-id", &Chip) && Chip == GXP_J516C_CHIP_ID &&
++            GxpReadChosenU32 ("board-id", &Board) && Board == GXP_J516C_BOARD_ID &&
++            H->Iso.XferBase - Start >= Size && H->AuraXferBase - Start >= Size &&
++            G7Source.XferBase - Start >= Size &&
++            (!H->MtpReady || (H->Mtp.IrqBase - Start >= Size &&
++                              H->Mtp.CfgBase - Start >= Size &&
++                              H->Mtp.DataBase - Start >= Size))) {
++          UEFI_TTBR0_DEV_RANGE  Ranges[32];
++          UINT32                Count = UefiCollectTtbr0DeviceRanges (Ranges, 32u);
++          for (UINT32 d = 0; d < Count; d++) {
++            if (Ranges[d].Base > Start || Ranges[d].Length < Size ||
++                Start - Ranges[d].Base > Ranges[d].Length - Size) {
++              continue;
++            }
++            if (!EFI_ERROR (CpuArch->SetMemoryAttributes (
++                                       CpuArch, Start, Size,
++                                       EFI_MEMORY_UC | EFI_MEMORY_RP | EFI_MEMORY_XP))) {
++              Guarded[GuardedCount].Base     = Start;
++              Guarded[GuardedCount].Length   = Size;
++              Guarded[GuardedCount].OrigAttr = EFI_MEMORY_UC | EFI_MEMORY_XP;
++              GuardedCount++;
++              DEBUG ((DEBUG_ERROR, "[G7] J516c aperture guarded\r\n"));
++            }
++            break;
++          }
++        }
++      }
+       if (GuardedCount == 0u) {
+         UEFI_TTBR0_DEV_RANGE  DevRanges[32];
+         UINT32                DevCount = UefiCollectTtbr0DeviceRanges (DevRanges, 32u);

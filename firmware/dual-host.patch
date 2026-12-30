@@ -1,0 +1,58 @@
+--- a/AuroraCsmUefiHost.c
++++ b/AuroraCsmUefiHost.c
+@@ -240,7 +240,7 @@
+ 
+   // Live presentation & serial telemetry
+   UINT64                             TimerFreq;
+-  BOOLEAN                            UseCntvct;
++  BOOLEAN                            UseCntpct;
+   UINT32                             LastPresentW;
+   UINT32                             LastPresentH;
+   UINT32                             PresentCount;
+@@ -256,12 +256,11 @@
+   )
+ {
+ #if defined(__aarch64__) || defined(_M_ARM64)
+-  // Prefer untrapped CNTVCT_EL0 when live so UefiNowNs (PM_TMR/HPET/PIT/RTC/WRMSR TSC)
+-  // stays locked to the exact same virtual-counter epoch as inline JIT RDTSC even when
+-  // Aura EL2 advances CNTVOFF_EL2 for stolen_time during HvXfer USB block streaming.
+-  if (H != NULL && H->UseCntvct) {
++  // Both interpreter CPUs must see one clock. A USB transfer on the
++  // boot CPU may adjust its virtual counter offset independently.
++  if (H != NULL && H->UseCntpct) {
+     UINT64  Vct = 0ULL;
+-    __asm__ volatile ("mrs %0, cntvct_el0" : "=r"(Vct));
++    __asm__ volatile ("mrs %0, cntpct_el0" : "=r"(Vct));
+     if (H->TimerFreq == 24000000ULL) {
+       return (Vct / 3ULL) * 125ULL + ((Vct % 3ULL) * 125ULL) / 3ULL;
+     }
+@@ -3061,12 +3060,18 @@
+ #if defined(__aarch64__) || defined(_M_ARM64)
+   {
+     UINT64  V0 = 0ULL, V1 = 0ULL;
+-    __asm__ volatile ("mrs %0, cntvct_el0" : "=r"(V0));
++    __asm__ volatile ("mrs %0, cntpct_el0" : "=r"(V0));
+     if (gBS != NULL) {
+       gBS->Stall (5);
+     }
+-    __asm__ volatile ("mrs %0, cntvct_el0" : "=r"(V1));
+-    H->UseCntvct = (V1 > V0);
++    __asm__ volatile ("mrs %0, cntpct_el0" : "=r"(V1));
++    H->UseCntpct = (V1 > V0);
++    if (!H->UseCntpct) {
++      FreePool (M);
++      FreePool (H);
++      return EFI_UNSUPPORTED;
++    }
++    DEBUG ((DEBUG_ERROR, "[G7] shared physical clock=1\r\n"));
+   }
+ #endif
+   UefiInitWallClockBase (H);
+@@ -3687,6 +3692,7 @@
+           gRT->ResetSystem (EfiResetShutdown, EFI_DEVICE_ERROR, 0, NULL);
+           CpuDeadLoop ();
+         }
++        CsmWakeEvent ();
+         gBS->Stall (50);
+       }
+       DEBUG ((DEBUG_ERROR, "[GXPSMP] parked=%u\r\n", V));
