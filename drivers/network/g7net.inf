@@ -1,0 +1,62 @@
+; Glass7 NDIS 6.0 Ethernet Miniport INF for Windows Vista / 7 / 8.1 x64 (NT 6.0 - 6.3 AMD64)
+; Hardware: AuroraCsm AMD PCnet-PCI (PCI\VEN_1022&DEV_2000) backing the Apple built-in Wi-Fi data path
+; Matches strictly explicit AuroraCsm PCnet PCI IDs; never matches PCI\CC_0200 or Intel 8086:100E.
+
+[Version]
+Signature   = "$Windows NT$"
+Class       = Net
+ClassGUID   = {4d36e972-e325-11ce-bfc1-08002be10318}
+Provider    = %Aurora%
+DriverVer   = 12/29/2026,1.0.0.0
+
+[DestinationDirs]
+DefaultDestDir  = 12
+G7Net.CopyFiles = 12
+
+[SourceDisksNames]
+1 = %DiskName%,,,
+
+[SourceDisksFiles]
+g7net.sys = 1
+
+; NTamd64.6.0 targets Windows Vista (6.0), Windows 7 (6.1), and Windows 8.1 (6.3) x64.
+[Manufacturer]
+%Aurora% = Aurora.Mfg, NTamd64.6.0
+
+[Aurora.Mfg.NTamd64.6.0]
+%G7Net.PcnetDesc% = G7Net.ndi, PCI\VEN_1022&DEV_2000&SUBSYS_20001022&REV_02
+%G7Net.PcnetDesc% = G7Net.ndi, PCI\VEN_1022&DEV_2000
+
+[G7Net.ndi.NTamd64]
+Characteristics    = 0x84               ; NCF_PHYSICAL | NCF_HAS_UI
+BusType            = 5                  ; PCI
+*IfType            = 6                  ; IF_TYPE_ETHERNET_CSMACD
+*MediaType         = 0                  ; NdisMedium802_3
+*PhysicalMediaType = 14                 ; NdisPhysicalMedium802_3
+AddReg             = G7Net.Reg
+CopyFiles          = G7Net.CopyFiles
+
+[G7Net.ndi.NTamd64.Services]
+AddService = g7net, 0x00000002, G7Net.Service
+
+[G7Net.Reg]
+HKR, Ndi,            Service,    0, "g7net"
+HKR, Ndi\Interfaces, UpperRange, 0, "ndis5"
+HKR, Ndi\Interfaces, LowerRange, 0, "ethernet"
+
+[G7Net.CopyFiles]
+g7net.sys,,,2
+
+[G7Net.Service]
+DisplayName    = %G7Net.ServiceDesc%
+ServiceType    = 1                      ; SERVICE_KERNEL_DRIVER
+StartType      = 3                      ; SERVICE_DEMAND_START (PnP)
+ErrorControl   = 1                      ; SERVICE_ERROR_NORMAL
+ServiceBinary  = %12%\g7net.sys
+LoadOrderGroup = NDIS
+
+[Strings]
+Aurora            = "Aurora Silicon"
+DiskName          = "Glass7 x64 Ethernet Miniport Disk"
+G7Net.PcnetDesc   = "AuroraCsm AMD PCnet-PCI Ethernet Adapter (Glass7 x64)"
+G7Net.ServiceDesc = "Glass7 NDIS 6.0 Ethernet Miniport Driver"

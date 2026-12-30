@@ -1,0 +1,19 @@
+--- a/AuroraCsmCpu.c
++++ b/AuroraCsmCpu.c
+@@ -1732,6 +1732,16 @@
+         CSM_U32 Leaf = (CSM_U32)Cpu->Regs[X86_RAX];
+         CSM_U32 Build = (CSM_U32)Cpu->Regs[X86_RCX];
+         if (Build == 6002 || Build == 7601 || Build == 9600) {
++          if (Leaf == 0x4f47374eu)
++            CsmLogMsg (M, "[G7] G7NET lease verified build=%u\n", Build);
++          if (Leaf == 0x4f47374cu)
++            CsmLogMsg (M, "[G7] G7NET driver loaded build=%u\n", Build);
++          if (Leaf == 0x4f473746u)
++            CsmLogMsg (M, "[G7] G7NET driver refused build=%u\n", Build);
++          if (Leaf == 0x4f473743u)
++            CsmLogMsg (M, "[G7] G7NET certificate error build=%u\n", Build);
++          if (Leaf == 0x4f473741u)
++            CsmLogMsg (M, "[G7] G7NET adapter unavailable build=%u\n", Build);
+           if (Leaf == 0x4f473750u)
+             CsmLogMsg (M, "[G7] WinPE x64 user mode build=%u\n", Build);
+           if (Leaf == 0x4f473744u)

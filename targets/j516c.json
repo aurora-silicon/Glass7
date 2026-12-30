@@ -1,0 +1,44 @@
+{
+  "schema": "aura.windows.boot.v1",
+  "name": "Glass7-j516c-offline",
+  "target": {
+    "chip_id": "0x6031",
+    "model": "Mac15,9"
+  },
+  "mu": {
+    "path": null,
+    "sha256": null,
+    "entry_offset": 0
+  },
+  "framebuffer": "bgra-shadow",
+  "guest_compatibility": "none",
+  "usb": "passthrough-adt",
+  "n1": "disabled",
+  "pcie": "passthrough-handoff",
+  "serial": "cdc",
+  "mtp": "rtkit-handoff",
+  "cpufreq": "boot-dvfs",
+  "unified_display": "direct-dcp-gpu",
+  "tso": true,
+  "gic_cpuif": "software",
+  "nested_el2": true,
+  "xfer": {
+    "doorbell": "0x200000000",
+    "window_bytes": 1048576,
+    "serve_dir": null,
+    "inbox": null,
+    "compress": true
+  },
+  "reserved_memory": [
+    {
+      "name": "mu-boot-handoff",
+      "base": "0x10220000000",
+      "size": "0x404000"
+    },
+    {
+      "name": "mu-uefi-workspace",
+      "from_ram_top": "0x8000000",
+      "size": "0x8000000"
+    }
+  ]
+}

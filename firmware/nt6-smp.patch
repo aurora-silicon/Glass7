@@ -1,0 +1,132 @@
+--- a/nt_smp.py
++++ b/nt_smp.py
+@@ -23,12 +23,11 @@
+     "ScratchBytes, BootMode, WantTso, FALSE))",
+     "  ReqVcpus = 1u;",
+     "WantHwMmu = FALSE;",
+-    "GxpDesktopCheck (InBuf, Len);",
+-    "GxpSeedRamDiskFromXfer",
+-    "GlassXP offline: suppress",
++    "G7Mount (H)",
++    "G7DiskIo (H, Off, Len, OutBuf, FALSE)",
++    "Glass7: suppress all TempSave",
+     "H->CsmNicEnable = H->CsmPxeEnable = H->CsmAudioEnable = FALSE;",
+-    "(VOID)G9Startup;",
+-    "(VOID)G9BootJoin;",
++    "#define GXP_BUILD_CAPS       0x3u",
+ )
+ 
+ ATOMIC_START = (
+@@ -526,8 +525,7 @@
+         "          }\n"
+         "        }\n"
+         "      }\n"
+-        "      extern int g9_hw_desktop(const unsigned char *, const unsigned *, unsigned *, int);\n"
+-        "      g9_hw_desktop(M->Vram, Pal16, Dst, 1);",
++        "      M->Host.PresentFb (M->Host.Ctx, Dst, 640u, 480u, 640u);",
+         "    // Mode 12h: 640x480x16 planar (80 bytes/row x 480 rows across 4 planes)\n"
+         "    if (DstCap >= 640u * 480u) {\n"
+         "      // Capture one set of four planes for both the CPU reference and AGX.\n"
+@@ -570,8 +568,7 @@
+         "          }\n"
+         "        }\n"
+         "      }\n"
+-        "      extern int g9_hw_desktop(const unsigned char *, const unsigned *, unsigned *, int);\n"
+-        "      g9_hw_desktop(Snapshot, Pal16, Dst, 1);",
++        "      M->Host.PresentFb (M->Host.Ctx, Dst, 640u, 480u, 640u);",
+         "AuroraCsmDevices.c Mode 12h locked snapshot",
+     )
+ 
+@@ -602,7 +599,7 @@
+         "  Val = CsmIoReadUnlocked (M, Port, Size);\n"
+         "  CsmDevUnlock (M);",
+         "  CsmDevLock (M);\n"
+-        "  if (CsmGetVcpuId () && Port >= G9_BASE && Port <= 0x50dc) {\n"
++        "  if (CsmGetVcpuId () && Port >= 0x03F8u && Port <= 0x03FFu) {\n"
+         "    extern CSM_U32 GxpBspPort (CSM_MACHINE *, CSM_U16, CSM_U32, CSM_U32, CSM_BOOL);\n"
+         "    Val = GxpBspPort (M, Port, Size, 0, CSM_FALSE);\n"
+         "  } else {\n"
+@@ -649,7 +646,7 @@
+         "  CsmIoWriteUnlocked (M, Port, Size, Val);\n"
+         "  CsmDevUnlock (M);",
+         "  CsmDevLock (M);\n"
+-        "  if (CsmGetVcpuId () && Port >= G9_BASE && Port <= 0x50dc) {\n"
++        "  if (CsmGetVcpuId () && Port >= 0x03F8u && Port <= 0x03FFu) {\n"
+         "    extern CSM_U32 GxpBspPort (CSM_MACHINE *, CSM_U16, CSM_U32, CSM_U32, CSM_BOOL);\n"
+         "    GxpBspPort (M, Port, Size, Val, CSM_TRUE);\n"
+         "  } else {\n"
+@@ -748,14 +745,6 @@
+ 
+     text = rep(
+         text,
+-        '    "qpchi", "qpcmid", "qpclo", "tickhi", "tickmid", "ticklo"\n#endif',
+-        '    "qpchi", "qpcmid", "qpclo", "tickhi", "tickmid", "ticklo",\n'
+-        '    "smpcount", "smpwork", "smpids", "smp"\n#endif',
+-        "AuroraCsmUefiHost.c SMP desktop check names",
+-    )
+-
+-    text = rep(
+-        text,
+         "  if (H == NULL || CsmGetVcpuId () != 0u) {\n"
+         "    return;\n"
+         "  }\n"
+@@ -796,18 +785,13 @@
+         "AuroraCsmUefiHost.c UefiWriteDisk proxy",
+     )
+ 
+-    text = rep(
+-        text,
+-        "  if (!G9GpuAdmitted || H->NumVcpus!=1 || !H->RamDiskHdd || H->UsbHddBlk ||",
+-        "  if (!G9GpuAdmitted || H->NumVcpus<2 || !H->RamDiskHdd || H->UsbHddBlk ||",
+-        "AuroraCsmUefiHost.c G9PanelStart NumVcpus",
+-    )
+-
+-    text = rep(
+-        text,
+-        "  if (H->NumVcpus != 1 || !H->RamDiskHdd || H->UsbHddBlk ||",
+-        "  if (H->NumVcpus < 2 || !H->RamDiskHdd || H->UsbHddBlk ||",
+-        "AuroraCsmUefiHost.c G9GpuStart NumVcpus",
++    # The sparse disk's clean and dirty line tables, USB reads and
++    # power polling belong to the BSP. Proxy every AP read as well.
++    text = rep(
++        text,
++        "(DriveId == CSM_DRIVE_HDD && H->UsbHddBlk != NULL);",
++        "(DriveId == CSM_DRIVE_HDD);",
++        "AuroraCsmUefiHost.c UefiReadDisk proxy",
+     )
+ 
+     text = rep(
+@@ -1175,8 +1159,9 @@
+     )
+     files[jit_name] = jit_text
+ 
+-    # Configure ATA geometry and (on AMD64) PIIX3 IDE subsystem.
+-    _transform_ide_in_memory(files, originals, overlay, source, amd64=amd64)
++    # NT6 already preserves PIIX3 and uses a larger, LBA-addressed disk.
++    if not amd64 or count != 2 or physical or stream:
++        raise NtSmpError("expected a two-CPU offline NT6 desktop")
+ 
+     # Large NT guests bring many CPUs online between SMC samples. Limit
+     # the burst before the first hot sample, retaining all higher delays.
+--- a/nt_topology.py
++++ b/nt_topology.py
+@@ -56,8 +56,6 @@
+ )
+ 
+ CPU_CPUID_ANCHOR = (
+-    "    case 0xA2: {  // CPUID\n"
+-    "      CSM_U32 Eax, Ebx, Ecx, Edx;\n"
+     "      CsmCpuid(M, (CSM_U32)Cpu->Regs[X86_RAX], (CSM_U32)Cpu->Regs[X86_RCX], &Eax, &Ebx, &Ecx, &Edx);\n"
+     "      Cpu->Regs[X86_RAX] = Eax;\n"
+     "      Cpu->Regs[X86_RBX] = Ebx;\n"
+@@ -67,10 +65,8 @@
+     "    }"
+ )
+ CPU_CPUID_REPLACEMENT = (
+-    "    case 0xA2: {  // CPUID\n"
+     "      CSM_U32 Leaf = (CSM_U32)Cpu->Regs[X86_RAX];\n"
+     "      CSM_U32 SubLeaf = (CSM_U32)Cpu->Regs[X86_RCX];\n"
+-    "      CSM_U32 Eax, Ebx, Ecx, Edx;\n"
+     "      extern void GxpApplyCpuidTopology(CSM_MACHINE *M, CSM_U32 Leaf, CSM_U32 SubLeaf,\n"
+     "                                        CSM_U32 *Eax, CSM_U32 *Ebx, CSM_U32 *Ecx, CSM_U32 *Edx);\n"
+     "      CsmCpuid(M, Leaf, SubLeaf, &Eax, &Ebx, &Ecx, &Edx);\n"

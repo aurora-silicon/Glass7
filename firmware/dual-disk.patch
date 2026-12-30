@@ -1,0 +1,30 @@
+--- a/Glass7Disk.inc
++++ b/Glass7Disk.inc
+@@ -1,6 +1,8 @@
+ // SPDX-License-Identifier: MIT
+-// Single BSP. Dirty blocks survive a guest reset, never a firmware exit.
++// Only the BSP services the disk. Dirty blocks survive a guest reset, never a firmware exit.
+ // A tag of zero means absent. Clean lines may be refetched, dirty ones never are.
++// With two vCPUs the Mu port/disk mailbox forwards all AP accesses.
++_Static_assert (GXP_NCPU == 2, "one AP disk client");
+ #define G7_BLOCK_BYTES 65536u
+ #define G7_CLEAN_COUNT 4096u
+ #define G7_DIRTY_COUNT 16384u
+@@ -42,7 +44,7 @@
+ G7DiskIo (UEFI_CSM_HOST_CTX *H, UINT64 Off, UINT32 Len, VOID *Buf, BOOLEAN Write)
+ {
+   UINT8 *Bytes = Buf;
+-  if (H->UsbHddBlk != NULL || H->RamDiskHdd == NULL || H->NumVcpus != 1 ||
++  if (H->UsbHddBlk != NULL || H->RamDiskHdd == NULL || H->NumVcpus != GXP_NCPU ||
+       CsmGetVcpuId () != 0 || Off > H->RamDiskHddSize ||
+       Len > H->RamDiskHddSize - Off || (Len && !Buf)) {
+     return CSM_FALSE;
+@@ -96,7 +98,7 @@
+ {
+   EFI_PHYSICAL_ADDRESS Pool = 0;
+   UINT8 Mbr[512];
+-  if (H->UsbHddBlk || H->NumVcpus != 1 || !H->AuraXferBase) return FALSE;
++  if (H->UsbHddBlk || H->NumVcpus != GXP_NCPU || !H->AuraXferBase) return FALSE;
+   if (H->Iso.Kind == ISO_SRC_HV_XFER && H->Iso.SizeBytes != 0) {
+     H->CsmBootDeviceOrder = AURORA_CSM_BOOT_AUTO;
+     DEBUG ((DEBUG_ERROR, "[G7] read-only optical media only\r\n"));

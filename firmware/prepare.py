@@ -1,0 +1,127 @@
+"""Export and authenticate Mu's opt-in x86 PC profile before loading any tools."""
+import argparse
+from hashlib import sha256
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tarfile
+import tempfile
+
+HERE = Path(__file__).resolve().parent
+PIN = "f7f88f02b73211e4451894990981be99b3d84dab"
+RECEIPTS = {
+    "nt5": "4d28da826944a15b6714d19ab1695a77e162c2e44882215bb8471540cc5fcd48"
+}
+PKG = Path("Silicon/Apple/AppleSiliconPkg")
+CSM = PKG / "Application/AuroraCsm"
+TOOLS = Path("Tools/LegacyCsm")
+INPUTS = (CSM, PKG / "Application/AuroraBios/AuroraMtpInput.c",
+          PKG / "Library/DeviceBootManagerLib/DeviceBootManagerLib.c", TOOLS)
+
+
+def verify(source, guest):
+    # An editable source.json by itself cannot authenticate executable helpers.
+    raw = (source / "source.json").read_bytes()
+    if sha256(raw).hexdigest() != RECEIPTS[guest]:
+        raise ValueError("unexpected Mu export, guest or revision")
+    info = json.loads(raw)
+    if (info["schema"], info["mu"], info["target"], info["guest"]) != (1, PIN, "j516c", guest):
+        raise ValueError("wrong firmware profile")
+    files = {}
+    for entry in sorted(source.rglob("*")):
+        if entry.is_symlink() or not (entry.is_file() or entry.is_dir()):
+            raise ValueError("unexpected link or special file in Mu export")
+        if entry.is_file() and entry != source / "source.json":
+            files[str(entry.relative_to(source))] = sha256(entry.read_bytes()).hexdigest()
+    if files != info["files"]:
+        raise ValueError("modified Mu export")
+    return info
+
+
+def export(mu, out, guest):
+    if out.exists() or out.is_symlink() or any(out.is_relative_to(d)
+                                               for d in (mu, HERE.parent)):
+        raise ValueError("select a new private directory outside both repositories")
+    with tempfile.TemporaryDirectory(dir=out.parent) as tmp:
+        tree = Path(tmp) / "mu"
+        tree.mkdir(mode=0o700)
+        data = subprocess.check_output(["git", "--no-replace-objects", "-C", mu, "archive",
+                                        "--format=tar", PIN, *INPUTS])
+        with tarfile.open(fileobj=io.BytesIO(data)) as archive:
+            if any(not (item.isfile() or item.isdir()) for item in archive):
+                raise ValueError("unexpected link or special file in Mu sources")
+            archive.extractall(tree, filter="data")
+        subprocess.run([sys.executable, "-B", tree / TOOLS / "export.py", PIN, "j516c", guest],
+                       cwd=tree, check=True)
+        verify(tree, guest)
+        tree.rename(out)
+
+
+def compose(source, out, interpreter=False, *, smp=False):
+    """Apply NT6 changes to a private copy with Mu's own restart and cooling policy."""
+    verify(source, "nt5")
+    out.mkdir(mode=0o700)
+    import shutil
+    for name in ("AuroraCsmCpu.c", "AuroraCsmUefiHost.c", "AuroraCsmBios.c", "AuroraCsmMachine.h",
+                 "AuroraCsmDevices.c"):
+        shutil.copyfile(source / CSM / name, out / name)
+    tools = source / TOOLS
+    def patch(path):
+        subprocess.run(["git", "apply", "--whitespace=nowarn", path], cwd=out, check=True)
+    patch(HERE / "cooling-hooks.patch")
+    patch(tools / "restart-power.patch")
+    subprocess.run([sys.executable, "-B", tools / "patch_cooling.py",
+                    out / "AuroraCsmUefiHost.c"], check=True)
+    patch(HERE / "nt6.patch")
+    patch(HERE / "diagnostics.patch")
+    patch(HERE / "j516c-mmio.patch")
+    shutil.copyfile(HERE / "Glass7Disk.inc", out / "Glass7Disk.inc")
+    if smp:
+        patch(HERE / "dual-disk.patch")
+        # Use Mu's authenticated APIC, topology, locking, PSCI and AP park
+        # implementations. Only the guest-specific host adapters differ.
+        shutil.copyfile(source / CSM / "AuroraCsmCore.c", out / "AuroraCsmCore.c")
+        with tempfile.TemporaryDirectory(dir=out.parent) as scratch:
+            adapter = Path(scratch) / "nt"
+            shutil.copytree(tools / "nt", adapter)
+            subprocess.run(["git", "apply", HERE / "nt6-smp.patch"], cwd=adapter, check=True)
+            subprocess.run([sys.executable, "-I", "-B", "-c",
+                            "import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); "
+                            "import nt_smp; nt_smp.apply(Path(sys.argv[2]), 2, Path(sys.argv[3]), amd64=True)",
+                            adapter, out.resolve(), source.resolve()], check=True)
+        patch(HERE / "dual-host.patch")
+    elif not interpreter:
+        host = out / "AuroraCsmUefiHost.c"
+        text = host.read_text()
+        flag = "ScratchBytes, BootMode, WantTso, FALSE))"
+        if text.count(flag) != 1:
+            raise ValueError("ambiguous JIT setting")
+        host.write_text(text.replace(flag, flag.replace("FALSE", "TRUE")))
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    parser = argparse.ArgumentParser(description=__doc__)
+    inputs = parser.add_mutually_exclusive_group(required=True)
+    inputs.add_argument("--mu", type=Path, help="Mu repository containing the pinned revision")
+    inputs.add_argument("--source", type=Path, help="already exported Mu PC profile")
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--interpreter", action="store_true",
+                        help="diagnose a translation issue with the slower interpreter")
+    parser.add_argument("--smp", action="store_true",
+                        help="experimental offline two-CPU interpreter for installed x64 disks")
+    args = parser.parse_args()
+    output = args.out.resolve()
+    if output.exists() or args.out.is_symlink() or output.is_relative_to(HERE.parent):
+        parser.error("choose a new private directory outside the repository")
+    if args.mu and output.is_relative_to(args.mu.resolve()):
+        parser.error("output must be outside Mu")
+    output.mkdir(mode=0o700)
+    source = args.source.resolve() if args.source else output / "mu"
+    if args.mu:
+        export(args.mu.resolve(), source, "nt5")
+    compose(source, output / "overlay", args.interpreter, smp=args.smp)
+    print(output / "overlay")

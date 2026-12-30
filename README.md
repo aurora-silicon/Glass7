@@ -1,33 +1,73 @@
+<div align="center">
+
+<img src="docs/assets/glass7-aero.png" alt="Aurora's four waving glass panes in amber, coral, violet and blue" width="112" />
+
 # Glass7
 
-Driver bring-up for Windows Vista and Windows 7 on Apple silicon, starting with the **M3 Max (J516c)**. The target is the PC-compatible hardware presented to Windows by [AuroraCsm](https://github.com/aurora-silicon/mu). The ARM64 side controls the physical hardware.
+**Windows Vista SP2, Windows 7 SP1 and Windows 8.1 Update x64 on Apple silicon** · [Aurora Silicon](https://github.com/aurora-silicon)
 
-## Establish a Plug and Play baseline
+[![Branch unified-windows](https://img.shields.io/badge/branch-unified--windows-2ea44f.svg)](https://github.com/aurora-silicon/Glass7/tree/unified-windows)
+[![NT 6 x64](https://img.shields.io/badge/NT%206-x64-1767ae.svg)](#on-device-boot-results)
+[![Lab target J516c](https://img.shields.io/badge/lab-J516c%20M3%20Max-555a79.svg)](docs/j516c.md)
+[![Status experimental](https://img.shields.io/badge/status-experimental-e3951c.svg)](docs/hardware.md)
 
-Build the two diagnostic executables with Make and the x86 and x64 MinGW-w64 cross compilers.
+[Build](#build) · [Boot results](#on-device-boot-results) · [Graphics](#graphics-on-j516c) · [Lab guide](docs/j516c.md) · [Hardware results](docs/hardware.md) · [Contributing](AGENTS.md)
+
+</div>
+
+Glass7 shares one driver stack across all three editions. The first test machine is the **16-inch MacBook Pro with M3 Max (J516c)**. Use disposable test disks and keep the Mac's physical storage inaccessible to the guest.
+
+[Aura](https://github.com/aurora-silicon/aura) and [Mu](https://github.com/aurora-silicon/mu) run on the Mac. AuroraCsm translates the Windows guest's x86-64 instructions and presents a BIOS PC with ACPI, PIIX3 IDE, VGA and PS/2 input. Glass7 uses a small Windows driver to reach the firmware services for the actual board. No other Glass checkout is required.
+
+The supported editions are listed below. Windows 8.0 results in the lab record are historical.
+
+## On-device boot results
+
+| x64 media | Windows build | PE with Wi-Fi and DHCP | Installed shell and driver, offline | Installed shell, driver and DHCP |
+| --- | --- | --- | --- | --- |
+| [Vista SP2](https://archive.org/details/en_windows_vista_sp2_x64_dvd_342267_201906) | 6.0.6002 | Passed | Passed | Passed |
+| [7 SP1](https://archive.org/details/en_windows_7_professional_with_sp1_x64_dvd_u_676939_201906) | 6.1.7601 | Passed | Passed | Passed |
+| [8.1 Update](https://archive.org/details/en_windows_8.1_with_update_x64_dvd_6051480) | 6.3.9600 | Passed | Passed | Passed |
+
+On the J516c, AuroraCsm ran each edition with one translated CPU and 2 GiB of guest RAM. The test-signed Glass7 driver reads battery, temperature and fan data from the Mac and checks the firmware trackpad record. The desktop check requires a running shell outside Windows PE and a live driver response.
+
+The built-in radio joined before Windows started. Firmware exposed an Ethernet interface to the Windows inbox driver and allowed DHCP traffic only. Windows 7 and 8.1 each confirmed a lease on the first guest check during the follow-up runs. The separate Glass7 G7NET miniport has now obtained a lease in PE on each supported version.
+
+Early runs exposed fan spin-up timing failures and CPU access faults. The [hardware results](docs/hardware.md) distinguish the original failures from retests with the updated firmware. See the [lab guide](docs/j516c.md) for the test conditions and disk checks.
+
+Use the single-CPU translator for desktop runs. The experimental two-CPU
+Windows 7 interpreter started both processors but timed out after 30 minutes
+before the desktop test reported.
+
+## Graphics on J516c
+
+On each supported Windows desktop, the display check switched to 1280×1024
+at 32 bits per pixel, verified five points on its own window and restored
+the previous mode without changing the registry. A separate GDI check
+verified 4,096 pixels in memory.
+
+The [offline AGX test](firmware/agx/) ran on the M3 Max before guest
+startup. Two color passes and three depth passes matched the expected
+128×128 images. The GPU powered down before the disk test started.
+Windows still uses its inbox display driver. Direct3D and OpenGL in
+Windows cannot submit work through this test.
+
+## Build
+
+Use GNU Make, Python 3.12 and MinGW-w64. The desktop target needs the x86-64 cross compiler. The inventory target also uses the i686 compiler.
 
 ```sh
-make
+make desktop-x64
+make drivers-x64
+make all
 ```
 
-Copy the executable matching the guest architecture to a disposable Windows installation. In a command prompt run one of the following.
+- [G7.SYS and G7CTL](drivers/bridge/) check the live board identity and expose bounded operations through `\\.\Glass7`.
+- [G7SMC](drivers/smc/) reports charge, temperatures, fan readings and input availability. The physical SMC and firmware retain control of cooling.
+- [G7WORK](tools/g7work.md) runs a calculation on each Windows processor and checks an off-screen GDI bitmap. [G7GFX](drivers/graphics/) can temporarily switch display modes, verify five points on its test window and restore the original mode. These checks use the Windows display driver. They do not establish Apple GPU acceleration.
+- [G7WIFI](drivers/wifi/) provides a network picker and separate scan and lease diagnostics. [G7NET](drivers/network/) targets the PCnet interface presented by the firmware. The built-in radio remains on the Mac side.
+- [G7PNP](tools/g7pnp.c) inventories present PCI devices on x86 or x64. The x86 executable is for diagnostics only.
 
-```bat
-g7pnp-x86.exe > before.txt
-g7pnp-x64.exe > before.txt
-```
+Use [test signing](tools/sign/) only in disposable test guests. Keep installation media, firmware blobs, signing material, credentials, disk images and raw machine logs private. The [staging tool](tools/stage/) operates on a new image without mounting the source. Start offline. Joining a network requires a separate radio-enabled build and explicit permission.
 
-The probe queries present PCI devices through SetupAPI and Configuration Manager. Each row contains the PCI bus, device and function, the hexadecimal device-node status flags and the hexadecimal problem code. It omits instance paths. A zero problem code means the device node has no reported problem. Confirm actual functionality with a workload.
-
-A question mark marks missing data. Exit code 0 means enumeration completed, 1 indicates incomplete or unavailable data and 2 indicates an output error. A complete inventory can still contain failing devices. Both probes are cross-built for subsystem 6.0. Running them on Vista and 7 remains a separate validation step.
-
-## Driver work
-
-| Target | First check |
-| --- | --- |
-| Vista SP2, x86 and x64 | Capture the PCI baseline, boot with inbox VGA and confirm keyboard and pointer input |
-| Windows 7 SP1, x86 and x64 | Record changes in resource assignment, driver binding and display mode transitions |
-
-Keep each architecture and OS build separate. Match the boot disk and firmware revision between runs. Save the baseline, load one candidate driver, reboot, repeat the probe to a different file and verify the target device in Device Manager. Record the driver revision, firmware configuration, guest OS build, workload result and rollback result. Keep disk images, proprietary SDKs and private logs out of Git.
-
-The adjacent projects are [Glass9x](https://github.com/aurora-silicon/Glass9x) for 95 and 98 SE and [GlassXP](https://github.com/aurora-silicon/GlassXP) for Me and NT 5.
+Related projects include [Glass9x](https://github.com/aurora-silicon/Glass9x) for Windows 95, 98 SE and Me and [GlassXP](https://github.com/aurora-silicon/GlassXP) for Windows 2000 and XP.

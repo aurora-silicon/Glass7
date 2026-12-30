@@ -1,0 +1,293 @@
+"""Produce a privacy-limited receipt from one volatile Aura hardware session.
+
+A telemetry heartbeat alone never counts as a Windows desktop. This parser
+emits only validated fields and digests. Raw logs must stay on the test host.
+"""
+import argparse
+from hashlib import file_digest
+import json
+from pathlib import Path
+import re
+
+BUILDS = {"vista": (0, 6002), "win7": (1, 7601), "win81": (3, 9600)}
+
+
+def require(ok, msg):
+    if not ok:
+        raise ValueError(msg)
+
+
+def digest(path):
+    with path.open('rb') as f:
+        return file_digest(f, "sha256").hexdigest()
+
+
+def disk_signals(s):
+    return (b"[G7] volatile IDE, 24576 MiB" in s and
+            b"[G7LAB] GXP1 and 24 GiB COW PASS\n[G7LAB] END\n" in s)
+
+
+def fans_released(s, c):
+    # A release during cooldown can precede a new manual takeover. Do not
+    # use the earlier event as evidence for the second boost.
+    last_manual = c.rfind(b"HV: CSM wake manual ")
+    release = c.rfind(b"HV: CSM fan release verified")
+    return (b"HV: CSM fan release unconfirmed" not in c and
+            ((last_manual < 0 and b"fan=2 " not in s) or release > last_manual))
+
+
+def desktop_failure(serial):
+    # The first login probes the shell before the driver is installed.
+    # A bridge_error there is expected. Only the installer and the second
+    # login's explicit service result can report these terminal failures.
+    if b"[G7LAB] signing_failed" in serial:
+        return "guest test signing failed"
+    if re.search(rb"\[G7LAB\] controller=-?[1-9][0-9]*\s", serial):
+        return "guest driver start failed"
+    if b"[G7LAB] sensor_probe_failed" in serial:
+        return "guest sensor probe failed"
+    return None
+
+
+def desktop_signals(s, target):
+    # Firmware emits the CPUID markers on the boot CPU. On a secondary
+    # processor Windows can report the same checks through the COM1 proxy.
+    minor, build = BUILDS[target]
+    s = s.replace(b'\r', b'')
+    desktop = (b"[G7LAB] NT=6.%d build=%d arch=x64 shell=1 " % (minor, build) in s or
+               b"[G7] Desktop x64 shell build=%d\n" % build in s)
+    return desktop, bridge_signals(s, build)
+
+
+def bridge_signals(s, build):
+    return (b"[G7LAB] bridge=1 smc_live=1 trackpad_block=1\n[G7LAB] END\n" in s or
+            (b"[G7] Live SMC x64 build=%d\n" % build in s and
+             b"[G7] Trackpad block x64 build=%d\n" % build in s))
+
+
+def work_result(s, target, count):
+    # Only count work performed on the requested edition, with every
+    # processor accessible to the process and every pixel checked.
+    minor, build = BUILDS[target]
+    mask = b"%016X" % ((1 << count) - 1)
+    tags = [line for line in s.splitlines() if line.startswith(b"[G7WORK] ")]
+    display = re.search(rb"\[G7WORK\] display=(\d+)x(\d+) bpp=(\d+) display_ok=1 "
+                        rb"gdi_mem_ok=1 gdi_px=4096 gdi_bad=0 gdi_getpx=4\n", s)
+    w, h, bpp = map(int, display.groups()) if display else (0, 0, 0)
+    ok = (len(tags) == 6 and
+          tags[0] == b"[G7WORK] NT=6.%d build=%d arch=x64 cpus=%d" % (minor, build, count) and
+          re.fullmatch(rb"\[G7WORK\] cpu_ok=1 sys_cpus=%d proc_cpus=%d verified=%d "
+                       rb"mismatch=0 timeout=0 err=0 ms=\d+" % (count, count, count), tags[1]) and
+          tags[2] == b"[G7WORK] cpu_masks sys=%s proc=%s ok=%s" % (mask, mask, mask) and
+          display and tags[3] == display[0].rstrip() and w >= 640 and h >= 480 and bpp >= 4 and
+          tags[4:] == [b"[G7WORK] pass=1", b"[G7WORK] END"])
+    return dict(passed=bool(ok), expected_cpus=count, width=w, height=h, bpp=bpp,
+                pixels_verified=4096 if display else 0)
+
+
+def display_result(s):
+    # Restrict parsing to the bounded offline exercise. The serial log may
+    # also contain unrelated firmware diagnostics and the final shell report.
+    section = s.partition(b"[G7LAB] gfx_exit=0")[2].split(b"[G7LAB] NT=", 1)[0]
+    size = re.search(rb"LIVE_W=(\d+)\nLIVE_H=(\d+)\nLIVE_BPP=(\d+)\n", section)
+    w, h, bpp = map(int, size.groups()) if size else (0, 0, 0)
+    ok = (w >= 640 and h >= 480 and bpp >= 16 and
+          all(tag in section.splitlines() for tag in (b"READBACK_POINTS_PASSED=5",
+              b"REGISTRY_UNCHANGED=YES", b"PERSISTED=NO", b"RESTORED=YES", b"RESULT=PASS")))
+    return dict(passed=ok, width=w, height=h, bpp=bpp)
+
+
+def agx_result(s, info):
+    """Require independent firmware evidence of submission, verification and shutdown."""
+    mode = info["host"]["mode"]
+    mode_id = {"boot-only": 1, "render": 2, "depth": 3}[mode]
+    require(info["host"]["mode_id"] == mode_id and info["host"]["offline_only"] is True
+            and info["host"]["gxp_gpu_cap_enabled"] is False, "unexpected GPU profile")
+    # Keep raw register values and physical addresses out of the receipt.
+    logs = re.findall(rb"\[G7AGX\] ([a-z0-9-]+) ([0-9a-fA-F]+) ([0-9a-fA-F]+) ([0-9a-fA-F]+)\n", s)
+
+    def rows(phase):
+        return [tuple(int(x, 16) for x in fields) for name, *fields in logs if name == phase]
+
+    count = 0 if mode_id == 1 else mode_id
+    phase = mode.encode()
+    passed = rows(phase + b"-pass")
+    off = rows(b"power-off")
+    stopped = len(off) == 1 and off[0][0] == 0
+    order = [b"mode", b"rtkit-running", b"admitted", phase + b"-pass", b"power-off", b"selftest-done"]
+    ordered = [name for name, *_ in logs if name in order] == order
+    success = (ordered and rows(b"mode") == [(mode_id, 0, 0)] and rows(b"admitted")[0][0] == 1
+               and stopped and rows(b"selftest-done") == [(mode_id, 1, 0)]
+               and 0 <= s.find(b"[G7AGX] selftest-done ") < s.find(b"[CSM] Starting x86"))
+    if count:
+        retired = [(rc, n) for rc, n, _ in rows(phase + b"-retire")]
+        checks = rows(phase + b"-pixels")
+        success = (success and retired == [(0, i + 1) for i in range(count)] and len(checks) == count
+                   and all(bad == 0 and (mode != "depth" or z == 0) for bad, z, _ in checks)
+                   and passed[0][:2] == (count, 128 * 128 * count))
+    return dict(mode=mode, passed=success, powered_off=stopped, guest_acceleration=False,
+                pixels_verified=128 * 128 * count if success else 0)
+
+
+def inspect(run, target, *, require_work=False, require_display=False, require_network=False):
+    def load(name):
+        return json.loads((run / name).read_bytes())
+
+    manifest = load("manifest.json")
+    profile = load("profile.json")
+    inputs = load("inputs.json")
+    fw = digest(run / "mu.fd")
+    require(fw == manifest["firmware"]["sha256"] == profile["mu"]["sha256"]
+            == load("validate.json")["combined_sha256"], "firmware mismatch")
+    require(manifest["device"] == "j516c" and profile["target"]["model"] == "Mac15,9"
+            and profile["target"]["chip_id"] == "0x6031", "wrong target")
+    for stage in ("before", "after"):
+        require("Live target: Mac15,9 0x6031 0x46" in
+                (run / f"identity-{stage}.log").read_text().splitlines(), "identity mismatch")
+    require([v for k, v in manifest["defines"].items() if "_ANS_" in k or k.endswith("_ANS")]
+            == ["FALSE"] * 5 and not profile["xfer"]["inbox"], "storage policy")
+    image = "glass7.hdd" if "glass7.hdd" in inputs else "glass7.iso"
+    served = run / "serve"
+    radio = "j516wifi.bin" in inputs
+    inventory = {image, "tpmtfw-j516c.bin"}
+    if radio:
+        inventory.update({"j516wifi.bin", "g9join.buf"})
+        overlay = load("overlay.json")
+        host = overlay["host"]
+        require(overlay.get("schema") == "glass7.firmware.radio.v1" and
+                host.get("dhcp_only_datapath") is True and host.get("readonly_control") is True and
+                host.get("boot_join") is True and host.get("uploads_enabled") is False and
+                host.get("captures_enabled") is False and host.get("nic") in ("pcnet", "e1000") and
+                manifest["defines"].get("BLD_*_NTASI_ENABLE_WIRELESS_DART_HANDOFF") == "1" and
+                inputs["j516wifi.bin"] == overlay["firmware_package"]["package_sha256"] and
+                (run / "join-attempted").is_file() and
+                (served / "g9join.buf").read_bytes() == bytes(80), "radio policy")
+    require(set(inputs) == inventory == {p.name for p in served.iterdir()}
+            and Path(profile["xfer"]["serve_dir"]).resolve() == served.resolve(), "input inventory")
+    for name, expected in inputs.items():
+        item = served / name
+        require(not item.is_symlink() and item.is_file() and digest(item) == expected, "input changed")
+    serial = run / "boot/guest-serial.bin"
+    s = serial.read_bytes().replace(b'\r', b'')
+    c = (run / "boot/console.log").read_bytes()
+    require(b"Volatile CSM boot" in s and (b"chip=0x6031 board=0x46 caps=0x%d " % (7 if radio else 3)) in s,
+            "missing firmware identity")
+    power = re.findall(rb"\[CSM-POWER\] seq=(\d+) mask=([0-9A-Fa-f]+) .*?hot=(\d+) pack=(\d+) rpm=(\d+),(\d+)", s)
+    valid = [p for p in power if int(p[1], 16) & 0x10]
+    require(valid and b"[CSM-POWER] close ack=1" in s and fans_released(s, c),
+            "unverified SMC release")
+    modes = re.findall(rb"\[CSM-LIVE (\d+)s\].*? Mode=0x([0-9A-Fa-f]+).*? RIP=0x([0-9A-Fa-f]+)", s)
+    long_mode = [int(t) for t, m, ip in modes if int(m, 16) & 0x17 == 0x17]
+    kernel = any(int(ip, 16) >= 0xffff800000000000 and int(m, 16) & 0x17 == 0x17
+                 for _, m, ip in modes)
+    disk = image == "glass7.hdd" and disk_signals(s)
+    pe = com1 = desktop = bridge = False
+    if target in BUILDS:
+        minor, build = BUILDS[target]
+        com1 = (image == "glass7.iso" and
+              re.search(rb"\[G7PE\] os=NT 6\.%d\.%d sp=\d+\.\d+ arch=x64 env=winpe\n" % (minor, build), s)
+              is not None and b"[G7PE] screen=ok\n" in s and b"[G7PE] status=PASS\n" in s)
+        pe = com1 or (image == "glass7.iso" and
+                       b"[G7] WinPE x64 user mode build=%d\n" % build in s)
+        if image == "glass7.hdd":
+            desktop, signals = desktop_signals(s, target)
+            bridge = desktop and signals
+        else:
+            bridge = pe and bridge_signals(s, build)
+    faults = any(token in s for token in (b"[G7] source read failed", b"[G7] volatile write pool full",
+                                         b"[G7LAB] FAIL", b"[G7PE] status=FAIL"))
+    faults |= b"HV: fatal:" in c or b"HV: CSM fan boost disarmed" in c or b"[TD] status=" in s
+    if image == "glass7.hdd":
+        faults |= desktop_failure(s) is not None
+    outcome = disk if target == "bootcheck" else (pe if image == "glass7.iso" else bridge)
+    # A successful MiniNT probe alone must not pass a signed-device run.
+    bridge_requested = (run / "image.json").is_file()
+    if bridge_requested:
+        image_info = load("image.json")
+        require(image == "glass7.iso" and image_info["target"] == target + "-pebridge"
+                and image_info["boot_iso_sha256"] == inputs[image]
+                and image_info["bcd_testsigning"]["nointegritychecks_absent"] is True
+                and image_info["bcd_testsigning"]["testsigning_element_16000049"] == '"Element"=hex(3):01',
+                "invalid PE driver image")
+        outcome = outcome and bridge
+    network = None
+    if radio:
+        link = s.find(b"[G9BOOT] link=1 before guest")
+        ack = s.find(b"[G9BOOT] DHCPACK for onboard adapter")
+        source = s.find(b"[GXP] Guest used leased IPv4 source (blocked)")
+        network = dict(nic=host["nic"], associated=link >= 0,
+                       dhcp_ack=0 <= link < ack, used_lease=0 <= link < ack < source)
+        faults |= any(tag in s for tag in (b"[G9WIFI] DART fault", b"[G9WIFI] quiesce",
+                                           b"[G9WIFI] DMA drain", b"[G9BOOT] link=0"))
+        outcome = outcome and network["used_lease"]
+        if host["nic"] == "pcnet":
+            require(target in BUILDS and bridge_requested and image_info.get("pcnet") is True,
+                    "PCnet test needs a signed network package")
+            network["miniport_bound"] = b"[G7] G7NET lease verified build=%d\n" % BUILDS[target][1] in s
+            outcome = outcome and network["miniport_bound"]
+    extra = {}
+    profile_info = load("overlay.json")
+    if profile_info.get("schema") == "glass7.firmware.agx.v1":
+        require(not radio and manifest["defines"].get(
+            "BLD_*_NTASI_ENABLE_WIRELESS_DART_HANDOFF", "0") in ("0", "FALSE"),
+            "GPU self-test requires an offline session with wireless handoff off")
+        extra["agx"] = agx_result(s, profile_info)
+        outcome = outcome and extra["agx"]["passed"]
+    dual = not radio and "AuroraCsmCore.c" in profile_info
+    if dual:
+        require(image == "glass7.hdd", "SMP requires an offline disk")
+        launch = s.find(b"[GXPSMP] threads=2 workers=1 online=1\n")
+        parked = s.find(b"[GXPSMP] parked=1\n")
+        counts = re.findall(rb"\[GXPSMP\] cpu=(\d+) insns=(\d+)\n", s)
+        cpus = [int(n) for _, n in counts]
+        workers_ok = (0 <= launch < parked < s.find(b"[CSM-POWER] close ack=1")
+                      and [i for i, _ in counts] == [b"0", b"1"] and cpus[0] > 0
+                      and b"[GXPSMP] park failure" not in s)
+        # The storage boot sector has no scheduler and never starts an AP.
+        outcome = outcome and workers_ok and (target == "bootcheck" or cpus[1] > 0)
+        extra["smp"] = dict(worker_started_and_parked=workers_ok, instructions=cpus,
+                            physical_clock=b"[G7] shared physical clock=1" in s)
+    if require_work or require_display or require_network or b"[G7WORK]" in s:
+        require(target in BUILDS and image == "glass7.hdd", "expected a desktop workload")
+        extra["work"] = work_result(s, target, 2 if dual else 1)
+        outcome = outcome and extra["work"]["passed"]
+        if dual:
+            outcome = outcome and extra["smp"]["physical_clock"]
+    if require_display or b"[G7LAB] gfx_exit=" in s:
+        require(not radio and image == "glass7.hdd", "expected an offline display exercise")
+        extra["display"] = display_result(s)
+        outcome = outcome and extra["display"]["passed"]
+    if require_network or b"[G7LAB] net_start " in s:
+        require(radio and image == "glass7.hdd", "expected a radio desktop")
+        done = re.search(rb"\[G7LAB\] net_done ready=1 code=0 reason=LEASED_(INITIAL|AFTER_WAIT|RECOVERED) "
+                         rb"bridge=OK wifi=CONNECTED dhcp=LEASED probes=([1-9]\d*) renewals=(\d+) elapsed_s=\d+", s)
+        start = s.find(b"[G7LAB] net_start mode=OPT_IN_DHCP ")
+        network["guest_confirmed"] = bool(done and 0 <= start < done.start() and 0 <= ack < done.start())
+        if done:
+            network.update(probes=int(done[2]), renewals=int(done[3]))
+        outcome = outcome and network["guest_confirmed"]
+    return dict(**extra, network=network, bridge_requested=bridge_requested or (image == "glass7.hdd" and target in BUILDS),
+                target=target, model="J516c", mu=manifest["source"]["commit"],
+                firmware_sha256=fw, image_sha256=inputs[image],
+                serial_sha256=digest(serial), observed_x64_s=long_mode[:1],
+                aperture_guarded=b"[G7] J516c aperture guarded\n" in s,
+                sampled_high_half=kernel, winpe=pe, winpe_com1=com1, desktop=desktop, guest_bridge=bridge,
+                volatile_disk_check=disk, power_samples=len(valid),
+                peak_tenths_c=max(int(p[2]) for p in valid),
+                both_fans_observed=any(int(p[1], 16) & 0xc0 == 0xc0 and int(p[4]) > 0 and
+                                       int(p[5]) > 0 for p in valid),
+                smc_closed=True, passed=outcome and not faults)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("run", type=Path)
+    parser.add_argument("target", choices=[*BUILDS, "bootcheck"])
+    parser.add_argument("--require-work", action="store_true", help="require CPU affinity and GDI readback")
+    parser.add_argument("--require-display", action="store_true", help="also require a temporary mode round trip")
+    parser.add_argument("--require-network", action="store_true", help="also require Windows DHCP confirmation")
+    args = parser.parse_args()
+    result = inspect(args.run, args.target, require_work=args.require_work,
+                     require_display=args.require_display, require_network=args.require_network)
+    print(json.dumps(result, indent=2))
+    raise SystemExit(0 if result["passed"] else 1)
