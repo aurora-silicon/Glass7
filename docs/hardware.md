@@ -145,6 +145,36 @@ or the per-CPU workload, so this run failed desktop qualification. The worker
 parked before SMC close. Fan release and return to the proxy were verified.
 Use the default single-CPU translator for desktop testing.
 
+### Windows 7 interpreter control and dual translation, 30 December 2026
+
+The installed Windows 7 SP1 x64 guest used 2 GiB of RAM and a disposable
+24 GiB disk. The [offline profiles](j516c.md#processor-and-display-checks)
+used Mu `f7f88f02b73211e4451894990981be99b3d84dab` on the J516c. The
+single-CPU interpreter ran the previous guest image. The translated
+two-CPU run used a copy with additional startup messages.
+
+| Hardware run | Observed progress | Last firmware heartbeat |
+|---|---|---|
+| One CPU, interpreter | Guest user mode at 805 s, 800×600 at 840 s | 1,230 s |
+| Two CPUs, translation | Both CPUs executing at 10 s, 800×600 at 75 s, guest user mode at 80 s | 80 s |
+
+Times are first observations on each firmware clock. The one-CPU clock can
+pause during USB transfers. The dual run confirmed TSO on the worker and
+the shared physical clock. The operator's photo shows Windows 7 Professional
+frozen at Welcome. Both runs lost the USB transport before a Windows shell,
+bridge or workload report. Neither capture includes a confirmed SMC
+close. The two-CPU run also lacks a worker park record. These are incomplete
+runs. Continue to use the single-CPU translator for hardware desktop testing.
+
+In separate macOS arm64 tests, Mu's host emulator stalled when the second
+CPU accessed COM1 with no boot-CPU service callback. With direct locked
+port access in that case, one interpreted and two translated two-CPU runs
+reached the Windows 7 desktop. Windows verified both processor affinities,
+4,096 GDI pixels, five display readbacks and mode restoration. The host
+emulator has no Apple controller, so it cannot verify the bridge. The
+J516c firmware registers the callback and still proxies COM1 to the boot
+CPU. The cause of the hardware disconnects remains open.
+
 ### Offline AGX checks
 
 The first render build stopped in UEFI PrePi before CSM, GPU or disk startup.

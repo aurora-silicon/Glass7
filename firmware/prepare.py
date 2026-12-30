@@ -60,7 +60,7 @@ def export(mu, out, guest):
         tree.rename(out)
 
 
-def compose(source, out, interpreter=False, *, smp=False):
+def compose(source, out, interpreter=False, *, smp=False, smp_jit=False):
     """Apply NT6 changes to a private copy with Mu's own restart and cooling policy."""
     verify(source, "nt5")
     out.mkdir(mode=0o700)
@@ -79,7 +79,7 @@ def compose(source, out, interpreter=False, *, smp=False):
     patch(HERE / "diagnostics.patch")
     patch(HERE / "j516c-mmio.patch")
     shutil.copyfile(HERE / "Glass7Disk.inc", out / "Glass7Disk.inc")
-    if smp:
+    if smp or smp_jit:
         patch(HERE / "dual-disk.patch")
         # Use Mu's authenticated APIC, topology, locking, PSCI and AP park
         # implementations. Only the guest-specific host adapters differ.
@@ -93,6 +93,10 @@ def compose(source, out, interpreter=False, *, smp=False):
                             "import nt_smp; nt_smp.apply(Path(sys.argv[2]), 2, Path(sys.argv[3]), amd64=True)",
                             adapter, out.resolve(), source.resolve()], check=True)
         patch(HERE / "dual-host.patch")
+        shutil.copyfile(source / CSM / "AuroraCsmMmu.c", out / "AuroraCsmMmu.c")
+        patch(HERE / "smp-fetch.patch")
+        if smp_jit:
+            patch(HERE / "dual-jit.patch")
     elif not interpreter:
         host = out / "AuroraCsmUefiHost.c"
         text = host.read_text()
@@ -109,10 +113,13 @@ if __name__ == "__main__":
     inputs.add_argument("--mu", type=Path, help="Mu repository containing the pinned revision")
     inputs.add_argument("--source", type=Path, help="already exported Mu PC profile")
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--interpreter", action="store_true",
-                        help="diagnose a translation issue with the slower interpreter")
-    parser.add_argument("--smp", action="store_true",
-                        help="experimental offline two-CPU interpreter for installed x64 disks")
+    variant = parser.add_mutually_exclusive_group()
+    variant.add_argument("--interpreter", action="store_true",
+                         help="diagnose a translation issue with the slower interpreter")
+    variant.add_argument("--smp", action="store_true",
+                         help="experimental offline two-CPU interpreter for installed x64 disks")
+    variant.add_argument("--smp-jit", action="store_true",
+                         help="experimental offline two-CPU translator for installed x64 disks")
     args = parser.parse_args()
     output = args.out.resolve()
     if output.exists() or args.out.is_symlink() or output.is_relative_to(HERE.parent):
@@ -123,5 +130,5 @@ if __name__ == "__main__":
     source = args.source.resolve() if args.source else output / "mu"
     if args.mu:
         export(args.mu.resolve(), source, "nt5")
-    compose(source, output / "overlay", args.interpreter, smp=args.smp)
+    compose(source, output / "overlay", args.interpreter, smp=args.smp, smp_jit=args.smp_jit)
     print(output / "overlay")

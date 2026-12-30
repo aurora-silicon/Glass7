@@ -69,7 +69,7 @@ def stage(args):
             raise ValueError("disk must be a multiple of 64 KiB and at most 32 GiB")
     else:
         raise ValueError("only .raw and .iso inputs are supported")
-    if args.smp and (args.radio is not None or media != "glass7.hdd"):
+    if (args.smp or args.smp_jit) and (args.radio is not None or media != "glass7.hdd"):
         raise ValueError("two CPUs require an offline disk with no radio")
     out = args.out.resolve()
     if (out.exists() or args.out.is_symlink() or
@@ -83,7 +83,8 @@ def stage(args):
     with tempfile.TemporaryDirectory(dir=out.parent) as work:
         tmp = Path(work)
         overlay = tmp / "overlay"
-        compose(args.source.resolve(), overlay, smp=args.smp)
+        compose(args.source.resolve(), overlay, interpreter=args.interpreter,
+                smp=args.smp, smp_jit=args.smp_jit)
         changes = {f.name: digest(f) for f in overlay.iterdir()}
         evidence = changes
         if args.agx is not None:
@@ -156,5 +157,7 @@ if __name__ == "__main__":
     variant = parser.add_mutually_exclusive_group()
     variant.add_argument("--radio", type=Path, help="restricted radio composition from firmware/radio/compose.py")
     variant.add_argument("--agx", type=Path, help="offline pre-guest GPU self-test from firmware/agx/compose.py")
-    variant.add_argument("--smp", action="store_true", help="match the offline dual-CPU build")
+    variant.add_argument("--interpreter", action="store_true", help="match the offline single-CPU interpreter build")
+    variant.add_argument("--smp", action="store_true", help="match the offline dual-CPU interpreter")
+    variant.add_argument("--smp-jit", action="store_true", help="match the offline dual-CPU translator")
     stage(parser.parse_args())

@@ -129,7 +129,64 @@ def agx_result(s, info):
                 pixels_verified=128 * 128 * count if success else 0)
 
 
-def inspect(run, target, *, require_work=False, require_display=False, require_network=False):
+def engine_result(s, *, smp_jit=False):
+    # Match the requested offline engine against a single firmware launch.
+    s = s.replace(b"\r", b"")
+    lines = s.splitlines()
+    inits = [line for line in lines if b"[CSM] Initialized:" in line]
+    starts = [line for line in lines if b"[CSM] Starting " in line]
+    init = (re.fullmatch(rb"\[CSM\] Initialized: RAM=(\d+)MiB \(Low=\d+MiB High=\d+MiB\) "
+                         rb"vCPUs=(\d+) Mode=(\d+) TSO=(\d+) JIT=(\d+)", inits[0])
+            if len(inits) == 1 else None)
+    start = (re.fullmatch(rb"\[CSM\] Starting x86/x86_64 guest: Mode=(\d+) vCPUs=(\d+) "
+                          rb"RAM=(\d+)MiB@0x[0-9A-Fa-f]+ VRAM=0x[0-9A-Fa-f]+ TSO=(\d+) JIT=(\d+) "
+                          rb"Scale=(?:AspectFit|Centered)", starts[0])
+             if len(starts) == 1 else None)
+    agreed = False
+    vcpus = jit = tso = ram_mib = None
+    if init and start:
+        i_ram, i_vcpus, i_mode, i_tso, i_jit = map(int, init.groups())
+        s_mode, s_vcpus, s_ram, s_tso, s_jit = map(int, start.groups())
+        agreed = (i_mode, i_vcpus, i_ram, i_tso, i_jit) == (s_mode, s_vcpus, s_ram, s_tso, s_jit)
+        if agreed:
+            vcpus, ram_mib, tso = s_vcpus, s_ram, s_tso
+            jit = bool(s_jit) if s_jit in (0, 1) else s_jit
+    boot = s.find(b"Volatile CSM boot")
+    ident = s.find(b"chip=0x6031 board=0x46 caps=0x3 ")
+    close = s.find(b"[CSM-POWER] close ack=1")
+    start_pos = s.find(starts[0]) if agreed else -1
+    ordered = (agreed and s.count(b"Volatile CSM boot") == 1
+               and s.count(b"chip=0x6031 board=0x46 caps=0x3 ") == 1
+               and s.count(b"[CSM-POWER] close ack=1") == 1
+               and 0 <= boot < s.find(inits[0]) < ident < start_pos < close
+               and all(s.find(tag) < 0 or (start_pos < s.find(tag) and s.rfind(tag) < close)
+                       for tag in (b"[G7WORK] ", b"[G7LAB] ", b"[G7] Desktop x64 shell build=",
+                                   b"[G7] Live SMC x64 build=", b"[G7] Trackpad block x64 build=")))
+    consistent = ordered and b"[TEMP] Guest-only restart" not in s
+    if smp_jit:
+        ap = b"[GXPSMP] AP=1 JIT=1 TSO=1 shared_clock=1\n"
+        launch = b"[GXPSMP] threads=2 workers=1 online=1\n"
+        consistent = (consistent and s.count(ap) == s.count(launch) == 1
+                      and start_pos < s.find(ap) < s.find(launch) < s.find(b"[GXPSMP] parked=1") < close
+                      and b"[G7] shared physical clock=1\n" in s)
+        ok = consistent and vcpus == 2 and jit is True and tso == 1
+    else:
+        consistent = (consistent and b"[GXPSMP]" not in s and b"[CSM] SMP:" not in s
+                      and re.search(rb"\[CSM-LIVE \d+s\][^\n]*CPUs=(?!1/1\b)", s) is None)
+        ok = consistent and vcpus == 1 and jit is False
+    exits = [line for line in lines if b"[CSM] Guest exited:" in line]
+    exited = (re.fullmatch(rb"\[CSM\] Guest exited: Reason=(\d+) Insns=(\d+) \(Total=(\d+)\) "
+                           rb"RIP=0x[0-9A-Fa-f]+", exits[0])
+              if len(exits) == 1 else None)
+    has_exit = bool(exited and ordered and start_pos < s.find(exits[0]))
+    return dict(passed=bool(ok), launches=len(starts), initialized=len(inits),
+                vcpus=vcpus, jit=jit, tso=tso, ram_mib=ram_mib, consistent=bool(consistent),
+                exit_reason=int(exited[1]) if has_exit else None,
+                instructions=int(exited[3]) if has_exit else None)
+
+
+def inspect(run, target, *, require_work=False, require_display=False,
+            require_network=False, require_interpreter=False, require_smp_jit=False):
     def load(name):
         return json.loads((run / name).read_bytes())
 
@@ -234,6 +291,15 @@ def inspect(run, target, *, require_work=False, require_display=False, require_n
         extra["agx"] = agx_result(s, profile_info)
         outcome = outcome and extra["agx"]["passed"]
     dual = not radio and "AuroraCsmCore.c" in profile_info
+    if require_interpreter or require_smp_jit:
+        key = "smp_jit" if require_smp_jit else "interpreter"
+        require(not (require_interpreter and require_smp_jit) and not require_network
+                and not radio and dual == require_smp_jit and "schema" not in profile_info
+                and target in BUILDS and image == "glass7.hdd" and b"[G7LAB] net_start " not in s,
+                "expected an offline desktop with the selected CPU configuration")
+        extra[key] = engine_result(s, smp_jit=require_smp_jit)
+        outcome = outcome and extra[key]["passed"]
+        require_work = True
     if dual:
         require(image == "glass7.hdd", "SMP requires an offline disk")
         launch = s.find(b"[GXPSMP] threads=2 workers=1 online=1\n")
@@ -286,8 +352,14 @@ if __name__ == "__main__":
     parser.add_argument("--require-work", action="store_true", help="require CPU affinity and GDI readback")
     parser.add_argument("--require-display", action="store_true", help="also require a temporary mode round trip")
     parser.add_argument("--require-network", action="store_true", help="also require Windows DHCP confirmation")
+    engine = parser.add_mutually_exclusive_group()
+    engine.add_argument("--require-interpreter", action="store_true",
+                        help="require an offline single-CPU interpreter desktop")
+    engine.add_argument("--require-smp-jit", action="store_true",
+                        help="require both JITs, both CPUs and an offline desktop")
     args = parser.parse_args()
     result = inspect(args.run, args.target, require_work=args.require_work,
-                     require_display=args.require_display, require_network=args.require_network)
+                     require_display=args.require_display, require_network=args.require_network,
+                     require_interpreter=args.require_interpreter, require_smp_jit=args.require_smp_jit)
     print(json.dumps(result, indent=2))
     raise SystemExit(0 if result["passed"] else 1)

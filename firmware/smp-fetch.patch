@@ -1,0 +1,53 @@
+--- a/AuroraCsmMmu.c
++++ b/AuroraCsmMmu.c
+@@ -1688,6 +1688,21 @@
+ // ---------------------------------------------------------------------------
+ // Linear Memory Read / Write / Fetch (with Software TLB Fast Path)
+ // ---------------------------------------------------------------------------
++
++// Only for a single page, after segmentation and A20 handling. Keep
++// instruction and data reads on the same permission and ordering rules.
++static inline CSM_BOOL CsmTryReadTlb(CSM_MACHINE *M, const CSM_CPU_STATE *Cpu,
++                                     CSM_U64 EffLin, CSM_U32 Size, CSM_BOOL IsUser,
++                                     CSM_BOOL IsExec, void *Out) {
++  CSM_U32 Idx = (CSM_U32)((EffLin >> 12) & CSM_TLB_MASK);
++  const CSM_TLB_ENTRY *E = IsExec ? &Cpu->TlbExec[Idx] : &Cpu->TlbRead[Idx];
++  CSM_U64 Tag = (EffLin & ~0xFFFULL) | (IsUser ? 1ULL : 0ULL);
++  if (E->Tag != Tag || (E->Flags & CSM_TLB_FLAG_RAM) == 0u) {
++    return CSM_FALSE;
++  }
++  CsmRamLoad(M, Cpu, Out, (const CSM_U8 *)(CSM_SIZE)(E->HostAddend + EffLin), Size);
++  return CSM_TRUE;
++}
+ 
+ static CSM_BOOL CsmLinearRead(CSM_MACHINE *M, CSM_U64 Lin, CSM_U32 Size,
+                               CSM_BOOL IsUser, CSM_BOOL IsExec, void *Out) {
+@@ -1702,11 +1717,7 @@
+ 
+   // Fast path: single-page software TLB hit
+   if (CSM_LIKELY(((EffLin & 0xFFFULL) + (CSM_U64)Size) <= 4096ULL)) {
+-    CSM_U32       Idx = (CSM_U32)((EffLin >> 12) & CSM_TLB_MASK);
+-    CSM_TLB_ENTRY *E  = IsExec ? &Cpu->TlbExec[Idx] : &Cpu->TlbRead[Idx];
+-    CSM_U64       Tag = (EffLin & ~0xFFFULL) | CplBit;
+-    if (CSM_LIKELY(E->Tag == Tag && (E->Flags & CSM_TLB_FLAG_RAM) != 0u)) {
+-      CsmRamLoad(M, Cpu, Out, (const CSM_U8 *)(CSM_SIZE)(E->HostAddend + EffLin), Size);
++    if (CSM_LIKELY(CsmTryReadTlb(M, Cpu, EffLin, Size, IsUser, IsExec, Out))) {
+       return CSM_TRUE;
+     }
+     CSM_U64 Phys;
+@@ -1923,6 +1934,15 @@
+ }
+ 
+ CSM_BOOL CsmFetchBytes(CSM_MACHINE *M, CSM_U64 Rip, CSM_U32 Size, CSM_U8 *Out) {
++  // CS has zero base in 64-bit code. Canonicality is constant over a
++  // page. Let the general path handle misses, split fetches and faults.
++  CSM_CPU_STATE *Cpu = CsmCurCpu(M);
++  if ((Cpu->ModeFlags & CSM_MODE_CS64) && Cpu->A20Enabled &&
++      CsmIsCanonical(Rip) && Size != 0u && (Rip & 0xFFFULL) + Size <= 4096ULL &&
++      CsmTryReadTlb(M, Cpu, Rip, Size, Cpu->Cpl == 3u, CSM_TRUE, Out)) {
++    return CSM_TRUE;
++  }
++
+   CSM_U64 Lin;
+   if (!CsmComputeLinear(M, X86_SEG_CS, Rip, Size, CSM_FALSE, CSM_TRUE, &Lin)) {
+     return CSM_FALSE;
