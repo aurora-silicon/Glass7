@@ -185,6 +185,23 @@ fan release. Replaying `receipt.py` with `--require-smp-jit --require-display`
 confirmed dual translation but failed the desktop, bridge and display checks.
 This stop does not explain the earlier USB disconnect at Welcome.
 
+The next two-CPU run reached the logon script. It printed
+`GLASS7_DESKTOP_READY` and `step=boot2_enter` before the same fan deadline
+stopped the run. Neither message checks the shell. Require the
+[`GetShellWindow` result](../tools/g7report.c) and the bridge report before
+counting a desktop pass.
+
+The single-CPU translator then passed on the J516c with the earlier Windows
+7 Professional SP1 x64 disk. The guest reported build 7601, `shell=1`, a live
+SMC and the trackpad block. It verified 4,096 GDI pixels, switched from
+800×600 to 1280×1024 at 32 bpp, passed five readbacks and restored 800×600.
+The SMC acknowledged close and Aura verified fan release. Reproduce with
+the default [offline profile](j516c.md#processor-and-display-checks) and
+`receipt.py "$RUN" win7 --require-work --require-display`. The firmware
+SHA-256 was `af5a0b6ff82f5a801e892ac2909bfae6541c64b8bb6cd3d8966a0232030c744a`.
+The disk and firmware differed between the two profiles, so this comparison
+does not isolate CPU count as the cause of the earlier stops.
+
 ### Offline AGX checks
 
 The first render build stopped in UEFI PrePi before CSM, GPU or disk startup.
