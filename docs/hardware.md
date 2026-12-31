@@ -979,9 +979,13 @@ GPTs and the Arch boot files. The installed profile booted from NVMe
 and reported 640×400, 1024×768 and then 1728×1117 over the
 [status channel](../firmware/nvme/standalone.md#installed-status).
 The final 73 of 100 consecutive samples held 1728×1117. All 100 had
-valid readings from all 16 core temperature sensors. That channel
-cannot inspect Windows processes. The installed profile
-uses the CPU presenter and keeps Arch as the default boot volume.
+valid readings from all 16 core temperature sensors. The status channel
+cannot inspect Windows processes.
+
+The person using the J516c confirmed that the desktop looked sharper
+and Explorer opened on this NVMe boot. Explorer launch time was not
+measured. The installed profile uses the CPU presenter and keeps Arch
+as the default boot volume.
 
 ### Native GPU presentation with the XDDM lab image
 
