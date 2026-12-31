@@ -10,18 +10,17 @@
  
 --- a/src/hv/windows/hv_exc_sysreg.c
 +++ b/src/hv/windows/hv_exc_sysreg.c
-@@ -1071,6 +1071,8 @@
+@@ -1071,6 +1071,7 @@
          }
          if (ctx->regs[1] == HV_CSM_CTL_OP_POWER && hv_csm_power_prepared()) {
              hv_csm_power_read(&ctx->regs[1]);
-+            if (ctx->regs[1] & BIT(4))
-+                hv_g7_dvfs_sample();
++            hv_g7_dvfs_sample();
              ctx->regs[0] = HV_CSM_CTL_ACK;
              return true;
          }
 --- a/src/hv/windows/hv_g7_local.inc
 +++ b/src/hv/windows/hv_g7_local.inc
-@@ -8,6 +8,49 @@
+@@ -8,6 +8,54 @@
  static bool g7_trackpad, g7_served;
  static u32 g7_initial;
  
@@ -39,7 +38,7 @@
 +    u16 cluster[3]; /* command[14:10], current[9:5], target[4:0], unstable[15] */
 +};
 +static struct g7_dvfs_sample g7_dvfs[448];
-+static u64 g7_dvfs_start;
++static u64 g7_dvfs_start, g7_dvfs_last;
 +static u32 g7_dvfs_count, g7_dvfs_dropped;
 +_Static_assert(sizeof(g7_dvfs) + 512 == 4096, "DVFS receipt layout");
 +
@@ -49,8 +48,13 @@
 +    if (!g7_ready || g7_failed || !hv_csm_power_available() || !hv_standalone_mu_active())
 +        return;
 +    u64 now = get_ticks();
++    /* Keep frequency evidence during missing or rate-limited SMC reads.
++     * The boot snapshot is separate from the first runtime sample. */
++    if (g7_dvfs_count > 1 && ticks_to_usecs(now - g7_dvfs_last) < 1000000)
++        return;
 +    if (!g7_dvfs_count)
 +        g7_dvfs_start = now;
++    g7_dvfs_last = now;
 +    u64 ds = ticks_to_usecs(now - g7_dvfs_start) / 100000;
 +    if (ds > 65535 || g7_dvfs_count >= ARRAY_SIZE(g7_dvfs)) {
 +        g7_dvfs_dropped++;
@@ -71,7 +75,7 @@
  bool hv_g7_match(const void *image, size_t bytes)
  {
      u8 digest[32];
-@@ -19,6 +62,8 @@
+@@ -19,6 +67,8 @@
  
  bool hv_g7_prepare(void)
  {
@@ -80,7 +84,7 @@
      if (!xfer_device || !hv_standalone_mu_active() || !hv_csm_power_available() ||
          nvme_session_live() || nvme_fence_active() || g7_scratch)
          return false;
-@@ -35,6 +80,7 @@
+@@ -35,6 +85,7 @@
          return false;
      g7_initial = g7_used;
      g7_ready = true;
@@ -88,12 +92,12 @@
      xfer_device->features |= BIT(30);
      printf("G7NVME: local overlay ready, %u lines in use\n", g7_used);
      return true;
-@@ -55,13 +101,16 @@
+@@ -55,13 +106,18 @@
      if (!g7_publish(G7_TRACE + 16, g7_scratch, 16))
          return false;
      memset(g7_scratch, 0, 4096);
 -    snprintf((char *)g7_scratch, 4096,
-+    snprintf((char *)g7_scratch, 512,
++    int length = snprintf((char *)g7_scratch, 512,
               "G7BOOT1 final=%u failed=%u opened=%u mtp=%u reads=%lu writes=%lu hits=%lu "
 -             "before=%u after=%u serial=%u read_us=%lu write_us=%lu max_read_us=%lu max_write_us=%lu\n",
 +             "before=%u after=%u serial=%u read_us=%lu write_us=%lu max_read_us=%lu max_write_us=%lu "
@@ -104,6 +108,8 @@
 -             ticks_to_usecs(g7_peak_ticks[0]), ticks_to_usecs(g7_peak_ticks[1]));
 +             ticks_to_usecs(g7_peak_ticks[0]), ticks_to_usecs(g7_peak_ticks[1]),
 +             g7_dvfs_count, g7_dvfs_dropped);
++    if (length < 0 || length >= 512)
++        return false;
 +    memcpy(g7_scratch + 512, g7_dvfs, g7_dvfs_count * sizeof(g7_dvfs[0]));
      return g7_publish(G7_TRACE, g7_scratch, 1);
  }

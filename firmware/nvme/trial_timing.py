@@ -11,8 +11,18 @@ import struct
 SAMPLE = struct.Struct("<4H")
 TIMING = re.compile(
     rb"\[G7TIME\] wall=(\d+) pause=(\d+) calls=(\d+) max=(\d+) io=(\d+) "
-    rb"lines=(\d+) display=(\d+) windows=(\d+) late=(\d+) ready=(\d+)"
+    rb"lines=(\d+) display=(\d+) windows=(\d+) late=(\d+) ready=(\d+) "
+    rb"request=(\d+) overmax=(\d+) over1ms=(\d+)\r*\n"
 )
+
+
+def state_fields(name, command, current, target):
+    # The T6031 performance table starts at P2. P1 is a dummy clone.
+    valid = range(1, 7) if name == "ECPU0" else range(2, 22)
+    fields = dict(command=command, current=current, target=target)
+    unmapped = [key for key, value in fields.items() if value not in valid]
+    return dict(**fields, unmapped=unmapped, settling=current != target,
+                command_differs=command != target)
 
 
 def clusters(data):
@@ -25,7 +35,7 @@ def clusters(data):
         raise ValueError("incomplete DVFS trace")
     samples = list(SAMPLE.iter_unpack(data[512:512 + count * SAMPLE.size]))
     times = [row[0] for row in samples]
-    if times[0] or not times[-1] or times != sorted(times):
+    if times[0] or not times[-1] or any(b - a < 10 for a, b in zip(times[1:], times[2:])):
         raise ValueError("invalid DVFS sample times")
     result = {}
     for index, (name, expected) in enumerate((("ECPU0", 5), ("PCPU0", 14), ("PCPU1", 14)), 1):
@@ -39,10 +49,10 @@ def clusters(data):
             stable[(state >> 10, (state >> 5) & 31, state & 31)] += 1
         boot = samples[0][index]
         result[name] = dict(expected=expected, unstable_at_s=unstable,
-                            boot=None if boot & 0x8000 else dict(
-                                command=boot >> 10, current=(boot >> 5) & 31, target=boot & 31))
+                            boot=None if boot & 0x8000 else state_fields(
+                                name, boot >> 10, (boot >> 5) & 31, boot & 31))
         result[name]["runtime"] = [
-            dict(command=cmd, current=cur, target=tgt, samples=n)
+            dict(**state_fields(name, cmd, cur, tgt), samples=n)
             for (cmd, cur, tgt), n in sorted(stable.items())
         ]
     return dict(samples=count, duration_s=times[-1] / 10, clusters=result)
@@ -55,13 +65,17 @@ def timing(serial):
     for a, b in zip(rows, rows[1:]):
         if b[0] <= a[0] or any(y < x for x, y in zip(a, b)):
             raise ValueError("timing counters restarted")
-    wall, pause, calls, _, io, lines, display, windows, late, ready = (
+    wall, pause, calls, _, io, lines, display, windows, late, ready, requested, _, overruns = (
         y - x for x, y in zip(rows[0], rows[-1])
     )
-    if not windows or late > windows or ready > windows * 15 or pause > wall:
+    if not windows or late > windows or ready > windows * 15 or pause > wall or overruns > calls:
         raise ValueError("invalid scheduling counters")
     return dict(reports=len(rows), elapsed_us=wall, cooling_us=pause, cooling_calls=calls,
-                session_max_pause_us=rows[-1][3], disk_us=io, line_accesses=lines,
+                requested_us=requested, overruns_at_least_1ms=overruns,
+                requested_mean_us=round(requested / calls, 2) if calls else None,
+                elapsed_mean_us=round(pause / calls, 2) if calls else None,
+                session_max_pause_us=rows[-1][3], session_max_overrun_us=rows[-1][11],
+                disk_us=io, line_accesses=lines,
                 display_us=display, grants=windows, gaps_at_least_1ms=late,
                 mean_workers_requesting_time=round(ready / windows, 2))
 

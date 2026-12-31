@@ -625,13 +625,17 @@ boot. The regular standalone build does not capture runtime states.
 All eight five-second samples inside the revised first Explorer launch
 reported 16 CPUs online. The EFI timer reported ready and all 90 power
 reports requested a 2 ms delay. Firmware can park the workers during
-this delay after a 4 ms input interval. The reports cannot tell how
-long they actually slept. The monitor spent a total of 2.570 seconds
+this delay after a 4 ms input interval. The regular build's generated
+TimerDxe configuration sets `PcdTimerPeriod` to 100,000 units of 100 ns
+(10 ms). The compiled `CpuSleep` executes `WFI`. A timer event may wake
+the boot CPU late, and other interrupts can wake it sooner. The existing
+reports do not measure elapsed wait time. The monitor spent 2.570 seconds
 on reads and 0.023 seconds on RAM writes across that session.
 
 The [optional timing profile](../firmware/nvme/standalone.md#measure-cpu-states-and-scheduling-pauses)
-was cross-built using the same Aura and Mu revisions. Both mismatched
-Mu profiles were rejected at pairing. The regular build reproduced
+was cross-built using the same Aura and Mu revisions. It now tracks
+elapsed time against each armed timer request and counts waits that
+exceeded the request by at least 1 ms. The regular build reproduced
 byte for byte. Four older receipts lacked DVFS samples and the decoder
 rejected them. No diagnostic boot or measured clock rate is claimed.
 
@@ -639,7 +643,8 @@ rejected them. No diagnostic boot or measured clock rate is claimed.
 | --- | --- |
 | USB console 28 | `b396813910a7228ddc9008489d6ed1466464d64bd5892d28206695cbe0759e79` |
 | USB console 29 | `851c87960ed1d1f02b1aa8b2a4ca0594be9a410046f2da5a96843bdb71af19a6` |
-| Timing Mu | `56225e1abb98d6a55b6eefcb68961bef18260434c4a1c83359a2b893f3161afb` |
+| Initial timing Mu | `56225e1abb98d6a55b6eefcb68961bef18260434c4a1c83359a2b893f3161afb` |
+| Timing Mu with requested durations | `159c4294974f46ac7e752633b913c682e44d7fb1dfe39a8f760e16a02ee1d3ec` |
 
 ### Offline AGX checks
 

@@ -65,34 +65,44 @@
        PollLegacyPower (H, UefiNowNs (H));
 --- a/AuroraCsmUefiHost.c
 +++ b/AuroraCsmUefiHost.c
-@@ -2191,6 +2191,8 @@
+@@ -2191,6 +2191,9 @@
  
  // The interpreter polls input on the BSP even while the x86 guest is halted.
  // Keep sampling independent of Windows, its timer and the monitor process.
 +extern CSM_U64 G7Windows, G7Late, G7Ready, G7PresentNs;
 +STATIC UINT64 G7PauseNs, G7PauseMax, G7PauseCalls;
++STATIC UINT64 G7RequestNs, G7MaxOverrunNs, G7Overruns;
  STATIC
  VOID
  PollLegacyPower (
-@@ -2238,6 +2240,9 @@
+@@ -2238,6 +2241,16 @@
        __atomic_store_n (&H->Machine->GxpCooling, 0u, __ATOMIC_RELEASE);
        CsmWakeEvent ();
        H->Machine->LastPollNs = NowNs;
-+      G7PauseNs += NowNs - StartNs;
-+      G7PauseMax = MAX (G7PauseMax, NowNs - StartNs);
++      // Only count waits which actually armed. PowerDelay uses 100 ns units.
++      UINT64 Requested = H->PowerDelay * 100ULL;
++      UINT64 Elapsed = NowNs - StartNs;
++      UINT64 Overrun = Elapsed > Requested ? Elapsed - Requested : 0;
++      G7RequestNs += Requested;
++      G7PauseNs += Elapsed;
++      G7PauseMax = MAX (G7PauseMax, Elapsed);
++      G7MaxOverrunNs = MAX (G7MaxOverrunNs, Overrun);
++      if (Overrun >= 1000000ULL) ++G7Overruns;
 +      ++G7PauseCalls;
      }
    }
  
-@@ -2439,6 +2444,11 @@
+@@ -2439,6 +2452,13 @@
              M->Ps2.MouseId));
      // Glass7: all framebuffer capture/uploads suppressed.
      (VOID)CaptureOff;
 +    // Use a fresh matching wall timestamp since NowNs predates PollLegacyPower.
-+    DEBUG ((DEBUG_ERROR, "[G7TIME] wall=%Lu pause=%Lu calls=%Lu max=%Lu io=%Lu lines=%Lu display=%Lu windows=%Lu late=%Lu ready=%Lu\r\n",
++    DEBUG ((DEBUG_ERROR, "[G7TIME] wall=%Lu pause=%Lu calls=%Lu max=%Lu io=%Lu lines=%Lu display=%Lu windows=%Lu late=%Lu ready=%Lu "
++            "request=%Lu overmax=%Lu over1ms=%Lu\r\n",
 +            (UefiNowNs (H) - H->StartNs) / 1000ULL, G7PauseNs / 1000ULL,
 +            G7PauseCalls, G7PauseMax / 1000ULL, G7IoNs / 1000ULL, G7Lines,
-+            G7PresentNs / 1000ULL, G7Windows, G7Late, G7Ready));
++            G7PresentNs / 1000ULL, G7Windows, G7Late, G7Ready,
++            G7RequestNs / 1000ULL, G7MaxOverrunNs / 1000ULL, G7Overruns));
      H->LastStatNs    = NowNs;
      H->LastStatInsns = TotInsns;
      CSM_U64  Hw4K = 0, Hw2M = 0, HwBail = 0, HwCr3 = 0;

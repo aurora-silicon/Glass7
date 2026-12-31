@@ -131,8 +131,10 @@ git -C "$AURA" apply "$PWD/firmware/nvme/aura-j516c-dvfs.patch"
 ~~~
 
 The monitor samples all three J516c clusters before guest entry and at
-valid temperature polls. It reads the command on both sides of the status
-register read. A busy or changing request counts as unstable. These reads
+power polls, even when a temperature reading fails. After the boot sample
+it records at most one runtime sample per second. It reads the command
+on both sides of the status register read. A busy or changing request
+counts as unstable. These reads
 do not set voltages, clocks or thermal policy. The first 512 bytes of the
 existing receipt hold the summary and the rest of that 4 KiB block holds
 up to 448 timestamped samples. Keep the [receipt](#check-two-real-boots)
@@ -147,13 +149,18 @@ T6031 uses the T8112 status layout. The J516c boot commands are P5 for
 ECPU0 and P14 for PCPU0 and PCPU1. The corresponding operating points
 are 2.484 and 3.516 GHz. Status samples can expose a lower operating
 state between requests. They cannot measure cycle rate or prove the
-clock stayed constant between samples. Treat zero, unknown, unstable
-or dropped samples as inconclusive.
+clock stayed constant between samples. The decoder flags unmapped fields
+outside P1–P6 for ECPU0 or P2–P21 for either performance cluster. The
+performance cluster's P1 is a placeholder. A difference between current
+and target can indicate a transition. Treat these readings and unstable
+samples as inconclusive. The decoder rejects dropped samples.
 
 Mu emits cumulative `G7TIME` counters at the existing five-second
 interval. The decoder takes differences between the first and last
-complete reports retained in the UART ring. The maximum pause covers
-the session through the last report. Disk time excludes nested power
+complete reports retained in the UART ring. Compare `requested_mean_us`
+with `elapsed_mean_us` for the same armed waits. The count of overruns
+of at least 1 ms uses that interval. The maximum pause and maximum
+overrun cover the session through the last report. Disk time excludes nested power
 polls. A late grant spans at least two 500 µs scheduler windows and can
 include a cooling pause. The remaining time includes guest idle time,
 interrupts and translation. Leave both trial options and this extra
