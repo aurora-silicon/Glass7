@@ -95,11 +95,20 @@ a VMware SVGA 3D adapter for hardware-backed Direct3D 9Ex and Aero Glass.
 Build the guest checks with `make aero-x64`. Neither configuration changes
 the installed Glass7 display package.
 
-The separate [WDDM 1.1 trial](drivers/graphics/wddm/) runs a Glass7
-software display miniport and a CPU-based Direct3D 9/9Ex user-mode
-driver on Aurora's virtual VGA adapter. It requires
-the opt-in IRQ profile and a disposable Windows 7 SP1 x64 image. Use
+The [WDDM 1.1 trial](drivers/graphics/wddm/) runs a Glass7 display
+miniport and Direct3D 9/9Ex user-mode driver on Aurora's virtual VGA
+adapter. It requires the opt-in IRQ profile and a disposable Windows 7
+SP1 x64 image. Use
 `make wddm-x64` with the WDK and SDK to build the package and probes.
+
+The [combined J516c trial](firmware/agx/TRIANGLE.md#combined-ram-profile)
+can run opaque triangle batches and desktop conversion on the G15C in
+one Windows session. Firmware switches GPU address spaces after the
+previous job completes. Windows still uses software vertex processing,
+texture sampling and depth/stencil tests. The CPU applies coverage to
+the guest surface and copies the converted image to the panel.
+The [Mesa shader compiler](tools/agx-shaders/) runs offline. Check
+[live DWM composition](drivers/graphics/wddm/AERO_NOTES.md) separately.
 
 ## Build
 
