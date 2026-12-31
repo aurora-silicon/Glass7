@@ -6,9 +6,11 @@
 #include <dispmprt.h>
 
 // GPU offsets in this interval are backed by VidMm-locked guest pages, never
-// by guest physical addresses supplied by a command stream.
+// by guest physical addresses supplied by a command stream. Increasing
+// the mapping limit allocates a larger pointer table, not dedicated VRAM.
+// BAR0 is still 16 MiB. VidMm supplies pages as needed.
 #define APERTURE_BASE 0x10000000u
-#define APERTURE_BYTES (32u * 1024 * 1024)
+#define APERTURE_BYTES (128u * 1024 * 1024)
 #define APERTURE_PAGES (APERTURE_BYTES / PAGE_SIZE)
 
 typedef struct {

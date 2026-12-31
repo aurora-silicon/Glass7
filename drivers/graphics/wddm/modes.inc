@@ -208,6 +208,17 @@ static NTSTATUS G7EnumVidPnCofuncModality(IN_CONST_HANDLE ctx,
 static void dispi(ADAPTER *a, UINT index, USHORT value) {
     WRITE_REGISTER_USHORT(a->regs + 0x280 + index, value);
 }
+static void scanout(ADAPTER *a) {
+    UINT pixels = a->offset / 4u;
+    USHORT y = (USHORT)(pixels / WIDTH);
+    USHORT x = (USHORT)(pixels % WIDTH);
+    // Clear X_OFFSET before updating Y_OFFSET so no intermediate (x, y) pair
+    // can exceed VRAM bounds, while keeping offset 0 identical to (0, 0).
+    dispi(a, 8, 0);
+    dispi(a, 9, y);
+    if (x)
+        dispi(a, 8, x);
+}
 static NTSTATUS G7CommitVidPn(IN_CONST_HANDLE ctx, IN_CONST_PDXGKARG_COMMITVIDPN_CONST q) {
     ADAPTER *a = ctx;
     trace("Commit", q->AffectedVidPnSourceId);
@@ -245,8 +256,7 @@ static NTSTATUS G7CommitVidPn(IN_CONST_HANDLE ctx, IN_CONST_PDXGKARG_COMMITVIDPN
         dispi(a, 3, 32);
         dispi(a, 4, 0xc1);
         dispi(a, 6, WIDTH);
-        dispi(a, 8, 0);
-        dispi(a, 9, (USHORT)(a->offset / (WIDTH * 4)));
+        scanout(a);
     }
     return STATUS_SUCCESS;
 }
@@ -260,12 +270,12 @@ static NTSTATUS G7SetVidPnSourceAddress(IN_CONST_HANDLE ctx,
     if (!q->hAllocation)
         return STATUS_SUCCESS;
     if (q->PrimarySegment != 1 || q->PrimaryAddress.HighPart ||
-        q->PrimaryAddress.LowPart % (WIDTH * 4) ||
-        q->PrimaryAddress.LowPart > a->bytes - WIDTH * HEIGHT * 4)
+        (q->PrimaryAddress.LowPart & 3u) || WIDTH * HEIGHT * 4u > a->bytes ||
+        q->PrimaryAddress.LowPart > a->bytes - WIDTH * HEIGHT * 4u)
         return STATUS_INVALID_PARAMETER;
     a->offset = q->PrimaryAddress.LowPart;
-    if (a->mode)
-        dispi(a, 9, (USHORT)(a->offset / (WIDTH * 4)));
+    if (a->mode && a->regs)
+        scanout(a);
     return STATUS_SUCCESS;
 }
 static NTSTATUS G7SetVidPnSourceVisibility(IN_CONST_HANDLE ctx,
