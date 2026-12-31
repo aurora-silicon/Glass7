@@ -1114,3 +1114,99 @@ Explorer         38de9d25b5394a657a1cdf3ed8ce8ab2b13dc49026177b94a51678b2709f8b1
 Transfer         92ef98006593cc2e223b63c74292f92c056f7be3b9b6849e8029d495b3688cef
 QEMU receipt     ff19c9a1a21ab211a4f1ed2f6db1aba5f8687bf9e6b3cb543526f1b4ca098ac2
 ~~~
+
+## Windows 7 Direct3D and Aero on 31 December 2026
+
+Glass7 `6aed9617b23c7e4f52fdde2288d72044b55d3999`, Windows 7
+Professional SP1 x64 build 7601. Follow the [graphics lab](../tools/aero/)
+with separate copies for each adapter. The three executables rebuilt
+byte-for-byte with `make -B aero-x64`.
+
+**Hosted WDDM on the development Mac.** An Apple M5 Max ran the arm64
+Aero on Apple Silicon v1.1.0 runtime with two emulated Westmere CPUs,
+2 GiB of guest RAM and SVGA3D vGPU9. On a copy starting with XDDM the
+display-only install succeeded. On the next boot WinSAT completed and
+Windows applied the Aero theme. A third boot passed VERIFY.CMD. DXGI
+and D3D9 both reported 15ad:0405. Windows used WDDM 1.0 and the adapter
+LUID from Direct3D 9Ex matched the kernel adapter. The host logged
+DXVK resources on the M5 Max through MoltenVK. The display package
+reported version 8.16.1.24.
+
+The fixed-function draw matched five pixels, the shader draw matched
+two and the 9Ex draw matched two. All three presents returned S_OK.
+After drawing, the DWM composition and transparency checks passed with
+red and blue channel changes of 132 and 110. Hardware device creation for
+D3D11 returned DXGI_ERROR_UNSUPPORTED. WARP reached feature level 10_1.
+
+**Standalone firmware emulator on the development Mac.** A separate
+16-vCPU, 2 GiB AuroraCsm run booted a disposable XDDM image with disk
+writes in memory. The logon hook ran before the visible desktop was
+ready. The first test lost serial data during multi-kilobyte bursts.
+DXGI returned DXGI_STATUS_OCCLUDED even though the offscreen pixels
+matched. The revised launcher waited for Explorer and a successful
+display dry run, then sent compact reports. Readiness took three checks.
+WARP rendered the same 256×256 frame as the hosted run. It presented
+through DXGI with all three screen colors verified. The inbox D3D9
+HAL was unavailable. App-local x64 SwiftShader completed all nine
+D3D9/9Ex pixel checks using software. Windows reported themes enabled
+and composition disabled. The guest restarted with exit reason 2.
+
+SHA-256 of the private evidence and reproducible executables
+
+~~~text
+G7D3D.EXE       f5cb1e5e7666a44f8c03749ebd9cc1f872c9fd7944526a62ff170b20b9a69f19
+G7D11.EXE       f373fbeaa6800ea41d2258ee112e61b2e1aa3d85d822a9705ae4e6051437ab53
+G7GLASS.EXE     510441cc47d010b73fecb5a23d2d3f6cdf856251199907a58750dd00a77a06cb
+WDDM COM1       77fbfbcd9d39b9a2f4a9ffe9ae4aa77bbe267cf823d5c04e15cbcd749ae8084f
+WDDM receipt    545161c371e5b70ea2188c90deb800652bb71c87777201c7d0394406cfbb2423
+CSM COM1        8f03ac5dc490d6a4415eff565f19a3a6443388223d5e739efa1ae676d2bf144f
+CSM receipt     1b8af946efe2d9affcb39507fda456467054763c06227642c6edf96928fe0797
+~~~
+
+### J516c RAM trial
+
+The 16-core M3 Max booted the XDDM test image from a 1,562-block
+RAM seed. The receipt and guest COM1 are independent of the hosted VM.
+The temporary Aura build used the separate `G7D331` directory for both
+path literals in the chunk loader, the matching `winmu` argument and
+a one-shot marker. The installed `Glass7` directory was left in place.
+The trial limit was 480 seconds.
+
+Windows needed two attempts before Explorer and the display were ready.
+The inbox driver reported no WDDM adapter, no D3D9 HAL and no composition.
+The private x64 SwiftShader DLL reported software rendering, matched
+all five fixed-function and four shader/9Ex test pixels, and presented
+all three draws. WARP feature level 10_1 rendered the same frame as
+both offline guests (`0x8034A70563E2F3CD`). DXGI presented it with
+S_OK and the RGB patches matched on screen. Neither software path
+provided G15C Direct3D acceleration or desktop composition.
+
+The firmware reported 3,221 disk writes in the RAM trial. All 15
+secondary CPUs parked, G15C powered down and Windows exited with
+reason 2. From Arch, the 24 GiB sealed base, both maps, all 18,749
+mapped blocks, GPT and boot hashes matched the state immediately
+after the first normal Windows restart. The staged files were removed
+and the installed Aura and Mu hashes matched the previous pair.
+
+~~~text
+Trial Aura       bbc8e30a95d01489f0220a1cb548922f6a92b479a5d12462b10ea74d2c5ea633
+Trial Mu         a6c26f1538c612e04794cbeb5d8e2703d56697b58f7332619b248139c38386c2
+Trial image      c8944ff34d99ebf18f57c0e5a9d4e504b81f6cb96a76b99f326e2caa5c9fe04b
+Windows COM1     30e90f9393405f6108ecc570b212c4c73450cdb5efcd9fad90aaa13ff3c8246f
+Firmware record  1ac45251d51149e315c8db389ec8ef0c1ed0fe17d0486c7d5e6d9ebb212a8b7d
+Combined JSON    3e4b1b34c45bab33849a643b63b508078f1ce42be9a21dd515ad3f6c822cd83c
+~~~
+
+The restored NVMe session reported Windows build 7601, 16 processors,
+the Explorer shell and the original 1728×1117×32 XDDM package with no
+device error or restart pending. The 80-sample monitor captured 50
+samples in that mode with 260 additional G15C frames. No software D3D
+DLL, WDDM package or theme change was applied to the installed disk.
+A separate windowed SDL boot on the development Mac repeated all three
+hosted graphics checks with the same frame hash and glass measurements.
+
+~~~text
+Restored monitor 93322b3c63979fab0de875735250b9e3e0edb3a334085dc28c994e104b18fc37
+Restored USB     fc85bf3575e5e1edf038a7b542950950abe114eb5466a640009a5670b301d53f
+Windowed JSON    f727caa85833021404ebe12077bb7921337eabbd6b31080d840513e1b51f567b
+~~~

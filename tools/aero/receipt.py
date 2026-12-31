@@ -6,6 +6,7 @@ from hashlib import sha256
 import json
 from pathlib import Path
 import re
+import sys
 
 
 def require(ok, reason):
@@ -105,14 +106,43 @@ def standalone(path):
                 glass=False, inbox=baseline, **rendering(lines[split:], False))
 
 
+def firmware(path, previous):
+    """Require a fresh RAM trial, the G15C presenter and a normal guest reboot."""
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "firmware"))
+    from nvme import trial_timing
+
+    record = trial_timing.report(path, previous)
+    data = trial_timing.read_receipt(path)
+    require(data.startswith(b"G7RAM1 ") and sha256(data).hexdigest() == record["sha256"],
+            "expected a consistent RAM-only trial")
+    serial = data[65536:]
+    milestones = (b"[G7AGX] mode 4 0 0", b"[G7AGX] compute-pass D1 ",
+                  b"[G7AGX] desktop-ready D80 8BA D80", b"[G7GPU] first frames=1 ",
+                  b"[GXPSMP] parked=15", b"[G7AGX] power-off 0 0 0",
+                  b"[CSM-POWER] close ack=1", b"Guest exited: Reason=2 ")
+    require(not re.search(rb"\[G7GPU\] (abort|fallback-cpu)|\[G7AGX\] idle-fault", serial),
+            "GPU fault or fallback")
+    for marker in milestones:
+        _, found, serial = serial.partition(marker)
+        require(found, f"missing firmware event {marker!r}")
+    return dict(sha256=record["sha256"], guest_reboot=True, g15c_presentation=True,
+                timed_interval_us=record["timing"]["elapsed_us"])
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--hosted", type=Path, metavar="BOOT_DIR")
     source.add_argument("--standalone", type=Path, metavar="SERIAL_LOG")
+    parser.add_argument("--firmware", type=Path, metavar="J516C_RECEIPT")
+    parser.add_argument("--previous", type=Path, metavar="PREBOOT_RECEIPT")
     args = parser.parse_args()
+    if bool(args.firmware) != bool(args.previous) or (args.firmware and not args.standalone):
+        parser.error("use --firmware and --previous together with --standalone")
     try:
         result = hosted(args.hosted) if args.hosted else standalone(args.standalone)
+        if args.firmware:
+            result["firmware"] = firmware(args.firmware, args.previous)
     except (OSError, ValueError, KeyError) as error:
         parser.error(str(error))
     print(json.dumps(result, indent=2))

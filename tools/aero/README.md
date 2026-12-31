@@ -137,5 +137,13 @@ an app-local renderer reporting software, the same nine D3D9 pixel checks
 and an exact D3D11 frame hash. G7D11 draws with embedded shader model 4
 bytecode and checks readback and three visible colors. An occluded DXGI
 present can fall back to a verified GDI copy. The receipt names both the
-renderer and the final presentation path. The serial log alone cannot
-identify the physical host. Retain the independent firmware receipt.
+renderer and the final presentation path.
+
+To verify a J516c run, include the 128 KiB trial record and the same
+region saved before the trial. The verifier rejects an unchanged record,
+a persistent disk session, a G15C fallback or a missing guest restart.
+
+~~~sh
+python3.12 -B tools/aero/receipt.py --standalone "$COM1" \
+  --firmware "$LAB/receipt.bin" --previous "$LAB/preboot.bin" >"$LAB/j516c.json"
+~~~
