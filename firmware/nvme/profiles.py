@@ -1,4 +1,5 @@
 """Keep the paired J516c build and the Mu overlay on the same feature set."""
+from pathlib import Path
 
 OPTIONS = {
     "--trial-timing": "measure elapsed cooling, display and I/O time",
@@ -15,13 +16,20 @@ OPTIONS = {
 def add_options(parser):
     for flag, help_text in OPTIONS.items():
         parser.add_argument(flag, action="store_true", help=help_text)
+    parser.add_argument("--agx-present", nargs=2, type=Path, metavar=("GLASS", "SHADERS"),
+                        help="G15C desktop conversion using a public Glass checkout and compiled bundle")
 
 
 def flags(args):
-    return [flag for flag in OPTIONS if getattr(args, flag[2:].replace("-", "_"))]
+    result = [flag for flag in OPTIONS if getattr(args, flag[2:].replace("-", "_"))]
+    if args.agx_present:
+        result.extend(["--agx-present", *map(str, args.agx_present)])
+    return result
 
 
 def validate_options(parser, args):
+    if args.agx_present and (not args.trial_console or args.fast_display or not args.adaptive_cooling):
+        parser.error("--agx-present requires --trial-console --adaptive-cooling and excludes --fast-display")
     if args.live_status and args.trial_console:
         parser.error("--live-status excludes --trial-console")
     if args.adaptive_cooling and not (args.trial_console or args.live_status):

@@ -41,6 +41,8 @@ def header(args):
     if sha256(image).hexdigest() != meta["firmware"]["sha256"] or sha256(touch).hexdigest() != TRACKPAD_SHA256:
         raise ValueError("firmware digest mismatch")
     with args.out.open("x") as dst:
+        if args.agx_present:
+            dst.write("#define G7_AGX_PRESENT\n")
         if args.live_status:
             dst.write("#define G7_LIVE_STATUS\n")
         if args.trial_capture:

@@ -1,5 +1,9 @@
 # Glass7 Opt-In Offline J516c AGX Firmware Self-Test (`firmware/agx`)
 
+For the 16-CPU Windows 7 [desktop presentation trial](present/),
+use the standalone firmware tools. This page describes the separate
+single-CPU self-tests that finish before guest startup.
+
 Standalone opt-in offline **J516c (T6031 / Mac15,9 / M3 Max / G15C)** AGX
 firmware self-test overlay for **Glass7** (Windows Vista SP2 / 7 SP1 / 8.1
 x64 under Mu `AuroraCsm`).

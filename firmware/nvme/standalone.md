@@ -185,6 +185,7 @@ Only pair.py takes `--trial-capture`.
 | --- | --- | --- |
 | Disposable COM1 | `--trial-timing --trial-console` | `aura-j516c-dvfs.patch`, `aura-console.patch` |
 | Adaptive COM1 | previous flags plus `--adaptive-cooling` | `aura-thermal-trial.patch`, `aura-j516c-dvfs.patch`, `aura-console.patch` |
+| G15C desktop trial | Adaptive COM1 plus `--agx-present "$GLASS" "$SHADERS"` | Adaptive COM1 patches then `aura-agx-present.patch` |
 | Installed status | `--trial-timing --live-status` | `aura-thermal-trial.patch`, `aura-live-status.patch` |
 
 The default cooling floor remains 2 ms. With `--adaptive-cooling` the

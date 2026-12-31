@@ -720,8 +720,8 @@ against integer CPU output. This is offscreen work on the development
 host. The [G15C compiler](../firmware/agx/present/COMPILER.md) produced
 identical code and bundle headers on repeat builds with Aurora Mesa
 `0c1abc0aaa158b7634f426c27fe46c9f6c8dc296`. The compiled kernel is
-776 bytes. No AGX submission or accelerated Windows desktop on the
-J516c has been verified.
+776 bytes. See [the hardware trials](#j516c-g15c-desktop-trials) for
+the subsequent standalone runs.
 
 ### Windows event log verification
 
@@ -809,6 +809,67 @@ For the combined build, use `--trial-timing --trial-console --ide-only
 only on the Aura pair. Keep the original display path and EFI tick.
 For persistent use, replace `--trial-console` with `--live-status` and
 omit `--trial-capture`. The installed monitor sends counters only.
+
+### J516c G15C desktop trials
+
+On 31 December 2026 the 16-vCPU Windows 7 Professional SP1 x64 guest
+(build 7601) ran the [standalone presenter](../firmware/agx/present/)
+on the M3 Max. The starting Glass7 revision was `e46091ed9b0c` and the
+Mu export was `f7f88f02b73211e4451894990981be99b3d84dab`. JIT, hardware
+paging, TSO and adaptive cooling stayed enabled. The trial used a private
+RAM disk overlay with one IDE disk. Windows retained its inbox driver.
+
+The firmware submitted a compute job to the 40-core G15C and compared
+all 209 output pixels with an independent CPU calculation. It then
+converted the guest's live 640×400, 1024×768 and 800×600 framebuffers
+for the 3456×2234 panel. At 800×600 the GPU produced a centered
+2978×2234 rectangle. The host sampled the results and copied verified
+bands to scanout. Windows still draws the original framebuffer. The
+test does not establish accelerated GDI, Aero or Direct3D.
+
+Three early runs lost COM1 replies after the shell became ready. The
+second and third runs each opened and closed one Explorer window with
+new GPU frames, then lost the second reply. The watchdog returned to
+Arch. Those receipts lack a normal exit and do not qualify. Moving the
+private output to dedicated cacheable pages and using wide panel stores
+reduced the display counter at the 50-second sample from 7.313 seconds
+to 0.583 and 0.589 seconds. Two earlier CPU boots measured 0.467 and
+0.466 seconds. These are cumulative times across different boots with
+different frame counts. They do not demonstrate an overall speedup.
+
+In the next trial the disposable console waited 20 seconds before
+opening COM1. Host probes started 76 seconds after USB appeared.
+All six Explorer views responded and closed, with 441 completed copies
+across those intervals. The final periodic sample counted 1,200 copies,
+including 1,192 partial updates. Windows acknowledged completion. All
+15 workers parked, GPU shutdown returned zero and power close was
+acknowledged. The experimental interrupt retry was unused and removed.
+This run predates per-request CRC matching. Private trial SHA-256
+`966a78fb1f2fb8f25b87fe4ac30fb4d2b246b6fe235112089dd4ed4ad5ae920b`.
+
+The final run used the unmodified Windows console. Only the host delayed
+its first request. The verifier matched all 18 requests to replies from
+Windows and active GPU frame counts. The six responsive view times were
+2,203, 1,515, 1,469, 1,735, 2,703 and 2,859 ms. The frame counter
+advanced by 72, 61, 60, 62, 88 and 91 copies during those intervals.
+At the last periodic sample, 1,070 of 1,080 copies were partial and
+5,257 unchanged frames had skipped submission. Over 110.07 seconds of
+complete timing intervals, the display path used 1.473 seconds.
+The 50-second counter read 0.582 seconds. The cause of the earlier
+serial stalls remains unknown. Delaying the probes is a tested workaround.
+
+All workers parked, AGX powered off and the SMC acknowledged closure.
+Across all five trials the 24 GiB base, both map banks, all 4,525 live
+blocks, both GPT copies and the regular startup files matched preflight.
+Swapping two same-length request IDs or reusing the previous receipt
+caused verification to fail. The regular persistent profile retains CPU
+presentation. The GPU path is limited to the disposable trial.
+
+| Final artifact | SHA-256 |
+| --- | --- |
+| Mu firmware | `e96ba24f22e2af323badc941727e61861cd65090152baa10131b63d67a44c2d3` |
+| Aura | `6e9dc79ab759fa739f012406c1bcb9d6e01061258cba657eb72ecaf84385a2bd` |
+| Private trial receipt | `275b0c7e90e40b1c1bb9908a8bb86543055dfe802c0059a200c824d5413cbb36` |
 
 On 31 December 2026 the J516c returned these guest times in milliseconds.
 The shell column is the first positive status sample since Windows started.

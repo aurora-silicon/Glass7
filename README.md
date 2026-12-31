@@ -69,6 +69,13 @@ startup. Two color passes and three depth passes matched the expected
 Windows still uses its inbox display driver. Direct3D and OpenGL in
 Windows cannot submit work through this test.
 
+The separate [Windows 7 desktop trial](firmware/agx/present/) runs
+G15C compute while the 16-CPU guest is live. Firmware snapshots the
+guest framebuffer, scales changed bands and converts them to 30-bit
+color on the GPU, then copies the checked result to the built-in panel.
+This opt-in path uses a disposable disk and the Windows inbox driver.
+It provides no Direct3D, Aero or guest GPU interface.
+
 ## Build
 
 Use GNU Make, Python 3.12 and MinGW-w64. The desktop target needs the x86-64 cross compiler. The inventory target also uses the i686 compiler.

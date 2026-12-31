@@ -50,7 +50,7 @@ def frame(body):
     return b"\n%s %08X\n" % (body, zlib.crc32(body))
 
 
-def request(fd, command, timeout):
+def request(fd, command, timeout, *, include_id=False):
     if command not in COMMANDS:
         raise ValueError("unknown command")
     tag = secrets.token_hex(4).upper().encode()
@@ -82,7 +82,10 @@ def request(fd, command, timeout):
             if not re.fullmatch(rb"(?: [a-z_][a-z0-9_]{0,19}=[0-9]{1,10})+", body[11:]):
                 continue
             fields = {k: int(v) for k, v in (pair.split("=") for pair in body[12:].decode().split())}
-            return dict(command=command, host_ms=round(1000 * (time.monotonic() - start)), fields=fields)
+            result = dict(command=command, host_ms=round(1000 * (time.monotonic() - start)), fields=fields)
+            if include_id:
+                result["request_id"] = tag.decode("ascii")
+            return result
         if len(buf) > 255:
             buf = bytearray(b"?")
     raise TimeoutError(f"no valid {command} reply in {timeout:g}s")

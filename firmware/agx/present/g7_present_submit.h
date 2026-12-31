@@ -1,0 +1,111 @@
+/* SPDX-License-Identifier: MIT */
+#ifndef G7_PRESENT_SUBMIT_H
+#define G7_PRESENT_SUBMIT_H
+
+/*
+ * Freestanding ARM64 G15C (J516c / T6031 / M3 Max / 26B123 & 26C60) native
+ * compute dispatch backend for Glass7 desktop presentation.
+ *
+ * Uses public AuroraSilicon/drivers/AppleAgxWddm/core G15C APIs directly by
+ * reference and private retained DMA buffers only (never maps physical GOP).
+ * Leaves GPU power lifecycle strictly to the parent platform.
+ */
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "agxw_agx3_boot.h"
+#include "agxw_agx3_job.h"
+#include "g7_present.h"
+
+#if defined(__cplusplus)
+extern "C" {
+#endif
+
+#define G7P_SUBMIT_PAGE_SIZE          UINT64_C(0x4000)
+#define G7P_SUBMIT_MAX_SRC_WIDTH      UINT32_C(2048)
+#define G7P_SUBMIT_MAX_SRC_HEIGHT     UINT32_C(1536)
+#define G7P_SUBMIT_MAX_SRC_PITCH      UINT32_C(2048)
+#define G7P_SUBMIT_MAX_DST_PITCH      UINT32_C(4096)
+#define G7P_SUBMIT_MAX_DST_HEIGHT     UINT32_C(2304)
+
+/* Private allocator role, never transmitted to AGX or the guest. */
+#define G7P_MEM_READBACK UINT32_C(0x47375242)
+#define G7P_READBACK_BYTES (UINT64_C(4) * G7P_SUBMIT_MAX_DST_PITCH * G7P_SUBMIT_MAX_DST_HEIGHT)
+
+/* Bounded wait policy: cold initial startup allows 2.0 s; steady-state submits
+ * use a subsecond 500 ms deadline and poll backstop so parent thermal polling
+ * stays live and leaves headroom to terminate and power off cleanly. */
+#define G7P_SUBMIT_POLL_STEP_US       UINT32_C(50)
+#define G7P_SUBMIT_STARTUP_TIMEOUT_US UINT64_C(2000000) /* 2.0 s */
+#define G7P_SUBMIT_STARTUP_MAX_POLLS  UINT32_C(45000)   /* counter-stall backstop */
+#define G7P_SUBMIT_NORMAL_TIMEOUT_US  UINT64_C(500000)  /* 500 ms subsecond */
+#define G7P_SUBMIT_NORMAL_MAX_POLLS   UINT32_C(12000)   /* counter-stall backstop (~600 ms) */
+
+enum g7_present_submit_result {
+    G7P_SUBMIT_OK              =  0,
+    G7P_SUBMIT_ERR_ARGUMENT    = -1,
+    G7P_SUBMIT_ERR_BOUNDS      = -2,
+    G7P_SUBMIT_ERR_STATE       = -3,
+    G7P_SUBMIT_ERR_BUSY        = -4,
+    G7P_SUBMIT_ERR_BUNDLE      = -5,
+    G7P_SUBMIT_ERR_ALLOC       = -6,
+    G7P_SUBMIT_ERR_UAT         = -7,
+    G7P_SUBMIT_ERR_PUBLISH     = -8,
+    G7P_SUBMIT_ERR_JOB_OPEN    = -9,
+    G7P_SUBMIT_ERR_INVALID_CMD = -10,
+    G7P_SUBMIT_ERR_SUBMIT      = -11,
+    G7P_SUBMIT_ERR_TIMEOUT     = -12,
+    G7P_SUBMIT_ERR_FAULT       = -13,
+    G7P_SUBMIT_ERR_READ_PHYS   = -14
+};
+
+struct g7_present_submit_status {
+    uint32_t initialized;
+    uint32_t closed;
+    uint32_t faulted;
+    uint32_t context;
+    uint32_t verified_pages;
+    uint32_t submits;
+    uint32_t retirements;
+    uint32_t last_generation;
+    uint32_t last_polls;
+    int32_t  last_error;
+    int32_t  last_upstream_status;
+    uint64_t last_tag;
+    uint64_t ttb0;
+    uint64_t ttb1;
+    uint64_t last_gpu_start;
+    uint64_t last_gpu_end;
+    uint64_t last_elapsed_us;
+};
+
+/* Open the single-shot native G15C compute presentation session on a running
+ * J516c boot instance. Allocates all private DMA buffers in strict 16 KiB page
+ * multiples through ops->allocate, maps them into a guarded 42/42 user UAT VM,
+ * installs g7_present_bundle.h at its fixed VAs, and opens the G15C compute
+ * job context. Returns 0 on success or a negative g7_present_submit_result. */
+int g7_present_open(struct agxw_g17_boot *boot,
+                    const struct agxw_g17_job_ops *ops);
+
+/* Snapshot touched source rows into private GPU DMA, dispatch the G15C compute
+ * shader synchronously, wait within bounded deadlines, and verify hardware
+ * retirement and request identity before publishing *result. On success returns
+ * 0 and sets *result to the private GPU output buffer CPU alias (valid until
+ * the next submit). Any runtime/hardware/verification failure is terminal and
+ * leaves *result == NULL. */
+int g7_present_submit(const struct g7_present *params,
+                      const uint32_t *source,
+                      uint32_t **result);
+
+/* Close the presentation session cleanly and idempotently. Retains firmware-
+ * visible DMA/UAT mappings and leaves GPU power-off strictly to the parent. */
+void g7_present_close(void);
+
+void g7_present_submit_get_status(struct g7_present_submit_status *out);
+
+#if defined(__cplusplus)
+}
+#endif
+
+#endif /* G7_PRESENT_SUBMIT_H */

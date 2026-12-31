@@ -4,18 +4,25 @@
  *
  * The firmware and UAT walker can retain pointers after errors. Use one
  * non-recycling reserved pool, run at most once per firmware session, and
- * always power the GPU cleanly off before x86/x86_64 guest execution.
+ * power the GPU off before guest execution in modes 1-3. Only the
+ * RAM-only desktop profile retains it until the presenter stops.
  *
  * Build modes (G7_AGX_MODE):
  *   1 = boot-only (RTKit boot + power-off, no GPU submission)
  *   2 = render    (2-pass 128x128 TA+FS triangle submission + 32,768-px readback)
  *   3 = depth     (3-pass 128x128 Z32F ZLS occlusion + 49,152 color + Z readback)
+ *   4 = desktop   (private compute surfaces, BSP-owned until teardown)
  */
 #include "g7_agx_platform.h"
 #include <string.h>
 
 #ifndef G7_AGX_MODE
-#error "G7_AGX_MODE must be defined (1=boot-only, 2=render, 3=depth)"
+#error "G7_AGX_MODE must be defined (1=boot-only, 2=render, 3=depth, 4=desktop)"
+#endif
+
+#if G7_AGX_MODE == 4
+#include "g7_present.h"
+#include "g7_present_submit.h"
 #endif
 
 #if G7_AGX_MODE == 2 || G7_AGX_MODE == 3
@@ -34,8 +41,15 @@ extern int g7_agx_overlap(void *, uint64_t, uint64_t);
 extern uint64_t g7_agx_reserve(uint64_t, uint64_t);
 
 #define PAGE_BYTES   UINT64_C(0x4000)
-#define RETAIN_BYTES (UINT64_C(1600) << 20)
+#if G7_AGX_MODE == 4
+#define READBACK_BYTES G7P_READBACK_BYTES
+static int readback_allocated;
+#else
+#define READBACK_BYTES UINT64_C(0)
+#endif
+#define RETAIN_BYTES ((UINT64_C(1600) << 20) - READBACK_BYTES)
 #define HOST_BYTES   (UINT64_C(32) << 20)
+#define CACHED_BYTES (READBACK_BYTES + HOST_BYTES)
 
 #define PTR(pa) ((uint8_t *)(uintptr_t)(pa))
 
@@ -137,6 +151,16 @@ static uint64_t retain(uint64_t n)
     return pa;
 }
 
+#if G7_AGX_MODE == 4
+int g7_agx_idle(void)
+{
+    // Only called between synchronous presents on the firmware BSP.
+    // Drain firmware messages even when the desktop is completely static.
+    return !pool.active || !gpu.running || pool.fault ||
+           agxw_g15_boot_poll(&gpu) || agxw_g15_boot_halted(&gpu) || pool.fault;
+}
+#endif
+
 static int dma(void *ctx, uint32_t role, uint8_t ep, uint64_t bytes, uint64_t *pa)
 {
     (void)ctx; (void)role; (void)ep;
@@ -236,8 +260,14 @@ static int job_alloc(void *ctx, uint32_t purpose, uint64_t n, struct agxw_g17_jo
     uint64_t pa;
     if (purpose == AGXW_G17_JOB_MEM_HOST) {
         if (n > HOST_BYTES - pool.cached_used) return -1;
-        pa = pool.base + RETAIN_BYTES + pool.cached_used;
+        pa = pool.base + RETAIN_BYTES + READBACK_BYTES + pool.cached_used;
         pool.cached_used += n;
+#if G7_AGX_MODE == 4
+    } else if (purpose == G7P_MEM_READBACK) {
+        if (readback_allocated || n != READBACK_BYTES) return -1;
+        pa = pool.base + RETAIN_BYTES;
+        readback_allocated = 1;
+#endif
     } else {
         pa = retain(n);
     }
@@ -250,9 +280,15 @@ static int job_alloc(void *ctx, uint32_t purpose, uint64_t n, struct agxw_g17_jo
 
 static int physical_read(void *ctx, uint64_t pa, void *out, uint32_t n)
 {
-    if (!out || !n || n > 48u || pa < pool.base || n > pool.used ||
-        pa - pool.base > pool.used - n || (pa & (PAGE_BYTES - 1u)) + n > PAGE_BYTES)
+    if (!out || !n || n > 48u || pa < pool.base ||
+        (pa & (PAGE_BYTES - 1u)) + n > PAGE_BYTES)
         return -1;
+    int allowed = n <= pool.used && pa - pool.base <= pool.used - n;
+#if G7_AGX_MODE == 4
+    uint64_t rb = pool.base + RETAIN_BYTES;
+    allowed |= readback_allocated && pa >= rb && pa - rb <= READBACK_BYTES - n;
+#endif
+    if (!allowed) return -1;
     barrier(ctx);
     memcpy(out, PTR(pa), n);
     return 0;
@@ -262,6 +298,9 @@ static int physical_read(void *ctx, uint64_t pa, void *out, uint32_t n)
 void g7_agx_stop(void)
 {
     if (!pool.active) return;
+#if G7_AGX_MODE == 4
+    g7_present_close();
+#endif
     struct agxw_g17_gpu_off_result result = {0};
     pool.active = 0;
     int rc = agxw_g15_boot_gpu_off(&gpu, &result);
@@ -310,14 +349,14 @@ int g7_agx_start(const uint64_t *r)
     }
     for (unsigned i = 0; i < 4u; i++)
         if (g7_agx_map(regions[i]->physical, regions[i]->size, 2u)) return -1;
-    pool.base = g7_agx_reserve(RETAIN_BYTES + HOST_BYTES, HOST_BYTES);
+    pool.base = g7_agx_reserve(RETAIN_BYTES + CACHED_BYTES, CACHED_BYTES);
     if (!pool.base) {
         g7_agx_log("reserve-failed", RETAIN_BYTES, 0, 0);
         return -1;
     }
     for (unsigned i = 0; i < 7u; i++) {
         uint64_t p = regions[i]->physical;
-        if (p < pool.base + RETAIN_BYTES + HOST_BYTES && p + regions[i]->size > pool.base)
+        if (p < pool.base + RETAIN_BYTES + CACHED_BYTES && p + regions[i]->size > pool.base)
             return -1;
     }
     bops = (struct agxw_g17_boot_ops){
@@ -366,6 +405,39 @@ int g7_agx_run_selftest(void)
 
 #if G7_AGX_MODE == 1
     g7_agx_log("boot-only-pass", gpu.trace.id_version, gpu.trace.total_cores, pool.used);
+    return 0;
+#elif G7_AGX_MODE == 4
+    int rc = g7_present_open(&gpu, &jops);
+    if (rc || pool.fault) {
+        g7_agx_log("compute-open-failed", (uint32_t)rc, pool.used, pool.fault);
+        return -1;
+    }
+    // Nonuniform pixels, padded rows, a non-integral scale and partial
+    // workgroups exercise the same code that will produce the desktop.
+    static const uint32_t src[] = {
+        0xaaff0000, 0x5500ff00, 0x000000ff, 0xbad,
+        0xffffffff, 0x7f234567, 0x00000000, 0xbad,
+    };
+    const struct g7_present p = {3, 2, 4, 19, 11, 24, 2, 1, 0, 11};
+    uint32_t *out = NULL;
+    rc = g7_present_submit(&p, src, &out);
+    if (rc || !out || pool.fault) {
+        g7_agx_log("compute-failed", (uint32_t)rc, pool.used, pool.fault);
+        return -2;
+    }
+    for (unsigned y = 0; y < 11; y++) {
+        for (unsigned x = 0; x < 19; x++) {
+            uint32_t rgb = src[y * 2 / 11 * 4 + x * 3 / 19];
+            uint32_t want = 0xc0000000u | (((rgb >> 16) & 255) << 22) |
+                            (((rgb >> 8) & 255) << 12) | ((rgb & 255) << 2);
+            uint32_t got = out[(1 + y) * 24 + 2 + x];
+            if (got != want) {
+                g7_agx_log("compute-pixel", y * 19 + x, got, want);
+                return -3;
+            }
+        }
+    }
+    g7_agx_log("compute-pass", 19 * 11, pool.used, pool.cached_used);
     return 0;
 #elif G7_AGX_MODE == 2 || G7_AGX_MODE == 3
     struct g7_render_buffers b;

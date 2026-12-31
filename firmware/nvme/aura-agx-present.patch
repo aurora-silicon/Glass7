@@ -1,0 +1,38 @@
+--- a/src/hv/windows/hv.c
++++ b/src/hv/windows/hv.c
+@@ -2528,4 +2528,6 @@
+ }
+ 
++#include "hv_g7_agx.inc"
++
+ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
+ {
+@@ -2898,4 +2900,8 @@
+         }
+     }
++
++    g7_agx_mapped = g7_map_agx_regions(mem_top);
++    if (!g7_agx_mapped)
++        printf("G7AGX: unavailable, retaining CPU display\n");
+ 
+     /* Native 32bpp BGRA needs no 250 Hz shadow conversion tick: use 100 Hz for housekeeping. */
+--- a/src/hv/windows/hv_xfer.h
++++ b/src/hv/windows/hv_xfer.h
+@@ -120,4 +120,5 @@
+ bool hv_g7_prepare(void);
+ void hv_g7_dvfs_sample(void);
++bool hv_g7_present_mapped(void);
+ bool hv_g7_console_reserve(u8 *copy, size_t size);
+ bool hv_g7_console_start(void);
+--- a/src/hv/windows/hv_g7_local.inc
++++ b/src/hv/windows/hv_g7_local.inc
+@@ -91,4 +91,9 @@
+     if (!hv_g7_console_start())
+         return false;
++#if !defined(G7_AGX_PRESENT) || !defined(G7_RAM_ONLY) || !defined(G7_TRIAL_CONSOLE)
++#error "AGX presentation requires the paired RAM console"
++#endif
++    if (hv_g7_present_mapped())
++        xfer_device->features |= BIT(29);
+     g7_initial = g7_used;
+     g7_ready = true;

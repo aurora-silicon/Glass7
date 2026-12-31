@@ -192,4 +192,10 @@ if __name__ == "__main__":
             if enabled:
                 subprocess.run(["git", "apply", HERE / "nvme" / (patch + ".patch")],
                                cwd=output / "overlay", check=True)
+        if args.agx_present:
+            from agx.present.desktop import compose_desktop
+            try:
+                compose_desktop(source, output, *args.agx_present)
+            except (OSError, ValueError) as exc:
+                parser.error(str(exc))
     print(output / "overlay")

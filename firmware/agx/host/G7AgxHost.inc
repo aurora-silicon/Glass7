@@ -1,14 +1,17 @@
 /* SPDX-License-Identifier: MIT
  * Included once in the opt-in offline J516c Glass7 AuroraCsm host.
- * Runs a single-shot bounded AGX G15C hardware self-test on the BSP before
- * x86/x86_64 guest startup, then unconditionally powers the GPU off before
- * the guest executes or the Stage-1 MMIO guard activates.
+ * Modes 1-3 power off before guest startup. The separate RAM desktop build
+ * starts after MMIO guarding and retains the device only for BSP presents.
  *
  * No guest pointer, shader, command, or capability bit crosses to Windows.
  */
 static EFI_CPU_ARCH_PROTOCOL *G7AgxCpu;
 static BOOLEAN G7AgxRan;
 static BOOLEAN G7AgxAdmitted;
+#if G7_AGX_MODE_ID == 4
+static UEFI_CSM_HOST_CTX *G7PresentHost;
+extern int g7_agx_idle (void);
+#endif
 
 extern int g7_agx_start (const UINT64 *ranges);
 extern void g7_agx_stop (void);
@@ -103,7 +106,8 @@ UINT64 g7_agx_reserve (UINT64 bytes, UINT64 cached) {
   UINT64 pa = (UINTN)pool;
   if ((pa & 0x3fffULL) || pa < (1ULL << 40) || pa > (1ULL << 42) - bytes) return 0;
   ZeroMem (pool, bytes);
-  /* Keep CPU-only host state in the cached tail, outside the Normal-NC DMA arena. */
+  /* The cached tail holds CPU state and, in mode 4, a dedicated surface
+   * cleaned before GPU ownership and invalidated after each retirement. */
   bytes -= cached;
   WriteBackInvalidateDataCacheRange (pool, bytes);
   if (g7_agx_map (pa, bytes, 3)) return 0;
@@ -116,14 +120,35 @@ static VOID G7AgxSelfTest (UEFI_CSM_HOST_CTX *H) {
   UINTN len = 0;
   const VOID *segments;
   dt_node_t *sgx, *asc;
+#if G7_AGX_MODE_ID != 4
   BOOLEAN hasDisposableHdd;
   BOOLEAN hasDisposableIso;
+#endif
 
   if (G7AgxRan) return;
   G7AgxRan = TRUE;
 
   g7_agx_log ("mode", (UINT64)G7_AGX_MODE_ID, 0, 0);
 
+#if G7_AGX_MODE_ID == 4
+  /* Only paired RAM trials advertise bit 29. The ordinary persistent
+   * controller also has a RAM cache, so RamDiskHdd alone cannot qualify it. */
+  if (!H || H->NumVcpus != 16 || H->UsbHddBlk || !H->RamDiskHdd ||
+      H->CsmNicEnable || H->HostSnpReady || H->Iso.SizeBytes ||
+      !H->AuraXferBase || G7Source.XferBase != H->AuraXferBase ||
+      (MmioRead32 ((UINTN)H->AuraXferBase + AURORA_XFER_REG_FEATURES) &
+          (BIT29 | BIT30)) != (BIT29 | BIT30) ||
+      !H->Gop || !H->FbBase || !H->FbIs30Bit || !H->FullHeightScale ||
+      !H->GopW || !H->GopH || H->GopW > H->FbStride ||
+      H->FbStride > 4096u || H->GopH > 2304u ||
+      (UINTN)H->FbStride * H->GopH * 4u > H->Gop->Mode->FrameBufferSize ||
+      G7Stop || !H->PowerSessionOpen || H->PowerReleased || H->PowerInvalidStreak ||
+      EFI_ERROR (gBS->LocateProtocol (&gEfiCpuArchProtocolGuid, NULL, (VOID **)&G7AgxCpu)) ||
+      !G7AgxCpu) {
+    g7_agx_log ("desktop-refused", H ? H->GopW : 0, H ? H->GopH : 0, H ? H->FbStride : 0);
+    return;
+  }
+#else
   /* Strict disposable single-CPU offline NT6 boot gate:
    * accept ONLY 1 vCPU, no USB/physical disk, offline (no NIC/SNP), active
    * Aura HvXfer, and either Glass7's volatile RAM-backed glass7.hdd or
@@ -142,6 +167,7 @@ static VOID G7AgxSelfTest (UEFI_CSM_HOST_CTX *H) {
     return;
   }
 
+#endif
   sgx = dt_get ("/arm-io/sgx");
   asc = dt_get ("/arm-io/gfx-asc");
   if (!sgx || !asc || !G7AgxProp ("/chosen", "chip-id", r, 4) ||
@@ -198,7 +224,49 @@ static VOID G7AgxSelfTest (UEFI_CSM_HOST_CTX *H) {
   g7_agx_log ("admitted", G7AgxAdmitted ? 1ULL : 0ULL, r[20], 0);
   if (G7AgxAdmitted) {
     int rc = g7_agx_run_selftest ();
+#if G7_AGX_MODE_ID == 4
+    if (rc == 0) {
+      G7PresentHost = H;
+      g7_agx_log ("desktop-ready", H->GopW, H->GopH, H->FbStride);
+      return;
+    }
+    G7AgxAdmitted = FALSE;
+#endif
     g7_agx_stop ();
     g7_agx_log ("selftest-done", (UINT64)G7_AGX_MODE_ID, rc == 0 ? 1ULL : 0ULL, (UINT64)(UINT32)rc);
   }
 }
+
+#if G7_AGX_MODE_ID == 4
+STATIC VOID G7PresentAbort (VOID) {
+  if (!G7PresentHost) return;
+  G7PresentHost->LastFrameValid = FALSE;
+  G7PresentHost->LastPresentW = 0;
+  G7PresentHost->LastPresentH = 0;
+  G7PresentHost = NULL;
+  G7AgxAdmitted = FALSE;
+  g7_agx_stop ();
+}
+
+STATIC BOOLEAN G7PresentReady (VOID) {
+  if (!G7PresentHost || CsmGetVcpuId () != 0u) return FALSE;
+  if (G7Stop || !G7PresentHost->PowerSessionOpen ||
+      G7PresentHost->PowerReleased || G7PresentHost->PowerInvalidStreak) {
+    G7PresentAbort ();
+    return FALSE;
+  }
+  return G7AgxAdmitted;
+}
+
+STATIC VOID G7PresentService (VOID) {
+  STATIC UINT64 Last;
+  if (!G7PresentReady ()) return;
+  UINT64 Now = G7PowerNowNs (G7PresentHost);
+  if (Now - Last < 50000000ULL) return;
+  Last = Now;
+  if (g7_agx_idle ()) {
+    g7_agx_log ("idle-fault", 0, 0, 0);
+    G7PresentAbort ();
+  }
+}
+#endif

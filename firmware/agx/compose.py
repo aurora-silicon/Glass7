@@ -555,6 +555,9 @@ def run_efi_closed_link_probe(
             "g7r_depth_probe_build_pass",
             "g7r_depth_probe_verify_pass",
         ])
+    if mode == "present":
+        required.extend(["g7_present_open", "g7_present_submit", "g7_present_close",
+                         "agxw_g15_job_open_compute"])
     missing = [
         sym for sym in required
         if not re.search(rf"(?<![A-Za-z0-9_]){re.escape(sym)}(?![A-Za-z0-9_])", map_text)
@@ -596,6 +599,10 @@ def build_agx_library(
         if shader_dir is None:
             fail(f"mode {mode!r} requires compiled G15C render shaders")
         shutil.copyfile(shader_dir / "g7_render_bundle.h", inc_work / "g7_render_bundle.h")
+    if mode == "present":
+        if shader_dir is None:
+            fail("desktop conversion requires the compiled present shader")
+        shutil.copyfile(shader_dir / "g7_present_bundle.h", inc_work / "g7_present_bundle.h")
 
     base_inc = [
         HERE / "include/freestanding",
@@ -604,6 +611,8 @@ def build_agx_library(
         HERE / "render",
         inc_work,
     ]
+    if mode == "present":
+        base_inc.append(HERE / "present")
     upstream_deps: set[Path] = set()
     objs: list[Path] = []
 
@@ -645,10 +654,15 @@ def build_agx_library(
             compile_one(HERE / rel)
     if mode == "depth":
         compile_one(HERE / "render/g7_depth_probe.c")
+    if mode == "present":
+        compile_one(HERE / "present/g7_present_submit.c")
 
+    # Desktop composition has its own RAM-only admission and cannot be
+    # selected through the single-CPU pre-guest self-test interface.
+    mode_id = 4 if mode == "present" else MODE_IDS[mode]
     compile_one(
         HERE / "host/g7_agx_platform.c",
-        ("-march=armv8.5-a", f"-DG7_AGX_MODE={MODE_IDS[mode]}"),
+        ("-march=armv8.5-a", f"-DG7_AGX_MODE={mode_id}"),
     )
 
     for rel in LIBC_SOURCES:
