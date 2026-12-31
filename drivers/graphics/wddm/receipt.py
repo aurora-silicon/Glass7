@@ -4,6 +4,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import sys
 
 
 def require(condition, detail):
@@ -112,7 +113,8 @@ def triangle_evidence(lines, log, physical, require_queue=False):
                 verified_draws=len(events), draws=results, **({"queue": queue} if queue else {}))
 
 
-def check(guest, bench=None, board=None, previous=None, *, native=False, require_queue=False):
+def check(guest, bench=None, board=None, previous=None, *, native=False, require_queue=False, combined=False):
+    native = native or require_queue or combined
     raw = guest.read_bytes()
     lines = [line.strip() for line in raw.decode("ascii").splitlines()]
     def number(key):
@@ -279,13 +281,22 @@ def check(guest, bench=None, board=None, previous=None, *, native=False, require
         require(all(x in data for x in (b"[GXPSMP] parked=15", b"[CSM-POWER] close ack=1",
                                        b"[CSM] Guest exited: Reason=2")), "missing clean board exit")
         result.update(backend="j516c-ram", board_sha256=hashlib.sha256(data).hexdigest())
-        if not native:
+        if combined:
+            # Also replay startup isolation, context changes, live timings,
+            # retirement order, clean poweroff and full AP park.
+            sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "firmware/agx/render"))
+            from verify_trial_receipt import verify_receipt
+            report = verify_receipt(board, previous, profile="combined", require_d3d_pair=True)
+            result["combined"] = report["combined"]
+        if not native or combined:
             frames = re.findall(rb"\[G7GPU\] \w+ frames=(\d+) .*?verified=(\d+) src=" + mode + rb"\(", data)
             require(frames and int(frames[-1][1]) > 0, "no checked presentation in the guest mode")
             result.update(frames=int(frames[-1][0]), verified=int(frames[-1][1]))
+    if combined:
+        require(board, "combined mode requires a physical RAM receipt")
     if native:
         require(board or bench, "native results require a board or Metal log")
-        result["triangles"] = triangle_evidence(lines, data, bool(board), require_queue)
+        result["triangles"] = triangle_evidence(lines, data, bool(board), require_queue or combined)
         result["passed"] &= result.get("direct3d", {}).get("shader_verified", False)
     return result
 
@@ -309,6 +320,8 @@ if __name__ == "__main__":
                         help="also require D3D, shader pixels, composition and visible glass")
     parser.add_argument("--require-queue", action="store_true",
                         help="require a verified V2 native queue run")
+    parser.add_argument("--require-combined", action="store_true",
+                        help="require physical GPU queue and verified desktop conversion in the same boot")
     parser.add_argument("--require-stress", action="store_true",
                         help="require complete Windows readback of both two-texture paths and the grid")
     parser.add_argument("--require-depth", action="store_true", help="require all nine depth/stencil samples")
@@ -316,8 +329,8 @@ if __name__ == "__main__":
     if bool(args.previous) != bool(args.board):
         parser.error("--board and --previous must be supplied together")
     try:
-        result = check(args.guest, args.bench, args.board, args.previous, native=args.require_native or args.require_queue,
-                       require_queue=args.require_queue)
+        result = check(args.guest, args.bench, args.board, args.previous, native=args.require_native,
+                       require_queue=args.require_queue, combined=args.require_combined)
         if args.require_d3d or args.require_shader or args.require_aero:
             result["passed"] &= result.get("direct3d", {}).get("passed", False)
         if args.require_depth:

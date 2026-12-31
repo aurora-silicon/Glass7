@@ -121,7 +121,8 @@ Keep `software_fallback` with the results when reporting performance.
 Build with `PS20=1` and package with `--ps20` for a separate trial. The
 regular package keeps the fixed-function driver. The shader trial adds
 a bounded CPU interpreter for a subset of ps_2_0. It accepts one diffuse
-color, one 2D sampler and one render target. Unsupported programs fail
+color, two 2D samplers, two UV sets and one color target. The lab profile
+also supports private depth and stencil surfaces. Unsupported programs fail
 creation. Windows still performs vertex processing in software. This
 profile is for disposable testing and cannot claim full Shader Model 2
 or Direct3D 10 support.
@@ -139,8 +140,11 @@ Windows assessment settings alone.
 ## Bounded native triangle trial
 
 The [RAM-only J516c trial](../../../firmware/agx/TRIANGLE.md) adds a
-synchronous escape to the PS20 build. Use `--require-native` on a
-matching guest and host capture to verify the ten solid triangles.
+four-slot command queue to the PS20 build. Post and collect use separate
+escapes. The driver collects fences in order before releasing the target. Use `--require-native` on a
+matching guest and host capture to verify the ten solid triangles. Use
+`--require-queue` for the batched transport. See the [two-texture and
+queue workload](MULTITEXTURE.md) for the extended profile.
 The regular driver retains its existing CPU rendering path. Use
 `--require-linear` to verify the separate software texture sampler.
 See the [composition findings](AERO_NOTES.md) for the remaining DWM

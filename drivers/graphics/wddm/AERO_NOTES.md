@@ -31,11 +31,13 @@ interrupt used by Aurora's WDDM path. Keep those results separate.
   allocates a 256 KiB mapping table on x64 and must handle allocation
   failure. BAR0 still contains 16 MiB. A larger aperture alone did not
   change the QEMU feature-level 9_1 result of `0x8007000E`.
-* The shader trial implements bilinear sampling for one 2D texture.
-  Windows processes vertices in software. The adapter still reports
-  one texture stage, no volume textures and no depth or stencil
-  capabilities. It lacks general hardware vertex processing and flips.
-  The bounded triangle trial cannot supply those capabilities to DWM.
+* The PS20 lab profile supports two simultaneous 2D texture inputs,
+  fixed-function CURRENT, per-sampler filtering, and private CPU depth
+  and stencil surfaces. The [extended replay](MULTITEXTURE.md) checks
+  these with the Windows runtime. Windows still processes vertices in
+  software. General hardware vertex processing, volume textures and
+  flips are missing. Offscreen triangle retirement and desktop frame
+  conversion alone cannot qualify the compositor.
 
 Track the D3D10.1 BGRA feature-level 9_1 probe independently of event
 9007. The Aurora CSM and J516c previously returned `0x80004002` for
@@ -88,7 +90,7 @@ on these builds. The results do not prove which call failed inside the
 live DWM process. On J516c the original BGRA request and live glass
 checks failed. Its capture predates this expanded diagnostic.
 
-Track `direct3d.dwm_device` in the JSON receipt as the driver gains
-multiple texture stages, volume textures, depth and stencil support.
+Track `direct3d.dwm_device` in the JSON receipt as hardware vertex processing
+and additional texture formats become available.
 Keep the display and API checks separate from `--require-aero`. Only
 actual composition and a changing background qualify the glass path.

@@ -22,7 +22,7 @@ Failure cases to exclude before raising the PS20 profile's texture limits
 Use the PS20 lab build and package with `--ps20 --queue-stress`. The
 disposable verification script sends two opposing UVs into 2x1 textures,
 first with SELECTARG1/ADD and then with a ps_2_0 program sampling s0/s1.
-Each half must have its own expected RGB on every row. A separate draw
+Each half must have its own expected RGB on every row. A separate grid of 16 draws
 paints 1,024 4x4 tiles with 128 distinct stripes, wrapping the queue.
 The D3DCHECK watchdog allows up to 90 seconds in this mode only.
 

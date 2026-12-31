@@ -131,6 +131,12 @@ static void verify_ring(IDirect3DDevice9 *dev) {
             CHECK_VERT *p = &v[tile * 6 + i];
             p->x = (float)(4 * (tile % 32 + (corner[i] & 1))) - 0.5f;
             p->y = (float)(4 * (tile / 32 + (corner[i] >> 1))) - 0.5f;
+            /* Negative XY makes Win7 software VP clip and split the first
+             * row/column into separate draws. Zero covers the same first
+             * pixel under the D3D9 inclusion rule. Retain 127.5 at the
+             * far edge to address all 128 pixels without spilling over. */
+            if (p->x < 0) p->x = 0;
+            if (p->y < 0) p->y = 0;
             p->z = 0.5f;
             p->rhw = 1;
             p->color = stripe_color(tile / 8);
@@ -139,7 +145,12 @@ static void verify_ring(IDirect3DDevice9 *dev) {
     VERIFY_DRAW(IDirect3DDevice9_Clear(dev, 0, NULL, D3DCLEAR_TARGET, 0xff080808u, 1, 0));
     VERIFY_DRAW(IDirect3DDevice9_SetFVF(dev, D3DFVF_XYZRHW | D3DFVF_DIFFUSE));
     VERIFY_DRAW(IDirect3DDevice9_BeginScene(dev));
-    hr = IDirect3DDevice9_DrawPrimitiveUP(dev, D3DPT_TRIANGLELIST, 2048, v, sizeof(v[0]));
+    /* Two complete rows per call, below the runtime's UP scratch limit. */
+    for (UINT start = 0; start < 2048; start += 128) {
+        hr = IDirect3DDevice9_DrawPrimitiveUP(dev, D3DPT_TRIANGLELIST, 128,
+                                             v + start * 3, sizeof(v[0]));
+        if (FAILED(hr)) break;
+    }
     {
         HRESULT end = IDirect3DDevice9_EndScene(dev);
         if (SUCCEEDED(hr)) hr = end;
