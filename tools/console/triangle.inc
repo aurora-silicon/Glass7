@@ -12,7 +12,7 @@ int g7_agx_triangle(G7_TRIANGLE *t)
         static id<MTLBuffer> coverage;
         static uint32_t seq;
         if (!t || t->cmd.magic != G7_TRI_ID || !t->cmd.count || t->cmd.count > G7_TRI_BATCH ||
-            t->cmd.sequence != seq + 1 || t->cmd.sequence > G7_TRI_MAX_DRAWS ||
+            t->cmd.sequence != seq + 1 || t->cmd.sequence > G7_TRI_MAX_FENCES ||
             t->cmd.color >> 24 != 255) return -1;
         for (unsigned i = 0; i < 3u * t->cmd.count; ++i)
             if (!G7_TRI_XY_OK(t->cmd.xy[i])) return -1;

@@ -145,6 +145,111 @@ static const G7_PX_EXPECT g_ex_expect[G7D3D_EX_SAMPLES] = {
     { 40u, 88u, 0x18u, 0x24u, 0x36u }  /* triangle exterior */
 };
 
+/* Depth + stencil E2E geometry in .rodata (all XYZRHW + DIFFUSE quads). */
+static const G7_FF_VERTEX g_ds_q1_near[6] = {
+    {  8.0f,  8.0f, 0.25f, 1.0f, G7D3D_DS_NEAR_ARGB },
+    { 40.0f,  8.0f, 0.25f, 1.0f, G7D3D_DS_NEAR_ARGB },
+    { 40.0f, 40.0f, 0.25f, 1.0f, G7D3D_DS_NEAR_ARGB },
+    {  8.0f,  8.0f, 0.25f, 1.0f, G7D3D_DS_NEAR_ARGB },
+    { 40.0f, 40.0f, 0.25f, 1.0f, G7D3D_DS_NEAR_ARGB },
+    {  8.0f, 40.0f, 0.25f, 1.0f, G7D3D_DS_NEAR_ARGB }
+};
+
+static const G7_FF_VERTEX g_ds_q1_far[6] = {
+    { 24.0f, 24.0f, 0.75f, 1.0f, G7D3D_DS_FAR_ARGB },
+    { 56.0f, 24.0f, 0.75f, 1.0f, G7D3D_DS_FAR_ARGB },
+    { 56.0f, 56.0f, 0.75f, 1.0f, G7D3D_DS_FAR_ARGB },
+    { 24.0f, 24.0f, 0.75f, 1.0f, G7D3D_DS_FAR_ARGB },
+    { 56.0f, 56.0f, 0.75f, 1.0f, G7D3D_DS_FAR_ARGB },
+    { 24.0f, 56.0f, 0.75f, 1.0f, G7D3D_DS_FAR_ARGB }
+};
+
+static const G7_FF_VERTEX g_ds_q2_nozw[6] = {
+    {  72.0f,  8.0f, 0.50f, 1.0f, G7D3D_DS_NOZW_ARGB },
+    { 104.0f,  8.0f, 0.50f, 1.0f, G7D3D_DS_NOZW_ARGB },
+    { 104.0f, 40.0f, 0.50f, 1.0f, G7D3D_DS_NOZW_ARGB },
+    {  72.0f,  8.0f, 0.50f, 1.0f, G7D3D_DS_NOZW_ARGB },
+    { 104.0f, 40.0f, 0.50f, 1.0f, G7D3D_DS_NOZW_ARGB },
+    {  72.0f, 40.0f, 0.50f, 1.0f, G7D3D_DS_NOZW_ARGB }
+};
+
+static const G7_FF_VERTEX g_ds_q2_deep[6] = {
+    {  88.0f, 24.0f, 0.75f, 1.0f, G7D3D_DS_DEEP_ARGB },
+    { 120.0f, 24.0f, 0.75f, 1.0f, G7D3D_DS_DEEP_ARGB },
+    { 120.0f, 56.0f, 0.75f, 1.0f, G7D3D_DS_DEEP_ARGB },
+    {  88.0f, 24.0f, 0.75f, 1.0f, G7D3D_DS_DEEP_ARGB },
+    { 120.0f, 56.0f, 0.75f, 1.0f, G7D3D_DS_DEEP_ARGB },
+    {  88.0f, 56.0f, 0.75f, 1.0f, G7D3D_DS_DEEP_ARGB }
+};
+
+static const G7_FF_VERTEX g_ds_q3_block[6] = {
+    {  8.0f,  72.0f, 0.25f, 1.0f, 0xFFFFFFFFu },
+    { 24.0f,  72.0f, 0.25f, 1.0f, 0xFFFFFFFFu },
+    { 24.0f, 104.0f, 0.25f, 1.0f, 0xFFFFFFFFu },
+    {  8.0f,  72.0f, 0.25f, 1.0f, 0xFFFFFFFFu },
+    { 24.0f, 104.0f, 0.25f, 1.0f, 0xFFFFFFFFu },
+    {  8.0f, 104.0f, 0.25f, 1.0f, 0xFFFFFFFFu }
+};
+
+/* Explicitly CW in screen space (+x right, +y down): triggers front STENCILPASS=INCRSAT. */
+static const G7_FF_VERTEX g_ds_q3_cw[6] = {
+    {  8.0f,  72.0f, 0.50f, 1.0f, 0xFFFFFFFFu },
+    { 40.0f,  72.0f, 0.50f, 1.0f, 0xFFFFFFFFu },
+    { 40.0f, 104.0f, 0.50f, 1.0f, 0xFFFFFFFFu },
+    {  8.0f,  72.0f, 0.50f, 1.0f, 0xFFFFFFFFu },
+    { 40.0f, 104.0f, 0.50f, 1.0f, 0xFFFFFFFFu },
+    {  8.0f, 104.0f, 0.50f, 1.0f, 0xFFFFFFFFu }
+};
+
+/* Explicitly CCW in screen space: triggers back CCW_STENCILPASS=ZERO. */
+static const G7_FF_VERTEX g_ds_q3_ccw[6] = {
+    { 40.0f,  72.0f, 0.50f, 1.0f, 0xFFFFFFFFu },
+    { 56.0f, 104.0f, 0.50f, 1.0f, 0xFFFFFFFFu },
+    { 56.0f,  72.0f, 0.50f, 1.0f, 0xFFFFFFFFu },
+    { 40.0f,  72.0f, 0.50f, 1.0f, 0xFFFFFFFFu },
+    { 40.0f, 104.0f, 0.50f, 1.0f, 0xFFFFFFFFu },
+    { 56.0f, 104.0f, 0.50f, 1.0f, 0xFFFFFFFFu }
+};
+
+static const G7_FF_VERTEX g_ds_q3_fill[6] = {
+    {  4.0f,  68.0f, 0.50f, 1.0f, G7D3D_DS_STENCIL_ARGB },
+    { 60.0f,  68.0f, 0.50f, 1.0f, G7D3D_DS_STENCIL_ARGB },
+    { 60.0f, 124.0f, 0.50f, 1.0f, G7D3D_DS_STENCIL_ARGB },
+    {  4.0f,  68.0f, 0.50f, 1.0f, G7D3D_DS_STENCIL_ARGB },
+    { 60.0f, 124.0f, 0.50f, 1.0f, G7D3D_DS_STENCIL_ARGB },
+    {  4.0f, 124.0f, 0.50f, 1.0f, G7D3D_DS_STENCIL_ARGB }
+};
+
+static const G7_FF_VERTEX g_ds_q4_near[6] = {
+    {  72.0f,  72.0f, 0.30f, 1.0f, G7D3D_DS_D16N_ARGB },
+    { 104.0f,  72.0f, 0.30f, 1.0f, G7D3D_DS_D16N_ARGB },
+    { 104.0f, 104.0f, 0.30f, 1.0f, G7D3D_DS_D16N_ARGB },
+    {  72.0f,  72.0f, 0.30f, 1.0f, G7D3D_DS_D16N_ARGB },
+    { 104.0f, 104.0f, 0.30f, 1.0f, G7D3D_DS_D16N_ARGB },
+    {  72.0f, 104.0f, 0.30f, 1.0f, G7D3D_DS_D16N_ARGB }
+};
+
+static const G7_FF_VERTEX g_ds_q4_far[6] = {
+    {  88.0f,  88.0f, 0.70f, 1.0f, G7D3D_DS_D16F_ARGB },
+    { 120.0f,  88.0f, 0.70f, 1.0f, G7D3D_DS_D16F_ARGB },
+    { 120.0f, 120.0f, 0.70f, 1.0f, G7D3D_DS_D16F_ARGB },
+    {  88.0f,  88.0f, 0.70f, 1.0f, G7D3D_DS_D16F_ARGB },
+    { 120.0f, 120.0f, 0.70f, 1.0f, G7D3D_DS_D16F_ARGB },
+    {  88.0f, 120.0f, 0.70f, 1.0f, G7D3D_DS_D16F_ARGB }
+};
+
+static const G7_PX_EXPECT g_ds_expect[G7D3D_DEPTH_SAMPLES] = {
+    {  30u,  34u, 0xE0u, 0x20u, 0x20u }, /* Q1 overlap: D24S8 near Red rejects later far Green */
+    {  46u,  50u, 0x20u, 0xE0u, 0x20u }, /* Q1 far-only: D24S8 clear Z=1.0 passes far Green */
+    {  78u,  20u, 0x20u, 0x40u, 0xE0u }, /* Q2 no-ZWrite only: Blue rendered */
+    {  94u,  34u, 0xE0u, 0xE0u, 0x20u }, /* Q2 overlap: ZWRITE=FALSE left Z=1.0 so deeper Yellow won */
+    {  32u,  88u, 0xE0u, 0x20u, 0xE0u }, /* Q3 CW Z-pass: Z-clear kept S=1, INCRSAT->2, (1<2) Magenta */
+    {  16u,  88u, 0x10u, 0x20u, 0x30u }, /* Q3 CW Z-fail: COLORWRITE=0 + STENCILZFAIL=KEEP->1, (1<1) bg */
+    {  45u,  92u, 0x10u, 0x20u, 0x30u }, /* Q3 CCW back: TWOSIDED CCW ZERO->0, (1<0) bg */
+    {  94u,  98u, 0x20u, 0xE0u, 0xE0u }, /* Q4 overlap: D16 near Cyan rejects later far Orange */
+    { 110u, 114u, 0xE0u, 0x80u, 0x20u }  /* Q4 far-only: D16 clear Z=1.0 passes far Orange */
+};
+
 /* CLI options */
 typedef struct {
     uint32_t hold_ms;
@@ -153,6 +258,7 @@ typedef struct {
     int      require_wddm;
     int      require_shader;
     int      require_linear;
+    int      require_depth;
     int      require_system_d3d9;
     int      require_hw_vp;
 } G7D3D_OPTS;
@@ -300,6 +406,13 @@ typedef struct {
     uint32_t d3d9_shader_present_hr;
     uint32_t d3d9_shader_ok;
     uint32_t linear_hr, linear_match;
+    uint32_t d3d9_depth_zcmp_caps;
+    uint32_t d3d9_depth_stencil_caps;
+    uint32_t d3d9_depth_d24s8_hr;
+    uint32_t d3d9_depth_d16_hr;
+    uint32_t d3d9_depth_hr;
+    uint32_t d3d9_depth_px_match;
+    uint32_t d3d9_depth_ok;
     uint32_t d3d9_hal_ok;
 
     /* Direct3D 9Ex */
@@ -335,7 +448,7 @@ typedef struct {
 typedef struct {
     G7D3D_OPTS              opts;
     G7D3D_REPORT            rep;
-    char                    out_buf[8192];
+    char                    out_buf[12288];
     size_t                  out_len;
     int                     out_overflow;
     WCHAR                   out_path[520];
@@ -683,6 +796,8 @@ static int parse_cli(void) {
             g_ctx.opts.require_shader = 1;
         } else if (wstr_ieq_lit(arg, alen, "require-linear")) {
             g_ctx.opts.require_linear = 1;
+        } else if (wstr_ieq_lit(arg, alen, "require-depth")) {
+            g_ctx.opts.require_depth = 1;
         } else if (wstr_ieq_lit(arg, alen, "require-system-d3d9")) {
             g_ctx.opts.require_system_d3d9 = 1;
         } else if (wstr_ieq_lit(arg, alen, "require-hw-vp")) {
@@ -1510,6 +1625,8 @@ static void setup_common_d3d_states(IDirect3DDevice9 *dev) {
     IDirect3DDevice9_SetRenderState(dev, D3DRS_CULLMODE, D3DCULL_NONE);
     IDirect3DDevice9_SetRenderState(dev, D3DRS_ZENABLE, D3DZB_FALSE);
     IDirect3DDevice9_SetRenderState(dev, D3DRS_ZWRITEENABLE, FALSE);
+    IDirect3DDevice9_SetRenderState(dev, D3DRS_STENCILENABLE, FALSE);
+    IDirect3DDevice9_SetRenderState(dev, D3DRS_TWOSIDEDSTENCILMODE, FALSE);
     IDirect3DDevice9_SetRenderState(dev, D3DRS_ALPHABLENDENABLE, FALSE);
     IDirect3DDevice9_SetRenderState(dev, D3DRS_ALPHATESTENABLE, FALSE);
     IDirect3DDevice9_SetRenderState(dev, D3DRS_SCISSORTESTENABLE, FALSE);
@@ -1636,6 +1753,191 @@ done:
     IDirect3DTexture9_Release(tex);
     return hr;
 #undef G7_FILTER_STEP
+}
+
+static void probe_depth_stencil(IDirect3D9 *d3d, IDirect3DDevice9 *dev, D3DFORMAT disp_fmt) {
+    IDirect3DSurface9 *bb = NULL;
+    IDirect3DSurface9 *orig_ds = NULL;
+    IDirect3DSurface9 *ds24s8 = NULL;
+    IDirect3DSurface9 *ds16 = NULL;
+    D3DSURFACE_DESC bb_desc;
+    HRESULT hr;
+    int in_scene = 0;
+
+    zero_bytes(&bb_desc, sizeof(bb_desc));
+    hr = IDirect3DDevice9_GetBackBuffer(dev, 0, 0, D3DBACKBUFFER_TYPE_MONO, &bb);
+    if (FAILED(hr) || !bb) {
+        g_ctx.rep.d3d9_depth_hr = (uint32_t)(FAILED(hr) ? hr : E_FAIL);
+        return;
+    }
+    hr = IDirect3DSurface9_GetDesc(bb, &bb_desc);
+    IDirect3DSurface9_Release(bb);
+    bb = NULL;
+    if (FAILED(hr) || bb_desc.Width < G7D3D_RT_W || bb_desc.Height < G7D3D_RT_H) {
+        g_ctx.rep.d3d9_depth_hr = (uint32_t)(FAILED(hr) ? hr : E_FAIL);
+        return;
+    }
+
+    hr = IDirect3D9_CheckDeviceFormat(d3d, D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, disp_fmt,
+                                      D3DUSAGE_DEPTHSTENCIL, D3DRTYPE_SURFACE, D3DFMT_D24S8);
+    if (SUCCEEDED(hr)) {
+        hr = IDirect3D9_CheckDepthStencilMatch(d3d, D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL,
+                                               disp_fmt, bb_desc.Format, D3DFMT_D24S8);
+    }
+    g_ctx.rep.d3d9_depth_d24s8_hr = (uint32_t)hr;
+
+    hr = IDirect3D9_CheckDeviceFormat(d3d, D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, disp_fmt,
+                                      D3DUSAGE_DEPTHSTENCIL, D3DRTYPE_SURFACE, D3DFMT_D16);
+    if (SUCCEEDED(hr)) {
+        hr = IDirect3D9_CheckDepthStencilMatch(d3d, D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL,
+                                               disp_fmt, bb_desc.Format, D3DFMT_D16);
+    }
+    g_ctx.rep.d3d9_depth_d16_hr = (uint32_t)hr;
+
+    if (g_ctx.rep.d3d9_depth_d24s8_hr != (uint32_t)S_OK) {
+        g_ctx.rep.d3d9_depth_hr = g_ctx.rep.d3d9_depth_d24s8_hr;
+        return;
+    }
+    if (g_ctx.rep.d3d9_depth_d16_hr != (uint32_t)S_OK) {
+        g_ctx.rep.d3d9_depth_hr = g_ctx.rep.d3d9_depth_d16_hr;
+        return;
+    }
+
+    if (FAILED(IDirect3DDevice9_GetDepthStencilSurface(dev, &orig_ds)))
+        orig_ds = NULL;
+
+#define G7_DS_STEP(call) do { hr = (call); if (FAILED(hr)) goto done; } while (0)
+    G7_DS_STEP(IDirect3DDevice9_CreateDepthStencilSurface(
+        dev, bb_desc.Width, bb_desc.Height, D3DFMT_D24S8,
+        D3DMULTISAMPLE_NONE, 0, TRUE, &ds24s8, NULL));
+    G7_DS_STEP(IDirect3DDevice9_CreateDepthStencilSurface(
+        dev, bb_desc.Width, bb_desc.Height, D3DFMT_D16,
+        D3DMULTISAMPLE_NONE, 0, TRUE, &ds16, NULL));
+
+    G7_DS_STEP(IDirect3DDevice9_SetDepthStencilSurface(dev, ds24s8));
+    setup_common_d3d_states(dev);
+    G7_DS_STEP(IDirect3DDevice9_SetVertexShader(dev, NULL));
+    G7_DS_STEP(IDirect3DDevice9_SetPixelShader(dev, NULL));
+    G7_DS_STEP(IDirect3DDevice9_SetFVF(dev, D3DFVF_XYZRHW | D3DFVF_DIFFUSE));
+
+    /* Clear color, depth=1.0, stencil=1 across full 128x128 surface. */
+    G7_DS_STEP(IDirect3DDevice9_Clear(
+        dev, 0, NULL, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL,
+        G7D3D_DS_BG_ARGB, 1.0f, 1u));
+
+    /* Scene 1: Q1 (D24S8 near-before-far) + Q2 (D24S8 ZWRITEENABLE=FALSE). */
+    G7_DS_STEP(IDirect3DDevice9_BeginScene(dev));
+    in_scene = 1;
+    G7_DS_STEP(IDirect3DDevice9_SetRenderState(dev, D3DRS_ZENABLE, D3DZB_TRUE));
+    G7_DS_STEP(IDirect3DDevice9_SetRenderState(dev, D3DRS_ZWRITEENABLE, TRUE));
+    G7_DS_STEP(IDirect3DDevice9_SetRenderState(dev, D3DRS_ZFUNC, D3DCMP_LESS));
+    G7_DS_STEP(IDirect3DDevice9_SetRenderState(dev, D3DRS_STENCILENABLE, FALSE));
+    G7_DS_STEP(IDirect3DDevice9_SetRenderState(dev, D3DRS_CULLMODE, D3DCULL_NONE));
+    G7_DS_STEP(IDirect3DDevice9_SetRenderState(dev, D3DRS_COLORWRITEENABLE, 0x0Fu));
+
+    G7_DS_STEP(IDirect3DDevice9_DrawPrimitiveUP(
+        dev, D3DPT_TRIANGLELIST, 2u, g_ds_q1_near, (UINT)sizeof(G7_FF_VERTEX)));
+    G7_DS_STEP(IDirect3DDevice9_DrawPrimitiveUP(
+        dev, D3DPT_TRIANGLELIST, 2u, g_ds_q1_far, (UINT)sizeof(G7_FF_VERTEX)));
+
+    G7_DS_STEP(IDirect3DDevice9_SetRenderState(dev, D3DRS_ZWRITEENABLE, FALSE));
+    G7_DS_STEP(IDirect3DDevice9_DrawPrimitiveUP(
+        dev, D3DPT_TRIANGLELIST, 2u, g_ds_q2_nozw, (UINT)sizeof(G7_FF_VERTEX)));
+    G7_DS_STEP(IDirect3DDevice9_SetRenderState(dev, D3DRS_ZWRITEENABLE, TRUE));
+    G7_DS_STEP(IDirect3DDevice9_DrawPrimitiveUP(
+        dev, D3DPT_TRIANGLELIST, 2u, g_ds_q2_deep, (UINT)sizeof(G7_FF_VERTEX)));
+
+    G7_DS_STEP(IDirect3DDevice9_EndScene(dev));
+    in_scene = 0;
+
+    /* Depth-only clear must preserve stencil=1 and Q1/Q2 colors. */
+    G7_DS_STEP(IDirect3DDevice9_Clear(dev, 0, NULL, D3DCLEAR_ZBUFFER, 0u, 1.0f, 0u));
+
+    /* Scene 2: Q3 (COLORWRITEENABLE=0 Z blocker + two-sided stencil + asymmetric LESS test). */
+    G7_DS_STEP(IDirect3DDevice9_BeginScene(dev));
+    in_scene = 1;
+    G7_DS_STEP(IDirect3DDevice9_SetRenderState(dev, D3DRS_COLORWRITEENABLE, 0u));
+    G7_DS_STEP(IDirect3DDevice9_SetRenderState(dev, D3DRS_ZENABLE, D3DZB_TRUE));
+    G7_DS_STEP(IDirect3DDevice9_SetRenderState(dev, D3DRS_ZWRITEENABLE, TRUE));
+    G7_DS_STEP(IDirect3DDevice9_SetRenderState(dev, D3DRS_ZFUNC, D3DCMP_LESS));
+    G7_DS_STEP(IDirect3DDevice9_SetRenderState(dev, D3DRS_STENCILENABLE, FALSE));
+    G7_DS_STEP(IDirect3DDevice9_DrawPrimitiveUP(
+        dev, D3DPT_TRIANGLELIST, 2u, g_ds_q3_block, (UINT)sizeof(G7_FF_VERTEX)));
+
+    G7_DS_STEP(IDirect3DDevice9_SetRenderState(dev, D3DRS_ZWRITEENABLE, FALSE));
+    G7_DS_STEP(IDirect3DDevice9_SetRenderState(dev, D3DRS_STENCILENABLE, TRUE));
+    G7_DS_STEP(IDirect3DDevice9_SetRenderState(dev, D3DRS_TWOSIDEDSTENCILMODE, TRUE));
+    G7_DS_STEP(IDirect3DDevice9_SetRenderState(dev, D3DRS_STENCILREF, 1u));
+    G7_DS_STEP(IDirect3DDevice9_SetRenderState(dev, D3DRS_STENCILMASK, 0xFFu));
+    G7_DS_STEP(IDirect3DDevice9_SetRenderState(dev, D3DRS_STENCILWRITEMASK, 0xFFu));
+    G7_DS_STEP(IDirect3DDevice9_SetRenderState(dev, D3DRS_STENCILFUNC, D3DCMP_ALWAYS));
+    G7_DS_STEP(IDirect3DDevice9_SetRenderState(dev, D3DRS_STENCILFAIL, D3DSTENCILOP_KEEP));
+    G7_DS_STEP(IDirect3DDevice9_SetRenderState(dev, D3DRS_STENCILZFAIL, D3DSTENCILOP_KEEP));
+    G7_DS_STEP(IDirect3DDevice9_SetRenderState(dev, D3DRS_STENCILPASS, D3DSTENCILOP_INCRSAT));
+    G7_DS_STEP(IDirect3DDevice9_SetRenderState(dev, D3DRS_CCW_STENCILFUNC, D3DCMP_ALWAYS));
+    G7_DS_STEP(IDirect3DDevice9_SetRenderState(dev, D3DRS_CCW_STENCILFAIL, D3DSTENCILOP_KEEP));
+    G7_DS_STEP(IDirect3DDevice9_SetRenderState(dev, D3DRS_CCW_STENCILZFAIL, D3DSTENCILOP_KEEP));
+    G7_DS_STEP(IDirect3DDevice9_SetRenderState(dev, D3DRS_CCW_STENCILPASS, D3DSTENCILOP_ZERO));
+
+    G7_DS_STEP(IDirect3DDevice9_DrawPrimitiveUP(
+        dev, D3DPT_TRIANGLELIST, 2u, g_ds_q3_cw, (UINT)sizeof(G7_FF_VERTEX)));
+    G7_DS_STEP(IDirect3DDevice9_DrawPrimitiveUP(
+        dev, D3DPT_TRIANGLELIST, 2u, g_ds_q3_ccw, (UINT)sizeof(G7_FF_VERTEX)));
+
+    G7_DS_STEP(IDirect3DDevice9_SetRenderState(dev, D3DRS_COLORWRITEENABLE, 0x0Fu));
+    G7_DS_STEP(IDirect3DDevice9_SetRenderState(dev, D3DRS_ZENABLE, D3DZB_FALSE));
+    G7_DS_STEP(IDirect3DDevice9_SetRenderState(dev, D3DRS_TWOSIDEDSTENCILMODE, FALSE));
+    G7_DS_STEP(IDirect3DDevice9_SetRenderState(dev, D3DRS_STENCILFUNC, D3DCMP_LESS));
+    G7_DS_STEP(IDirect3DDevice9_SetRenderState(dev, D3DRS_STENCILREF, 1u));
+    G7_DS_STEP(IDirect3DDevice9_SetRenderState(dev, D3DRS_STENCILWRITEMASK, 0u));
+    G7_DS_STEP(IDirect3DDevice9_SetRenderState(dev, D3DRS_STENCILPASS, D3DSTENCILOP_KEEP));
+    G7_DS_STEP(IDirect3DDevice9_DrawPrimitiveUP(
+        dev, D3DPT_TRIANGLELIST, 2u, g_ds_q3_fill, (UINT)sizeof(G7_FF_VERTEX)));
+
+    G7_DS_STEP(IDirect3DDevice9_EndScene(dev));
+    in_scene = 0;
+
+    /* Scene 3: Q4 (switch to D16, clear Z only, near-before-far). */
+    G7_DS_STEP(IDirect3DDevice9_SetDepthStencilSurface(dev, ds16));
+    G7_DS_STEP(IDirect3DDevice9_Clear(dev, 0, NULL, D3DCLEAR_ZBUFFER, 0u, 1.0f, 0u));
+
+    G7_DS_STEP(IDirect3DDevice9_BeginScene(dev));
+    in_scene = 1;
+    G7_DS_STEP(IDirect3DDevice9_SetRenderState(dev, D3DRS_STENCILENABLE, FALSE));
+    G7_DS_STEP(IDirect3DDevice9_SetRenderState(dev, D3DRS_TWOSIDEDSTENCILMODE, FALSE));
+    G7_DS_STEP(IDirect3DDevice9_SetRenderState(dev, D3DRS_ZENABLE, D3DZB_TRUE));
+    G7_DS_STEP(IDirect3DDevice9_SetRenderState(dev, D3DRS_ZWRITEENABLE, TRUE));
+    G7_DS_STEP(IDirect3DDevice9_SetRenderState(dev, D3DRS_ZFUNC, D3DCMP_LESS));
+    G7_DS_STEP(IDirect3DDevice9_SetRenderState(dev, D3DRS_COLORWRITEENABLE, 0x0Fu));
+
+    G7_DS_STEP(IDirect3DDevice9_DrawPrimitiveUP(
+        dev, D3DPT_TRIANGLELIST, 2u, g_ds_q4_near, (UINT)sizeof(G7_FF_VERTEX)));
+    G7_DS_STEP(IDirect3DDevice9_DrawPrimitiveUP(
+        dev, D3DPT_TRIANGLELIST, 2u, g_ds_q4_far, (UINT)sizeof(G7_FF_VERTEX)));
+
+    G7_DS_STEP(IDirect3DDevice9_EndScene(dev));
+    in_scene = 0;
+
+    G7_DS_STEP(verify_backbuffer_pixels(
+        dev, g_ds_expect, G7D3D_DEPTH_SAMPLES, NULL, &g_ctx.rep.d3d9_depth_px_match));
+    hr = IDirect3DDevice9_Present(dev, NULL, NULL, NULL, NULL);
+    pump_messages();
+
+done:
+    if (in_scene)
+        IDirect3DDevice9_EndScene(dev);
+    IDirect3DDevice9_SetDepthStencilSurface(dev, orig_ds);
+    setup_common_d3d_states(dev);
+    if (ds16) IDirect3DSurface9_Release(ds16);
+    if (ds24s8) IDirect3DSurface9_Release(ds24s8);
+    if (orig_ds) IDirect3DSurface9_Release(orig_ds);
+
+    g_ctx.rep.d3d9_depth_hr = (uint32_t)hr;
+    g_ctx.rep.d3d9_depth_ok = (hr == S_OK &&
+                               g_ctx.rep.d3d9_depth_d24s8_hr == (uint32_t)S_OK &&
+                               g_ctx.rep.d3d9_depth_d16_hr == (uint32_t)S_OK &&
+                               g_ctx.rep.d3d9_depth_px_match == G7D3D_DEPTH_SAMPLES) ? 1u : 0u;
+#undef G7_DS_STEP
 }
 
 static void run_d3d9_device_tests(IDirect3DDevice9 *dev) {
@@ -1833,6 +2135,8 @@ static void probe_d3d9_and_ex(HWND hwnd) {
                 g_ctx.rep.d3d9_max_tex_w   = g_ctx.d3d_caps.MaxTextureWidth;
                 g_ctx.rep.d3d9_max_tex_h   = g_ctx.d3d_caps.MaxTextureHeight;
                 g_ctx.rep.d3d9_rt_cnt      = g_ctx.d3d_caps.NumSimultaneousRTs;
+                g_ctx.rep.d3d9_depth_zcmp_caps    = g_ctx.d3d_caps.ZCmpCaps;
+                g_ctx.rep.d3d9_depth_stencil_caps = g_ctx.d3d_caps.StencilCaps;
             }
 
             /* Diagnostic REF caps query only (never counted as HAL pass). */
@@ -1887,6 +2191,8 @@ static void probe_d3d9_and_ex(HWND hwnd) {
                 run_d3d9_device_tests(dev);
                 if (g_ctx.opts.require_linear)
                     g_ctx.rep.linear_hr = (uint32_t)probe_linear_filter(dev, &g_ctx.rep.linear_match);
+                if (g_ctx.opts.require_depth)
+                    probe_depth_stencil(d3d, dev, check_fmt);
                 IDirect3DDevice9_Release(dev);
                 dev = NULL;
             }
@@ -2059,6 +2365,7 @@ static void compute_summary(ULONGLONG start_tick) {
     if (g_ctx.opts.require_wddm && !(r->wddm_detected && r->d3d9ex_ok)) pass = 0;
     if (g_ctx.opts.require_shader && !r->d3d9_shader_ok) pass = 0;
     if (g_ctx.opts.require_linear && (r->linear_hr != S_OK || r->linear_match != 7u)) pass = 0;
+    if (g_ctx.opts.require_depth && !r->d3d9_depth_ok) pass = 0;
     if (g_ctx.opts.require_system_d3d9 && !r->d3d9_system) pass = 0;
     if (g_ctx.opts.require_hw_vp && !(r->d3d9_vp_mode == G7D3D_VP_HW && r->d3d9_hw_capable)) pass = 0;
 
@@ -2212,6 +2519,15 @@ static void format_report(void) {
         kv_hex("d3d9_linear_hr", r->linear_hr);
         kv_u32("d3d9_linear_px_match", r->linear_match);
     }
+    if (g_ctx.opts.require_depth) {
+        kv_hex("d3d9_depth_zcmp_caps", r->d3d9_depth_zcmp_caps);
+        kv_hex("d3d9_depth_stencil_caps", r->d3d9_depth_stencil_caps);
+        kv_hex("d3d9_depth_d24s8_hr", r->d3d9_depth_d24s8_hr);
+        kv_hex("d3d9_depth_d16_hr", r->d3d9_depth_d16_hr);
+        kv_hex("d3d9_depth_hr", r->d3d9_depth_hr);
+        kv_u32("d3d9_depth_px_match", r->d3d9_depth_px_match);
+        kv_u32("d3d9_depth_ok", r->d3d9_depth_ok);
+    }
     kv_u32("d3d9_hal_ok", r->d3d9_hal_ok);
 
     /* Direct3D 9Ex */
@@ -2271,6 +2587,9 @@ static void init_unattempted_statuses(void) {
     r->d3d9_vs_hr            = 0xFFFFFFFFu;
     r->d3d9_ps_hr            = 0xFFFFFFFFu;
     r->linear_hr = 0xFFFFFFFFu;
+    r->d3d9_depth_d24s8_hr   = 0xFFFFFFFFu;
+    r->d3d9_depth_d16_hr     = 0xFFFFFFFFu;
+    r->d3d9_depth_hr         = 0xFFFFFFFFu;
     r->d3d9_shader_draw_hr   = 0xFFFFFFFFu;
     r->d3d9_shader_readback_hr = 0xFFFFFFFFu;
     r->d3d9_shader_present_hr  = 0xFFFFFFFFu;

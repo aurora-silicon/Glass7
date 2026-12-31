@@ -109,10 +109,11 @@ void *memmove(void *dst, const void *src, size_t n) {
 }
 
 #include "umd_caps.inc"
-#include "umd_resource.inc"
 #ifdef G7_LAB_PS20
 #include "umd_ps.inc"
+#include "umd_depth.inc"
 #endif
+#include "umd_resource.inc"
 #include "umd_raster.inc"
 
 /* ---- Honest error-returning stubs for unsupported D3D9 / DXVA / Overlay / Crypto DDIs ---- */
@@ -186,9 +187,11 @@ static HRESULT APIENTRY G7UmdUnsupSetConvolutionKernelMono(HANDLE h, CONST D3DDD
 static HRESULT APIENTRY G7UmdUnsupComposeRects(HANDLE h, CONST D3DDDIARG_COMPOSERECTS *a) {
     (void)h; (void)a; return D3DDDIERR_NOTAVAILABLE;
 }
+#ifndef G7_LAB_PS20
 static HRESULT APIENTRY G7UmdUnsupDepthFill(HANDLE h, CONST D3DDDIARG_DEPTHFILL *a) {
     (void)h; (void)a; return D3DDDIERR_NOTAVAILABLE;
 }
+#endif
 static HRESULT APIENTRY G7UmdUnsupGenerateMipSubLevels(HANDLE h, CONST D3DDDIARG_GENERATEMIPSUBLEVELS *a) {
     (void)h; (void)a; return D3DDDIERR_NOTAVAILABLE;
 }
@@ -460,7 +463,11 @@ static HRESULT APIENTRY G7UmdCreateDevice(HANDLE hAdapter, D3DDDIARG_CREATEDEVIC
     f->pfnComposeRects = G7UmdUnsupComposeRects;
     f->pfnBlt = G7UmdBlt;
     f->pfnColorFill = G7UmdColorFill;
+#ifdef G7_LAB_PS20
+    f->pfnDepthFill = G7UmdDepthFill;
+#else
     f->pfnDepthFill = G7UmdUnsupDepthFill;
+#endif
     f->pfnCreateQuery = G7UmdCreateQuery;
     f->pfnDestroyQuery = G7UmdDestroyQuery;
     f->pfnIssueQuery = G7UmdIssueQuery;

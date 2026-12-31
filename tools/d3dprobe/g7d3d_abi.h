@@ -70,6 +70,23 @@
 #define G7D3D_EX_TRI_ARGB       0xFFE0A020u
 #define G7D3D_EX_SAMPLES        2u
 
+/* Optional depth+stencil test colors (--require-depth, 4 quadrants on 128x128):
+ *   Q1 (D24S8 near-before-far): Near Red (z=0.25) rejects later Far Green (z=0.75)
+ *   Q2 (D24S8 ZWRITE=FALSE):    Blue (z=0.50, no Z-write) overwritten by Yellow (z=0.75)
+ *   Q3 (D24S8 two-sided stencil + Z-only clear preservation + COLORWRITEENABLE=0
+ *       + STENCILZFAIL=KEEP + asymmetric D3DCMP_LESS ref=1): Magenta where buf==2
+ *   Q4 (D16 near-before-far):   Near Cyan (z=0.30) rejects later Far Orange (z=0.70)
+ */
+#define G7D3D_DS_BG_ARGB        0xFF102030u
+#define G7D3D_DS_NEAR_ARGB      0xFFE02020u
+#define G7D3D_DS_FAR_ARGB       0xFF20E020u
+#define G7D3D_DS_NOZW_ARGB      0xFF2040E0u
+#define G7D3D_DS_DEEP_ARGB      0xFFE0E020u
+#define G7D3D_DS_STENCIL_ARGB   0xFFE020E0u
+#define G7D3D_DS_D16N_ARGB      0xFF20E0E0u
+#define G7D3D_DS_D16F_ARGB      0xFFE08020u
+#define G7D3D_DEPTH_SAMPLES     9u
+
 /* Sentinel color used to detect actual pixel writes in UxTheme / PrintWindow DIBs */
 #define G7D3D_DIB_SENTINEL      0x00FF00FFu
 

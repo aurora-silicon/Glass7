@@ -17,7 +17,7 @@ def triangle_evidence(lines, log, physical, require_queue=False):
         # Firmware writes the three g7_agx_log arguments in hex. The
         # reference draws retire as 1 and 2, before Windows can submit.
         require(b"[G7AGX] render-pass 2 8000 10A" in log and
-                b"[G7AGX] triangle-ready 80 80 40" in log and
+                re.search(rb"\[G7AGX\] triangle-ready 80 80 (?:40|1000)\r*\n", log) and
                 b"[G7AGX] power-off 0 0 0" in log and
                 not any(x in log for x in (b"tri-fault", b"tri-color", b"idle-fault")),
                 "native setup, submission or teardown failed")
@@ -65,7 +65,8 @@ def triangle_evidence(lines, log, physical, require_queue=False):
                    if physical else rb"\[G7QUEUE\] fence=(\d+) primitives=(\d+) peak=(\d+)\n")
         batches = [tuple(int(x, 16 if physical else 10) for x in row)
                    for row in re.findall(pattern, log)]
-        counts = [1, 1, 2, 2, 1, 2, 1]
+        stress = any(x.startswith("D3DCHECK grid ") for x in lines)
+        counts = [1, 1] + ([16] * 128 if stress else []) + [2, 2, 1, 2, 1]
         require(len(batches) == log.count(marker) == len(counts),
                 "missing, malformed or duplicated queue records")
         peak = 0
@@ -78,6 +79,17 @@ def triangle_evidence(lines, log, physical, require_queue=False):
         expected = [expected[0], expected[1], triangle(red, 16, 16, 40, None),
                     triangle(green, 72, 72, 40, None), expected[6],
                     triangle(pink, 32, 32, 64, None), expected[9]]
+        if stress:
+            # Each run paints one aligned 32x4 rectangle with a distinct
+            # color. Compute its raw mask independently of Windows.
+            grid = []
+            for i in range(128):
+                digest = 2166136261
+                for word in range(512):
+                    full = word % 4 == i % 4 and word // 16 == i // 4
+                    digest = ((digest ^ (0xffffffff if full else 0)) * 16777619) & 0xffffffff
+                grid.append((0xff000000 | ((i + 1) * 0x010103), 128, digest))
+            expected[2:2] = grid
     require(not require_queue or queue, "missing fenced queue submissions")
     require(len(events) == len(expected), f"expected {len(expected)} native submissions, received {len(events)}")
     for seq, (actual, ref) in enumerate(zip(events, expected), 1):
@@ -150,6 +162,12 @@ def check(guest, bench=None, board=None, previous=None, *, native=False, require
                   d3d9_hal=flag("d3d9_hal_ok"), d3d9ex=flag("d3d9ex_ok"),
                   glass_verified=glass[0].endswith("verified=1"),
                   guest_sha256=hashlib.sha256(raw).hexdigest())
+    for tag in ("multi_ff", "multi_ps", "grid"):
+        rows = [line for line in lines if line.startswith(f"D3DCHECK {tag} ")]
+        if rows:
+            require(len(rows) == 1, f"duplicate {tag} probe")
+            step = "" if tag == "grid" else " step=8"
+            result[tag + "_verified"] = rows[0] == f"D3DCHECK {tag} hr=0x00000000{step} matched=16384"
     # Older trial media reported just two summary flags. Keep those receipts
     # readable, but require independent device, pixel and present evidence
     # before allowing a Direct3D or Aero qualification.
@@ -236,6 +254,12 @@ def check(guest, bench=None, board=None, previous=None, *, native=False, require
         if any(line.startswith("d3d9_linear_") for line in lines):
             details["linear_verified"] = (details["passed"] and hr("d3d9_linear_hr") == "0x00000000"
                                           and number("d3d9_linear_px_match") == 7)
+        if any(line.startswith("d3d9_depth_") for line in lines):
+            details["depth_samples"] = number("d3d9_depth_px_match")
+            details["depth_verified"] = (details["passed"] and details["depth_samples"] == 9
+                                         and all(hr("d3d9_depth_" + suffix) == "0x00000000"
+                                                 for suffix in ("d24s8_hr", "d16_hr", "hr"))
+                                         and flag("d3d9_depth_ok"))
         result["direct3d"] = details
         result["aero_verified"] = (details["shader_verified"]
                                    and details["composed"] and details["aero"]
@@ -284,7 +308,10 @@ if __name__ == "__main__":
     parser.add_argument("--require-aero", action="store_true",
                         help="also require D3D, shader pixels, composition and visible glass")
     parser.add_argument("--require-queue", action="store_true",
-                        help="require the V2 seven-fence, ten-triangle native run")
+                        help="require a verified V2 native queue run")
+    parser.add_argument("--require-stress", action="store_true",
+                        help="require complete Windows readback of both two-texture paths and the grid")
+    parser.add_argument("--require-depth", action="store_true", help="require all nine depth/stencil samples")
     args = parser.parse_args()
     if bool(args.previous) != bool(args.board):
         parser.error("--board and --previous must be supplied together")
@@ -293,6 +320,10 @@ if __name__ == "__main__":
                        require_queue=args.require_queue)
         if args.require_d3d or args.require_shader or args.require_aero:
             result["passed"] &= result.get("direct3d", {}).get("passed", False)
+        if args.require_depth:
+            result["passed"] &= result.get("direct3d", {}).get("depth_verified", False)
+        if args.require_stress:
+            result["passed"] &= all(result.get(tag + "_verified") for tag in ("multi_ff", "multi_ps", "grid"))
         if args.require_linear:
             result["passed"] &= result.get("direct3d", {}).get("linear_verified", False)
         if args.require_shader:

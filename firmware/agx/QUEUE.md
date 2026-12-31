@@ -18,3 +18,13 @@
 * Retain independent Windows readback, full coverage checks on both sides
   of the transport, actual backend retirements and power checks. Verify
   legacy evidence separately. An emulated GPU pass cannot qualify firmware.
+
+## Large draw and reuse failures
+
+An end-to-end run must fill and wrap the four-slot ring repeatedly, alternate
+colors, and independently check both the per-batch coverage and the complete
+Windows readback. A single wrong pixel, CPU fallback in an expected native
+batch, stale fence, skipped tile or reordered submission must fail native
+qualification. Limit both the number of primitives and the number of jobs so
+a stream of single triangles cannot overflow the trial log or monopolize
+the presentation service. Older disposable firmware retains its small limit.

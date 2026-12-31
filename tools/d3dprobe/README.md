@@ -145,3 +145,18 @@ two edge midpoints and the four-way average. It requires
 disposable media includes this check. Pass `--require-linear` to the
 WDDM receipt tool to enforce it when replaying a capture. It tests
 magnification on the software sampler and does not qualify GPU texturing.
+
+Use `--require-depth` for a separate D3D9 depth and stencil check after the
+shader/linear passes. It checks `D3DFMT_D24S8` and `D3DFMT_D16` with
+`CheckDeviceFormat` and `CheckDepthStencilMatch`, binds each depth surface,
+and verifies nine readback points across four quadrants before `Present`:
+near-before-far Z rejection on `D24S8`, `D3DRS_ZWRITEENABLE=FALSE` write
+masking, depth-only clear preserving stencil, `D3DRS_COLORWRITEENABLE=0`
+depth blocking with `D3DRS_STENCILZFAIL=D3DSTENCILOP_KEEP`, two-sided
+stencil (`CW` `INCRSAT` vs `CCW` `ZERO`), asymmetric `D3DCMP_LESS` stencil
+testing (`(ref & mask) < (buf & mask)`), and near-before-far Z rejection on
+`D16`. Emits `d3d9_depth_zcmp_caps`, `d3d9_depth_stencil_caps`,
+`d3d9_depth_d24s8_hr`, `d3d9_depth_d16_hr`, `d3d9_depth_hr`,
+`d3d9_depth_px_match` (`0..9`), and `d3d9_depth_ok` (`0`/`1`), requiring
+`d3d9_depth_ok=1` (`d3d9_depth_px_match=9`, all HRESULTs `0x00000000`) to
+pass.

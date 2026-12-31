@@ -29,10 +29,10 @@
  *    bits, and reject everything else at creation.
  *
  * 3. Out-of-range, undeclared, write-only, or unprovided register operands
- *    (r12+, c32+, v1 specular, t1..t7, s1..s15, oC1..oC3 MRT, oDepth, non-2D
+ *    (r12+, c32+, v1 specular, t2..t7, s2..s15, oC1..oC3 MRT, oDepth, non-2D
  *    samplers D3DSTT_CUBE/VOLUME/1D/UNKNOWN, M4x4..M3x2 matrix blocks extending
  *    past c31/r11, reading write-only oC0, writing read-only registers, reading
- *    undeclared v0/t0/s0, duplicate dcl/def, dcl/def after executable ops, or
+ *    undeclared v0, t0..t1 or s0..s1, duplicate dcl/def, dcl/def after executable ops, or
  *    shaders that never write oC0).
  *    Consequence: stack OOB access, reading nonexistent inputs, or silently
  *    dropping MRT/depth outputs.
@@ -77,7 +77,7 @@
  *    or NaN/Inf derivatives from singular ops).
  *    Consequence: banding, wrong min/mag filter selection in shaders, or NaN
  *    leaking into LOD comparison.
- *    Invariant: receive full float4 RGBA directly from sample(ctx, u, v,
+ *    Invariant: receive full float4 RGBA directly from sample(ctx, umd_ps_reg_num(src1_tok), u, v,
  *    du_dx, dv_dx, du_dy, dv_dy, lod_bias, out_rgba), propagate sanitized
  *    screen-space derivatives through r_dx/r_dy when texcoord_dx/dy are
  *    supplied (zero overhead when NULL), apply quotient rule on texldp, pass
@@ -383,7 +383,10 @@ static BOOLEAN umd_ps_validate_dst_bits(UINT tok, UINT allowed_dstmod) {
     return TRUE;
 }
 
-static BOOLEAN umd_ps_validate_alu_dst(UINT tok, BOOLEAN allow_oc0, BOOLEAN *oc0_written) {
+static BOOLEAN umd_ps_validate_alu_dst(UINT tok, BOOLEAN allow_out,
+                                       BOOLEAN allow_odepth,
+                                       BOOLEAN *oc0_written,
+                                       BOOLEAN *odepth_written) {
     UINT allowed_mod = (UINT)D3DSPDM_SATURATE | (UINT)D3DSPDM_PARTIALPRECISION;
     if (!umd_ps_validate_dst_bits(tok, allowed_mod))
         return FALSE;
@@ -391,9 +394,14 @@ static BOOLEAN umd_ps_validate_alu_dst(UINT tok, BOOLEAN allow_oc0, BOOLEAN *oc0
     UINT rn = umd_ps_reg_num(tok);
     if (rt == (UINT)D3DSPR_TEMP)
         return (rn < UMD_PS_MAX_TEMPS) ? TRUE : FALSE;
-    if (allow_oc0 && rt == (UINT)D3DSPR_COLOROUT && rn == 0u) {
+    if (allow_out && rt == (UINT)D3DSPR_COLOROUT && rn == 0u) {
         if (oc0_written)
             *oc0_written = TRUE;
+        return TRUE;
+    }
+    if (allow_out && allow_odepth && rt == (UINT)D3DSPR_DEPTHOUT && rn == 0u) {
+        if (odepth_written)
+            *odepth_written = TRUE;
         return TRUE;
     }
     return FALSE;
@@ -409,7 +417,7 @@ static BOOLEAN umd_ps_validate_src_bits(UINT tok) {
     return umd_ps_srcmod_supported(tok & (UINT)D3DSP_SRCMOD_MASK);
 }
 
-static BOOLEAN umd_ps_validate_alu_src(UINT tok, BOOLEAN dcl_v0, BOOLEAN dcl_t0) {
+static BOOLEAN umd_ps_validate_alu_src(UINT tok, BOOLEAN dcl_v0, UINT tc_mask) {
     if (!umd_ps_validate_src_bits(tok))
         return FALSE;
     UINT rt = umd_ps_reg_type(tok);
@@ -422,7 +430,7 @@ static BOOLEAN umd_ps_validate_alu_src(UINT tok, BOOLEAN dcl_v0, BOOLEAN dcl_t0)
     case (UINT)D3DSPR_INPUT:
         return (rn == 0u && dcl_v0) ? TRUE : FALSE;
     case (UINT)D3DSPR_TEXTURE:
-        return (rn == 0u && dcl_t0) ? TRUE : FALSE;
+        return (rn < 2u && (tc_mask & (1u << rn))) ? TRUE : FALSE;
     default:
         return FALSE;
     }
@@ -464,10 +472,11 @@ static BOOLEAN umd_ps_validate(const UINT *code, UINT words) {
         return FALSE;
 
     BOOLEAN dcl_v0 = FALSE;
-    BOOLEAN dcl_t0 = FALSE;
-    BOOLEAN dcl_s0 = FALSE;
+    UINT tc_mask = 0u;
+    UINT sampler_mask = 0u;
     BOOLEAN in_body = FALSE;
     BOOLEAN oc0_written = FALSE;
+    BOOLEAN odepth_written = FALSE;
     UINT32 def_mask = 0u;
     UINT insns = 0u;
     UINT idx = 1u;
@@ -475,7 +484,7 @@ static BOOLEAN umd_ps_validate(const UINT *code, UINT words) {
     while (idx < words) {
         UINT tok = code[idx++];
         if (tok == (UINT)D3DPS_END())
-            return (idx == words && oc0_written) ? TRUE : FALSE;
+            return (idx == words && (oc0_written || odepth_written)) ? TRUE : FALSE;
 
         UINT opcode = tok & (UINT)D3DSI_OPCODE_MASK;
         if (opcode == (UINT)D3DSIO_COMMENT) {
@@ -526,21 +535,21 @@ static BOOLEAN umd_ps_validate(const UINT *code, UINT words) {
                     return FALSE;
                 dcl_v0 = TRUE;
             } else if (rt == (UINT)D3DSPR_TEXTURE) {
-                if (rn != 0u || dcl_t0 || dcl_tok != UMD_PS_PARAM_BIT)
+                if (rn >= 2u || (tc_mask & (1u << rn)) || dcl_tok != UMD_PS_PARAM_BIT)
                     return FALSE;
                 if (!umd_ps_validate_dst_bits(dst_tok, (UINT)D3DSPDM_PARTIALPRECISION |
                                                        (UINT)D3DSPDM_MSAMPCENTROID))
                     return FALSE;
-                dcl_t0 = TRUE;
+                tc_mask |= 1u << rn;
             } else if (rt == (UINT)D3DSPR_SAMPLER) {
-                if (rn != 0u || dcl_s0 ||
+                if (rn >= 2u || (sampler_mask & (1u << rn)) ||
                     dcl_tok != (UMD_PS_PARAM_BIT | (UINT)D3DSTT_2D))
                     return FALSE;
                 if (!umd_ps_validate_dst_bits(dst_tok, (UINT)D3DSPDM_PARTIALPRECISION))
                     return FALSE;
                 if ((dst_tok & (UINT)D3DSP_WRITEMASK_ALL) != (UINT)D3DSP_WRITEMASK_ALL)
                     return FALSE;
-                dcl_s0 = TRUE;
+                sampler_mask |= 1u << rn;
             } else {
                 return FALSE;
             }
@@ -580,14 +589,14 @@ static BOOLEAN umd_ps_validate(const UINT *code, UINT words) {
             UINT src1_tok = code[idx + 2u];
             idx += 3u;
 
-            if (!umd_ps_validate_alu_dst(dst_tok, FALSE, NULL))
+            if (!umd_ps_validate_alu_dst(dst_tok, FALSE, FALSE, NULL, NULL))
                 return FALSE;
             if (!umd_ps_validate_src_bits(src0_tok))
                 return FALSE;
             UINT s0_rt = umd_ps_reg_type(src0_tok);
             UINT s0_rn = umd_ps_reg_num(src0_tok);
             if (s0_rt == (UINT)D3DSPR_TEXTURE) {
-                if (s0_rn != 0u || !dcl_t0)
+                if (s0_rn >= 2u || !(tc_mask & (1u << s0_rn)))
                     return FALSE;
             } else if (s0_rt == (UINT)D3DSPR_TEMP) {
                 if (s0_rn >= UMD_PS_MAX_TEMPS)
@@ -602,7 +611,8 @@ static BOOLEAN umd_ps_validate(const UINT *code, UINT words) {
                 (src1_tok & (UINT)D3DSP_SRCMOD_MASK) != (UINT)D3DSPSM_NONE)
                 return FALSE;
             if (umd_ps_reg_type(src1_tok) != (UINT)D3DSPR_SAMPLER ||
-                umd_ps_reg_num(src1_tok) != 0u || !dcl_s0)
+                umd_ps_reg_num(src1_tok) >= 2u ||
+                !(sampler_mask & (1u << umd_ps_reg_num(src1_tok))))
                 return FALSE;
             continue;
         }
@@ -619,7 +629,7 @@ static BOOLEAN umd_ps_validate(const UINT *code, UINT words) {
             UINT rt = umd_ps_reg_type(dst_tok);
             UINT rn = umd_ps_reg_num(dst_tok);
             if (rt == (UINT)D3DSPR_TEXTURE) {
-                if (rn != 0u || !dcl_t0)
+                if (rn >= 2u || !(tc_mask & (1u << rn)))
                     return FALSE;
             } else if (rt == (UINT)D3DSPR_TEMP) {
                 if (rn >= UMD_PS_MAX_TEMPS)
@@ -642,8 +652,8 @@ static BOOLEAN umd_ps_validate(const UINT *code, UINT words) {
         case (UINT)D3DSIO_NRM:
             if (inst_len != 2u)
                 return FALSE;
-            if (!umd_ps_validate_alu_dst(code[idx], TRUE, &oc0_written) ||
-                !umd_ps_validate_alu_src(code[idx + 1u], dcl_v0, dcl_t0))
+            if (!umd_ps_validate_alu_dst(code[idx], TRUE, TRUE, &oc0_written, &odepth_written) ||
+                !umd_ps_validate_alu_src(code[idx + 1u], dcl_v0, tc_mask))
                 return FALSE;
             idx += 2u;
             break;
@@ -660,9 +670,9 @@ static BOOLEAN umd_ps_validate(const UINT *code, UINT words) {
         case (UINT)D3DSIO_CRS:
             if (inst_len != 3u)
                 return FALSE;
-            if (!umd_ps_validate_alu_dst(code[idx], TRUE, &oc0_written) ||
-                !umd_ps_validate_alu_src(code[idx + 1u], dcl_v0, dcl_t0) ||
-                !umd_ps_validate_alu_src(code[idx + 2u], dcl_v0, dcl_t0))
+            if (!umd_ps_validate_alu_dst(code[idx], TRUE, TRUE, &oc0_written, &odepth_written) ||
+                !umd_ps_validate_alu_src(code[idx + 1u], dcl_v0, tc_mask) ||
+                !umd_ps_validate_alu_src(code[idx + 2u], dcl_v0, tc_mask))
                 return FALSE;
             idx += 3u;
             break;
@@ -675,8 +685,8 @@ static BOOLEAN umd_ps_validate(const UINT *code, UINT words) {
         case (UINT)D3DSIO_M3x2:
             if (inst_len != 3u)
                 return FALSE;
-            if (!umd_ps_validate_alu_dst(code[idx], TRUE, &oc0_written) ||
-                !umd_ps_validate_alu_src(code[idx + 1u], dcl_v0, dcl_t0) ||
+            if (!umd_ps_validate_alu_dst(code[idx], TRUE, FALSE, &oc0_written, NULL) ||
+                !umd_ps_validate_alu_src(code[idx + 1u], dcl_v0, tc_mask) ||
                 !umd_ps_validate_matrix_src(code[idx + 2u], umd_ps_matrix_rows(opcode)))
                 return FALSE;
             idx += 3u;
@@ -689,10 +699,10 @@ static BOOLEAN umd_ps_validate(const UINT *code, UINT words) {
         case (UINT)D3DSIO_DP2ADD:
             if (inst_len != 4u)
                 return FALSE;
-            if (!umd_ps_validate_alu_dst(code[idx], TRUE, &oc0_written) ||
-                !umd_ps_validate_alu_src(code[idx + 1u], dcl_v0, dcl_t0) ||
-                !umd_ps_validate_alu_src(code[idx + 2u], dcl_v0, dcl_t0) ||
-                !umd_ps_validate_alu_src(code[idx + 3u], dcl_v0, dcl_t0))
+            if (!umd_ps_validate_alu_dst(code[idx], TRUE, TRUE, &oc0_written, &odepth_written) ||
+                !umd_ps_validate_alu_src(code[idx + 1u], dcl_v0, tc_mask) ||
+                !umd_ps_validate_alu_src(code[idx + 2u], dcl_v0, tc_mask) ||
+                !umd_ps_validate_alu_src(code[idx + 3u], dcl_v0, tc_mask))
                 return FALSE;
             idx += 4u;
             break;
@@ -701,11 +711,11 @@ static BOOLEAN umd_ps_validate(const UINT *code, UINT words) {
         case (UINT)D3DSIO_SINCOS:
             if (inst_len != 4u)
                 return FALSE;
-            if (!umd_ps_validate_alu_dst(code[idx], TRUE, &oc0_written) ||
+            if (!umd_ps_validate_alu_dst(code[idx], TRUE, FALSE, &oc0_written, NULL) ||
                 (code[idx] & ((UINT)D3DSP_WRITEMASK_2 | (UINT)D3DSP_WRITEMASK_3)) != 0u ||
-                !umd_ps_validate_alu_src(code[idx + 1u], dcl_v0, dcl_t0) ||
-                !umd_ps_validate_alu_src(code[idx + 2u], dcl_v0, dcl_t0) ||
-                !umd_ps_validate_alu_src(code[idx + 3u], dcl_v0, dcl_t0))
+                !umd_ps_validate_alu_src(code[idx + 1u], dcl_v0, tc_mask) ||
+                !umd_ps_validate_alu_src(code[idx + 2u], dcl_v0, tc_mask) ||
+                !umd_ps_validate_alu_src(code[idx + 3u], dcl_v0, tc_mask))
                 return FALSE;
             idx += 4u;
             break;
@@ -731,9 +741,9 @@ static BOOLEAN umd_ps_read_src(const FLOAT r[UMD_PS_MAX_TEMPS][4],
                                UINT32 def_mask,
                                const FLOAT constants[32][4],
                                const FLOAT v0_in[4],
-                               const FLOAT t0_in[4],
-                               const FLOAT t0_dx[4],
-                               const FLOAT t0_dy[4],
+                               const FLOAT t0_in[8],
+                               const FLOAT t0_dx[8],
+                               const FLOAT t0_dy[8],
                                BOOLEAN need_deriv,
                                UINT tok,
                                FLOAT dst_v[4],
@@ -772,12 +782,12 @@ static BOOLEAN umd_ps_read_src(const FLOAT r[UMD_PS_MAX_TEMPS][4],
         base = v0_in;
         break;
     case (UINT)D3DSPR_TEXTURE:
-        if (rn != 0u)
+        if (rn >= 2u)
             return FALSE;
-        base = t0_in;
+        base = t0_in + 4u * rn;
         if (need_deriv) {
-            base_dx = t0_dx;
-            base_dy = t0_dy;
+            base_dx = t0_dx + 4u * rn;
+            base_dy = t0_dy + 4u * rn;
         }
         break;
     default:
@@ -833,11 +843,17 @@ static BOOLEAN umd_ps_read_src(const FLOAT r[UMD_PS_MAX_TEMPS][4],
     return TRUE;
 }
 
+typedef struct {
+    FLOAT   oc0[4];
+    FLOAT   odepth;
+    BOOLEAN oc0_written;
+    BOOLEAN odepth_written;
+} G7_PS_OUT;
+
 static BOOLEAN umd_ps_write_dst(FLOAT r[UMD_PS_MAX_TEMPS][4],
                                 FLOAT r_dx[UMD_PS_MAX_TEMPS][4],
                                 FLOAT r_dy[UMD_PS_MAX_TEMPS][4],
-                                FLOAT oc0[4],
-                                BOOLEAN *oc0_written,
+                                G7_PS_OUT *ps_out,
                                 BOOLEAN need_deriv,
                                 UINT tok,
                                 const FLOAT val[4],
@@ -848,6 +864,7 @@ static BOOLEAN umd_ps_write_dst(FLOAT r[UMD_PS_MAX_TEMPS][4],
     FLOAT *dst_dy = NULL;
     UINT rt = umd_ps_reg_type(tok);
     UINT rn = umd_ps_reg_num(tok);
+    BOOLEAN sat = ((tok & (UINT)D3DSPDM_SATURATE) != 0u) ? TRUE : FALSE;
 
     if (rt == (UINT)D3DSPR_TEMP) {
         if (rn >= UMD_PS_MAX_TEMPS)
@@ -860,13 +877,18 @@ static BOOLEAN umd_ps_write_dst(FLOAT r[UMD_PS_MAX_TEMPS][4],
     } else if (rt == (UINT)D3DSPR_COLOROUT) {
         if (rn != 0u)
             return FALSE;
-        dst = oc0;
-        *oc0_written = TRUE;
+        dst = ps_out->oc0;
+        ps_out->oc0_written = TRUE;
+    } else if (rt == (UINT)D3DSPR_DEPTHOUT) {
+        if (rn != 0u)
+            return FALSE;
+        ps_out->odepth = sat ? umd_ps_sat(val[0]) : val[0];
+        ps_out->odepth_written = TRUE;
+        return TRUE;
     } else {
         return FALSE;
     }
 
-    BOOLEAN sat = ((tok & (UINT)D3DSPDM_SATURATE) != 0u) ? TRUE : FALSE;
     static const UINT masks[4] = {
         (UINT)D3DSP_WRITEMASK_0,
         (UINT)D3DSP_WRITEMASK_1,
@@ -929,17 +951,21 @@ static FLOAT umd_ps_pow_deriv(FLOAT a, FLOAT b, FLOAT y, FLOAT da, FLOAT db) {
 static BOOLEAN umd_ps_execute(const UINT *code, UINT words,
                               const FLOAT constants[32][4],
                               const FLOAT color[4],
-                              const FLOAT texcoord[4],
-                              const FLOAT texcoord_dx[4],
-                              const FLOAT texcoord_dy[4],
+                              const FLOAT texcoord[8],
+                              const FLOAT texcoord_dx[8],
+                              const FLOAT texcoord_dy[8],
                               void *ctx,
-                              void (*sample)(void *, FLOAT, FLOAT,
+                              void (*sample)(void *, UINT, FLOAT, FLOAT,
                                              FLOAT, FLOAT, FLOAT, FLOAT,
                                              FLOAT, FLOAT[4]),
                               FLOAT out[4],
+                              FLOAT *out_depth,
+                              BOOLEAN *out_depth_written,
                               BOOLEAN *discard) {
     if (discard)
         *discard = FALSE;
+    if (out_depth_written)
+        *out_depth_written = FALSE;
     if (!code || words < 2u || words > UMD_PS_MAX_WORDS || !out)
         return FALSE;
     if (code[0] != (UINT)D3DPS_VERSION(2u, 0u))
@@ -951,13 +977,19 @@ static BOOLEAN umd_ps_execute(const UINT *code, UINT words,
     FLOAT r_dx[UMD_PS_MAX_TEMPS][4];
     FLOAT r_dy[UMD_PS_MAX_TEMPS][4];
     FLOAT def_c[UMD_PS_MAX_CONSTS][4];
-    FLOAT oc0[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    G7_PS_OUT ps_out;
+    ps_out.oc0[0] = 0.0f;
+    ps_out.oc0[1] = 0.0f;
+    ps_out.oc0[2] = 0.0f;
+    ps_out.oc0[3] = 0.0f;
+    ps_out.odepth = 0.0f;
+    ps_out.oc0_written = FALSE;
+    ps_out.odepth_written = FALSE;
     FLOAT v0_in[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
-    FLOAT t0_in[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
-    FLOAT t0_dx_in[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-    FLOAT t0_dy_in[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    FLOAT t0_in[8] = { 0, 0, 0, 1, 0, 0, 0, 1 };
+    FLOAT t0_dx_in[8] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    FLOAT t0_dy_in[8] = { 0.0f, 0.0f, 0.0f, 0.0f };
     UINT32 def_mask = 0u;
-    BOOLEAN oc0_written = FALSE;
 
     for (UINT i = 0u; i < UMD_PS_MAX_TEMPS; i++) {
         r[i][0] = 0.0f;
@@ -970,14 +1002,10 @@ static BOOLEAN umd_ps_execute(const UINT *code, UINT words,
             r_dx[i][0] = r_dx[i][1] = r_dx[i][2] = r_dx[i][3] = 0.0f;
             r_dy[i][0] = r_dy[i][1] = r_dy[i][2] = r_dy[i][3] = 0.0f;
         }
-        t0_dx_in[0] = umd_ps_clean_d(texcoord_dx[0]);
-        t0_dx_in[1] = umd_ps_clean_d(texcoord_dx[1]);
-        t0_dx_in[2] = umd_ps_clean_d(texcoord_dx[2]);
-        t0_dx_in[3] = umd_ps_clean_d(texcoord_dx[3]);
-        t0_dy_in[0] = umd_ps_clean_d(texcoord_dy[0]);
-        t0_dy_in[1] = umd_ps_clean_d(texcoord_dy[1]);
-        t0_dy_in[2] = umd_ps_clean_d(texcoord_dy[2]);
-        t0_dy_in[3] = umd_ps_clean_d(texcoord_dy[3]);
+        for (UINT i = 0; i < 8; ++i) {
+            t0_dx_in[i] = umd_ps_clean_d(texcoord_dx[i]);
+            t0_dy_in[i] = umd_ps_clean_d(texcoord_dy[i]);
+        }
     }
     if (color) {
         v0_in[0] = color[0];
@@ -986,10 +1014,7 @@ static BOOLEAN umd_ps_execute(const UINT *code, UINT words,
         v0_in[3] = color[3];
     }
     if (texcoord) {
-        t0_in[0] = texcoord[0];
-        t0_in[1] = texcoord[1];
-        t0_in[2] = texcoord[2];
-        t0_in[3] = texcoord[3];
+        for (UINT i = 0; i < 8; ++i) t0_in[i] = texcoord[i];
     }
 
     UINT insns = 0u;
@@ -998,12 +1023,16 @@ static BOOLEAN umd_ps_execute(const UINT *code, UINT words,
     while (idx < words) {
         UINT tok = code[idx++];
         if (tok == (UINT)D3DPS_END()) {
-            if (idx != words || !oc0_written)
+            if (idx != words || (!ps_out.oc0_written && !ps_out.odepth_written))
                 return FALSE;
-            out[0] = oc0[0];
-            out[1] = oc0[1];
-            out[2] = oc0[2];
-            out[3] = oc0[3];
+            out[0] = ps_out.oc0[0];
+            out[1] = ps_out.oc0[1];
+            out[2] = ps_out.oc0[2];
+            out[3] = ps_out.oc0[3];
+            if (out_depth && ps_out.odepth_written)
+                *out_depth = ps_out.odepth;
+            if (out_depth_written)
+                *out_depth_written = ps_out.odepth_written;
             return TRUE;
         }
 
@@ -1081,7 +1110,7 @@ static BOOLEAN umd_ps_execute(const UINT *code, UINT words,
                 return FALSE;
             if ((src1_tok & (UINT)D3DSP_SRCMOD_MASK) != (UINT)D3DSPSM_NONE ||
                 umd_ps_reg_type(src1_tok) != (UINT)D3DSPR_SAMPLER ||
-                umd_ps_reg_num(src1_tok) != 0u)
+                umd_ps_reg_num(src1_tok) >= 2u)
                 return FALSE;
 
             FLOAT coord[4], dcoord_x[4], dcoord_y[4];
@@ -1120,7 +1149,7 @@ static BOOLEAN umd_ps_execute(const UINT *code, UINT words,
 
             FLOAT tex[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
             if (sample)
-                sample(ctx, u, v, du_dx, dv_dx, du_dy, dv_dy, lod_bias, tex);
+                sample(ctx, umd_ps_reg_num(src1_tok), u, v, du_dx, dv_dx, du_dy, dv_dy, lod_bias, tex);
 
             UINT swz = (src1_tok & (UINT)D3DSP_SWIZZLE_MASK) >> D3DSP_SWIZZLE_SHIFT;
             FLOAT res[4];
@@ -1130,7 +1159,7 @@ static BOOLEAN umd_ps_execute(const UINT *code, UINT words,
             res[3] = tex[(swz >> 6u) & 3u];
 
             /* Clear destination derivatives so dependent reads never inherit stale temp gradients. */
-            if (!umd_ps_write_dst(r, r_dx, r_dy, oc0, &oc0_written, need_deriv,
+            if (!umd_ps_write_dst(r, r_dx, r_dy, &ps_out, need_deriv,
                                   dst_tok, res, NULL, NULL))
                 return FALSE;
             continue;
@@ -1150,8 +1179,8 @@ static BOOLEAN umd_ps_execute(const UINT *code, UINT words,
                 if (rn >= UMD_PS_MAX_TEMPS)
                     return FALSE;
                 kv = r[rn];
-            } else if (rt == (UINT)D3DSPR_TEXTURE && rn == 0u) {
-                kv = t0_in;
+            } else if (rt == (UINT)D3DSPR_TEXTURE && rn < 2u) {
+                kv = t0_in + 4u * rn;
             } else {
                 return FALSE;
             }
@@ -1178,7 +1207,7 @@ static BOOLEAN umd_ps_execute(const UINT *code, UINT words,
                                  v0_in, t0_in, t0_dx_in, t0_dy_in, need_deriv,
                                  code[idx + 1u], s0, ds0_x, ds0_y))
                 return FALSE;
-            if (!umd_ps_write_dst(r, r_dx, r_dy, oc0, &oc0_written, need_deriv,
+            if (!umd_ps_write_dst(r, r_dx, r_dy, &ps_out, need_deriv,
                                   code[idx], s0, ds0_x, ds0_y))
                 return FALSE;
             idx += 2u;
@@ -1200,7 +1229,7 @@ static BOOLEAN umd_ps_execute(const UINT *code, UINT words,
                     dres_y[c] = ds0_y[c] + ds1_y[c];
                 }
             }
-            if (!umd_ps_write_dst(r, r_dx, r_dy, oc0, &oc0_written, need_deriv,
+            if (!umd_ps_write_dst(r, r_dx, r_dy, &ps_out, need_deriv,
                                   code[idx], res, dres_x, dres_y))
                 return FALSE;
             idx += 3u;
@@ -1222,7 +1251,7 @@ static BOOLEAN umd_ps_execute(const UINT *code, UINT words,
                     dres_y[c] = ds0_y[c] - ds1_y[c];
                 }
             }
-            if (!umd_ps_write_dst(r, r_dx, r_dy, oc0, &oc0_written, need_deriv,
+            if (!umd_ps_write_dst(r, r_dx, r_dy, &ps_out, need_deriv,
                                   code[idx], res, dres_x, dres_y))
                 return FALSE;
             idx += 3u;
@@ -1244,7 +1273,7 @@ static BOOLEAN umd_ps_execute(const UINT *code, UINT words,
                     dres_y[c] = ds0_y[c] * s1[c] + s0[c] * ds1_y[c];
                 }
             }
-            if (!umd_ps_write_dst(r, r_dx, r_dy, oc0, &oc0_written, need_deriv,
+            if (!umd_ps_write_dst(r, r_dx, r_dy, &ps_out, need_deriv,
                                   code[idx], res, dres_x, dres_y))
                 return FALSE;
             idx += 3u;
@@ -1269,7 +1298,7 @@ static BOOLEAN umd_ps_execute(const UINT *code, UINT words,
                     dres_y[c] = ds0_y[c] * s1[c] + s0[c] * ds1_y[c] + ds2_y[c];
                 }
             }
-            if (!umd_ps_write_dst(r, r_dx, r_dy, oc0, &oc0_written, need_deriv,
+            if (!umd_ps_write_dst(r, r_dx, r_dy, &ps_out, need_deriv,
                                   code[idx], res, dres_x, dres_y))
                 return FALSE;
             idx += 4u;
@@ -1296,7 +1325,7 @@ static BOOLEAN umd_ps_execute(const UINT *code, UINT words,
                 dres_x[0] = dres_x[1] = dres_x[2] = dres_x[3] = dx;
                 dres_y[0] = dres_y[1] = dres_y[2] = dres_y[3] = dy;
             }
-            if (!umd_ps_write_dst(r, r_dx, r_dy, oc0, &oc0_written, need_deriv,
+            if (!umd_ps_write_dst(r, r_dx, r_dy, &ps_out, need_deriv,
                                   code[idx], res, dres_x, dres_y))
                 return FALSE;
             idx += 3u;
@@ -1326,7 +1355,7 @@ static BOOLEAN umd_ps_execute(const UINT *code, UINT words,
                 dres_x[0] = dres_x[1] = dres_x[2] = dres_x[3] = dx;
                 dres_y[0] = dres_y[1] = dres_y[2] = dres_y[3] = dy;
             }
-            if (!umd_ps_write_dst(r, r_dx, r_dy, oc0, &oc0_written, need_deriv,
+            if (!umd_ps_write_dst(r, r_dx, r_dy, &ps_out, need_deriv,
                                   code[idx], res, dres_x, dres_y))
                 return FALSE;
             idx += 3u;
@@ -1355,7 +1384,7 @@ static BOOLEAN umd_ps_execute(const UINT *code, UINT words,
                 dres_x[0] = dres_x[1] = dres_x[2] = dres_x[3] = dx;
                 dres_y[0] = dres_y[1] = dres_y[2] = dres_y[3] = dy;
             }
-            if (!umd_ps_write_dst(r, r_dx, r_dy, oc0, &oc0_written, need_deriv,
+            if (!umd_ps_write_dst(r, r_dx, r_dy, &ps_out, need_deriv,
                                   code[idx], res, dres_x, dres_y))
                 return FALSE;
             idx += 4u;
@@ -1379,7 +1408,7 @@ static BOOLEAN umd_ps_execute(const UINT *code, UINT words,
                     dres_y[c] = pick0 ? ds0_y[c] : ds1_y[c];
                 }
             }
-            if (!umd_ps_write_dst(r, r_dx, r_dy, oc0, &oc0_written, need_deriv,
+            if (!umd_ps_write_dst(r, r_dx, r_dy, &ps_out, need_deriv,
                                   code[idx], res, dres_x, dres_y))
                 return FALSE;
             idx += 3u;
@@ -1402,7 +1431,7 @@ static BOOLEAN umd_ps_execute(const UINT *code, UINT words,
                     dres_y[c] = pick0 ? ds0_y[c] : ds1_y[c];
                 }
             }
-            if (!umd_ps_write_dst(r, r_dx, r_dy, oc0, &oc0_written, need_deriv,
+            if (!umd_ps_write_dst(r, r_dx, r_dy, &ps_out, need_deriv,
                                   code[idx], res, dres_x, dres_y))
                 return FALSE;
             idx += 3u;
@@ -1427,7 +1456,7 @@ static BOOLEAN umd_ps_execute(const UINT *code, UINT words,
                     dres_y[c] = ds0_y[c] * (s1[c] - s2[c]) + s0[c] * (ds1_y[c] - ds2_y[c]) + ds2_y[c];
                 }
             }
-            if (!umd_ps_write_dst(r, r_dx, r_dy, oc0, &oc0_written, need_deriv,
+            if (!umd_ps_write_dst(r, r_dx, r_dy, &ps_out, need_deriv,
                                   code[idx], res, dres_x, dres_y))
                 return FALSE;
             idx += 4u;
@@ -1453,7 +1482,7 @@ static BOOLEAN umd_ps_execute(const UINT *code, UINT words,
                     dres_y[c] = pick1 ? ds1_y[c] : ds2_y[c];
                 }
             }
-            if (!umd_ps_write_dst(r, r_dx, r_dy, oc0, &oc0_written, need_deriv,
+            if (!umd_ps_write_dst(r, r_dx, r_dy, &ps_out, need_deriv,
                                   code[idx], res, dres_x, dres_y))
                 return FALSE;
             idx += 4u;
@@ -1473,7 +1502,7 @@ static BOOLEAN umd_ps_execute(const UINT *code, UINT words,
                     dres_y[c] = in_range ? ds0_y[c] : 0.0f;
                 }
             }
-            if (!umd_ps_write_dst(r, r_dx, r_dy, oc0, &oc0_written, need_deriv,
+            if (!umd_ps_write_dst(r, r_dx, r_dy, &ps_out, need_deriv,
                                   code[idx], res, dres_x, dres_y))
                 return FALSE;
             idx += 2u;
@@ -1493,7 +1522,7 @@ static BOOLEAN umd_ps_execute(const UINT *code, UINT words,
                     dres_y[c] = ds0_y[c] * k;
                 }
             }
-            if (!umd_ps_write_dst(r, r_dx, r_dy, oc0, &oc0_written, need_deriv,
+            if (!umd_ps_write_dst(r, r_dx, r_dy, &ps_out, need_deriv,
                                   code[idx], res, dres_x, dres_y))
                 return FALSE;
             idx += 2u;
@@ -1523,7 +1552,7 @@ static BOOLEAN umd_ps_execute(const UINT *code, UINT words,
                     }
                 }
             }
-            if (!umd_ps_write_dst(r, r_dx, r_dy, oc0, &oc0_written, need_deriv,
+            if (!umd_ps_write_dst(r, r_dx, r_dy, &ps_out, need_deriv,
                                   code[idx], res, dres_x, dres_y))
                 return FALSE;
             idx += 2u;
@@ -1553,7 +1582,7 @@ static BOOLEAN umd_ps_execute(const UINT *code, UINT words,
                     }
                 }
             }
-            if (!umd_ps_write_dst(r, r_dx, r_dy, oc0, &oc0_written, need_deriv,
+            if (!umd_ps_write_dst(r, r_dx, r_dy, &ps_out, need_deriv,
                                   code[idx], res, dres_x, dres_y))
                 return FALSE;
             idx += 2u;
@@ -1583,7 +1612,7 @@ static BOOLEAN umd_ps_execute(const UINT *code, UINT words,
                     }
                 }
             }
-            if (!umd_ps_write_dst(r, r_dx, r_dy, oc0, &oc0_written, need_deriv,
+            if (!umd_ps_write_dst(r, r_dx, r_dy, &ps_out, need_deriv,
                                   code[idx], res, dres_x, dres_y))
                 return FALSE;
             idx += 2u;
@@ -1613,7 +1642,7 @@ static BOOLEAN umd_ps_execute(const UINT *code, UINT words,
                     }
                 }
             }
-            if (!umd_ps_write_dst(r, r_dx, r_dy, oc0, &oc0_written, need_deriv,
+            if (!umd_ps_write_dst(r, r_dx, r_dy, &ps_out, need_deriv,
                                   code[idx], res, dres_x, dres_y))
                 return FALSE;
             idx += 2u;
@@ -1647,7 +1676,7 @@ static BOOLEAN umd_ps_execute(const UINT *code, UINT words,
                     }
                 }
             }
-            if (!umd_ps_write_dst(r, r_dx, r_dy, oc0, &oc0_written, need_deriv,
+            if (!umd_ps_write_dst(r, r_dx, r_dy, &ps_out, need_deriv,
                                   code[idx], res, dres_x, dres_y))
                 return FALSE;
             idx += 3u;
@@ -1675,7 +1704,7 @@ static BOOLEAN umd_ps_execute(const UINT *code, UINT words,
                     dres_y[c] = ds0_y[c] * inv_len + s0[c] * dinv_y;
                 }
             }
-            if (!umd_ps_write_dst(r, r_dx, r_dy, oc0, &oc0_written, need_deriv,
+            if (!umd_ps_write_dst(r, r_dx, r_dy, &ps_out, need_deriv,
                                   code[idx], res, dres_x, dres_y))
                 return FALSE;
             idx += 2u;
@@ -1705,7 +1734,7 @@ static BOOLEAN umd_ps_execute(const UINT *code, UINT words,
                 dres_y[2] = ds0_y[0] * s1[1] + s0[0] * ds1_y[1] - ds0_y[1] * s1[0] - s0[1] * ds1_y[0];
                 dres_y[3] = 0.0f;
             }
-            if (!umd_ps_write_dst(r, r_dx, r_dy, oc0, &oc0_written, need_deriv,
+            if (!umd_ps_write_dst(r, r_dx, r_dy, &ps_out, need_deriv,
                                   code[idx], res, dres_x, dres_y))
                 return FALSE;
             idx += 3u;
@@ -1731,7 +1760,7 @@ static BOOLEAN umd_ps_execute(const UINT *code, UINT words,
                 dres_y[1] =  cv * ds0_y[0];
                 dres_y[2] = dres_y[3] = 0.0f;
             }
-            if (!umd_ps_write_dst(r, r_dx, r_dy, oc0, &oc0_written, need_deriv,
+            if (!umd_ps_write_dst(r, r_dx, r_dy, &ps_out, need_deriv,
                                   code[idx], res, dres_x, dres_y))
                 return FALSE;
             idx += 4u;
@@ -1790,7 +1819,7 @@ static BOOLEAN umd_ps_execute(const UINT *code, UINT words,
                     dres_y[row] = dy;
                 }
             }
-            if (!umd_ps_write_dst(r, r_dx, r_dy, oc0, &oc0_written, need_deriv,
+            if (!umd_ps_write_dst(r, r_dx, r_dy, &ps_out, need_deriv,
                                   code[idx], res, dres_x, dres_y))
                 return FALSE;
             idx += 3u;

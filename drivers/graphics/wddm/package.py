@@ -40,7 +40,7 @@ def catalog(folder):
     )
 
 
-def sign_media(out, work, panel, ps20):
+def sign_media(out, work, panel, ps20, stress=False):
     # The isolated SP1 image lacks the SHA-2 servicing update. Only public
     # material goes on the CD. Do not retain a reusable signing key.
     pem, key, cert = work / "lab.pem", work / "lab.key", out / "lab.cer"
@@ -63,7 +63,10 @@ def sign_media(out, work, panel, ps20):
             text = text.replace("YResolution,0x00010001,600", "YResolution,0x00010001,1117")
         if ps20 and name == "run.cmd":
             text = text.replace("D3DCHECK.EXE --timeout:", "D3DCHECK.EXE --request-composition --timeout:")
-            text = text.replace("--require-wddm >graphics.txt", "--require-wddm --require-linear >graphics.txt")
+            if stress:
+                text = text.replace("--request-composition --timeout:15000",
+                                    "--request-composition --queue-stress --timeout:90000")
+            text = text.replace("--require-wddm >graphics.txt", "--require-wddm --require-linear --require-depth >graphics.txt")
         text = text.replace("@CERT@", hashlib.sha1(cert.read_bytes()).hexdigest().upper())
         (out / name).write_bytes(text.replace("\n", "\r\n").encode("ascii"))
     unsigned, signed = work / "unsigned.cat", out / "g7w11.cat"
@@ -83,7 +86,10 @@ def main():
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--panel", action="store_true", help="package the PANEL=1 1728x1117 build")
     parser.add_argument("--ps20", action="store_true", help="package the PS20=1 experimental shader build")
+    parser.add_argument("--queue-stress", action="store_true", help="add large grid and two-texture probes")
     args = parser.parse_args()
+    if args.queue_stress and not args.ps20:
+        parser.error("--queue-stress requires --ps20")
     dest = args.out.resolve()
     if dest.is_relative_to(ROOT):
         parser.error("use a new private directory outside the source tree")
@@ -92,7 +98,7 @@ def main():
     cd = dest / "media"
     cd.mkdir()
     with tempfile.TemporaryDirectory(dir=dest) as temp:
-        sign_media(cd, Path(temp), args.panel, args.ps20)
+        sign_media(cd, Path(temp), args.panel, args.ps20, args.queue_stress)
     image = dest / "wddm.iso"
     subprocess.run(["xorriso", "-as", "mkisofs", "-quiet", "-iso-level", "3", "-J",
                     "-o", image, cd], check=True)

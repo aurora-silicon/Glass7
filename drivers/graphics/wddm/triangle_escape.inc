@@ -23,7 +23,7 @@ static NTSTATUS G7Escape(IN_CONST_HANDLE hAdapter, IN_CONST_PDXGKARG_ESCAPE e) {
             return STATUS_INVALID_PARAMETER;
         for (UINT i = 0; i < cmd.count * 3u; ++i)
             if (!G7_TRI_XY_OK(cmd.xy[i])) return STATUS_INVALID_PARAMETER;
-    } else if (!cmd.sequence || cmd.sequence > G7_TRI_MAX_DRAWS) {
+    } else if (!cmd.sequence || cmd.sequence > G7_TRI_MAX_FENCES) {
         return STATUS_INVALID_PARAMETER;
     }
     HANDLE pid = PsGetCurrentProcessId();
@@ -36,7 +36,7 @@ static NTSTATUS G7Escape(IN_CONST_HANDLE hAdapter, IN_CONST_PDXGKARG_ESCAPE e) {
                 if (submit) {
                     UINT next = TRI_READ(G7_TRI_REQUEST) + 1u;
                     result = STATUS_DEVICE_BUSY;
-                    if (next && next <= G7_TRI_MAX_DRAWS && TRI_READ(G7_TRI_AVAILABLE) >= cmd.count) {
+                    if (next && next <= G7_TRI_MAX_FENCES && TRI_READ(G7_TRI_AVAILABLE) >= cmd.count) {
                         TRI_WRITE(G7_TRI_COUNT, cmd.count);
                         TRI_WRITE(G7_TRI_COLOR, cmd.color);
                         for (UINT i = 0; i < cmd.count * 3u; ++i)

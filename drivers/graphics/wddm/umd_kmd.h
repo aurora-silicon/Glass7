@@ -129,6 +129,7 @@ struct G7_RESOURCE_S {
     BOOLEAN              has_km_alloc;
     BOOLEAN              opened_shared;
     BOOLEAN              is_linear_buffer;
+    BOOLEAN              is_depth_stencil;
     G7_SUBRES            subs[G7_MAX_SUBRESOURCES];
 };
 
@@ -223,6 +224,8 @@ struct G7_DEVICE_S {
 
     G7_RESOURCE          *rt0;
     UINT                  rt0_sub;
+    G7_RESOURCE          *ds;
+    UINT                  ds_sub;
     G7_PIPELINE_STATE     state;
 
     G7_RESOURCE          *resources;
@@ -254,6 +257,27 @@ static BOOLEAN umd_valid_kmd_surface(const G7_KMD_SURFACE *s) {
 static BOOLEAN umd_is_color32_format(D3DDDIFORMAT fmt) {
     return fmt == D3DDDIFMT_X8R8G8B8 || fmt == D3DDDIFMT_A8R8G8B8;
 }
+
+#ifdef G7_LAB_PS20
+static BOOLEAN umd_is_depth_format(D3DDDIFORMAT fmt) {
+    return fmt == D3DDDIFMT_D24S8 ||
+           fmt == D3DDDIFMT_D24X8 ||
+           fmt == D3DDDIFMT_D16 ||
+           fmt == D3DDDIFMT_D16_LOCKABLE;
+}
+
+static UINT umd_depth_bpp(D3DDDIFORMAT fmt) {
+    if (fmt == D3DDDIFMT_D16 || fmt == D3DDDIFMT_D16_LOCKABLE)
+        return 2u;
+    if (fmt == D3DDDIFMT_D24S8 || fmt == D3DDDIFMT_D24X8)
+        return 4u;
+    return 0u;
+}
+
+static BOOLEAN umd_depth_has_stencil(D3DDDIFORMAT fmt) {
+    return fmt == D3DDDIFMT_D24S8 ? TRUE : FALSE;
+}
+#endif
 
 static G7_DEVICE *umd_get_device(HANDLE hDevice) {
     G7_DEVICE *dev = (G7_DEVICE *)hDevice;

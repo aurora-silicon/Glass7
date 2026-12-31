@@ -16,7 +16,7 @@ __declspec(dllexport) void APIENTRY G7ReadTriangle(UINT *out) {
 static BOOLEAN umd_encode_triangle(G7_DEVICE *dev, const G7_RASTER_CTX *rc,
                                    const G7_SW_VERT v[3], G7_TRI_COMMAND *out) {
     const G7_PIPELINE_STATE *st = &dev->state;
-    if (!dev->cb.pfnEscapeCb || !dev->adapter || rc->use_tex0 ||
+    if (!dev->cb.pfnEscapeCb || !dev->adapter || rc->textured ||
         st->rs[D3DDDIRS_ZENABLE] != D3DZB_FALSE || st->rs[D3DDDIRS_STENCILENABLE] ||
         st->rs[D3DDDIRS_ALPHABLENDENABLE] || st->rs[D3DDDIRS_ALPHATESTENABLE] ||
         (st->rs[D3DDDIRS_COLORWRITEENABLE] & 15u) != 15u ||
@@ -33,7 +33,7 @@ static BOOLEAN umd_encode_triangle(G7_DEVICE *dev, const G7_RASTER_CTX *rc,
     t.magic = G7_TRI_ID;
     for (UINT i = 0; i < 3; i++) {
         if (v[i].r != v->r || v[i].g != v->g || v[i].b != v->b || v[i].a != v->a) return FALSE;
-        if (st->ps && (v[i].u != v->u || v[i].v != v->v)) return FALSE;
+        if (st->ps && (v[i].u != v->u || v[i].v != v->v || v[i].u1 != v->u1 || v[i].v1 != v->v1)) return FALSE;
         FLOAT x = v[i].x * 16.0f + 8.0f, y = v[i].y * 16.0f + 8.0f;
         if (!(x >= 0 && y >= 0 && x <= 2048 && y <= 2048) ||
             (FLOAT)(UINT)x != x || (FLOAT)(UINT)y != y) return FALSE;
@@ -89,7 +89,7 @@ static void umd_collect_run(G7_DEVICE *dev, const G7_RASTER_CTX *rc, G7_RUNS *q)
     const G7_TRI_COMMAND cmd = t->cmd;
     HRESULT hr = run->posted;
     if (hr == S_OK) hr = umd_tri_escape(dev, t, sizeof(*t));
-    BOOLEAN ok = hr == S_OK && cmd.sequence && cmd.sequence <= G7_TRI_MAX_DRAWS &&
+    BOOLEAN ok = hr == S_OK && cmd.sequence && cmd.sequence <= G7_TRI_MAX_FENCES &&
                  t->cmd.magic == G7_TRI_ID && t->cmd.sequence == cmd.sequence;
     UINT count = 0, hash = 2166136261u;
     if (!ok) {

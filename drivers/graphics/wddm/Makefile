@@ -66,7 +66,7 @@ UFLAGS = $(TARGET) -funwind-tables \
 ifeq ($(PS20),1)
 KFLAGS += -DG7_LAB_TRIANGLE
 UFLAGS += -DG7_LAB_PS20
-$(OUT)/g7umd.dll: umd_ps.inc umd_triangle.inc triangle.h
+$(OUT)/g7umd.dll: umd_ps.inc umd_depth.inc umd_triangle.inc triangle.h
 endif
 
 $(OUT)/g7umd.dll: umd.c umd_kmd.h umd_caps.inc umd_resource.inc umd_raster.inc Makefile | check-kit

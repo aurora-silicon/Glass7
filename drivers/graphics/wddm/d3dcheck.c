@@ -36,6 +36,7 @@
 #define CHK_DEFAULT_BUDGET_MS   8000u
 #define CHK_MIN_BUDGET_MS       1000u
 #define CHK_MAX_BUDGET_MS       15000u
+#define CHK_STRESS_BUDGET_MS    90000u
 #define CHK_MAX_LINE_BYTES      180u
 #define CHK_MAX_TOTAL_BYTES     3072u
 #define CHK_UNATTEMPTED         0xFFFFFFFFu
@@ -235,6 +236,7 @@ typedef struct {
     uint32_t budget_ms;
     int      require_aero;
     int      request_composition;
+    int      queue_stress;
     int      require_hw_vp;
     int      allow_sw;
     int      no_glass;
@@ -817,6 +819,8 @@ static int parse_cli(void) {
             g_ctx.require_aero = 1;
         } else if (wstr_ieq_lit(arg, alen, "request-composition")) {
             g_ctx.request_composition = 1;
+        } else if (wstr_ieq_lit(arg, alen, "queue-stress")) {
+            g_ctx.queue_stress = 1;
         } else if (wstr_ieq_lit(arg, alen, "require-hw-vp")) {
             g_ctx.require_hw_vp = 1;
         } else if (wstr_ieq_lit(arg, alen, "allow-sw")) {
@@ -827,21 +831,22 @@ static int parse_cli(void) {
                    wstr_istarts_lit(arg, alen, "timeout=", &plen)) {
             uint32_t ms = 0;
             if (!parse_u32_w(arg + plen, alen - plen, &ms) ||
-                ms < CHK_MIN_BUDGET_MS || ms > CHK_MAX_BUDGET_MS)
+                ms < CHK_MIN_BUDGET_MS || ms > CHK_STRESS_BUDGET_MS)
                 return 0;
             g_ctx.budget_ms = ms;
         } else if (wstr_ieq_lit(arg, alen, "timeout")) {
             uint32_t ms = 0;
             rc = next_cli_token(&p, g_ctx.path_b, 520u, &tok_len);
             if (rc <= 0 || !parse_u32_w(g_ctx.path_b, tok_len, &ms) ||
-                ms < CHK_MIN_BUDGET_MS || ms > CHK_MAX_BUDGET_MS)
+                ms < CHK_MIN_BUDGET_MS || ms > CHK_STRESS_BUDGET_MS)
                 return 0;
             g_ctx.budget_ms = ms;
         } else {
             return 0;
         }
     }
-    return 1;
+    /* Stress includes 128 additional fences and three full readbacks. */
+    return g_ctx.queue_stress || g_ctx.budget_ms <= CHK_MAX_BUDGET_MS;
 }
 
 /* ---- Step 1: OS, Session, Desktop & Primary Display ---- */
@@ -1969,6 +1974,8 @@ static void emit_render_px(const char *tag, const RENDER_RES *r) {
     lb_emit();
 }
 
+#include "draw_verify.inc"
+
 static void run_render_pass(IDirect3DDevice9 *dev, int is_ex,
                             DWORD bg_argb, const CHECK_VERT verts[3],
                             const PX_SAMPLE pts[4], RENDER_RES *r) {
@@ -2122,6 +2129,11 @@ static void run_render_pass(IDirect3DDevice9 *dev, int is_ex,
             lb_kv_hex("mask", info[4]);
             lb_emit();
         }
+    }
+    if (is_ex && g_ctx.queue_stress && r->ok) {
+        verify_textures(dev, 0);
+        verify_textures(dev, 1);
+        verify_ring(dev);
     }
 }
 

@@ -15,7 +15,7 @@ G7TriangleRegister (CSM_MACHINE *M, CSM_U32 Off, CSM_BOOL Write, CSM_U32 Value)
     if (Off == G7_TRI_REQUEST) return Q->submitted;
     if (Off == G7_TRI_DONE) return Q->retired;
     if (Off == G7_TRI_AVAILABLE)
-      return Q->primitives < G7_TRI_MAX_DRAWS &&
+      return Q->submitted < G7_TRI_MAX_FENCES && Q->primitives < G7_TRI_MAX_DRAWS &&
              !Q->slots[G7_TRI_SLOT(Q->submitted + 1u)].cmd.sequence
              ? G7_TRI_MAX_DRAWS - Q->primitives : 0;
     if (!Q->selected || Q->selected > Q->retired) return 0;
@@ -37,7 +37,7 @@ G7TriangleRegister (CSM_MACHINE *M, CSM_U32 Off, CSM_BOOL Write, CSM_U32 Value)
   if (Off == G7_TRI_COUNT) C->count = Value;
   if (Off >= G7_TRI_XY && Off < G7_TRI_XY + sizeof(C->xy))
     C->xy[(Off - G7_TRI_XY) / 4u] = Value;
-  if (Off == G7_TRI_REQUEST && Value == Q->submitted + 1u &&
+  if (Off == G7_TRI_REQUEST && Value == Q->submitted + 1u && Value <= G7_TRI_MAX_FENCES &&
       C->count && C->count <= G7_TRI_BATCH && C->count <= G7_TRI_MAX_DRAWS - Q->primitives &&
       (C->color >> 24) == 255u && !Q->slots[G7_TRI_SLOT(Value)].cmd.sequence) {
     for (CSM_U32 i = 0; i < 3u * C->count; ++i)

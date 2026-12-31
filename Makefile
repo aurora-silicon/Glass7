@@ -78,7 +78,7 @@ wddm-x64: graphics-x64 aero-x64 build/x64/D3DCHECK.EXE
 	$(MAKE) -C drivers/graphics/wddm all
 
 # Stream individual DDI bring-up results even if an experimental driver stalls.
-build/x64/D3DCHECK.EXE: drivers/graphics/wddm/d3dcheck.c
+build/x64/D3DCHECK.EXE: drivers/graphics/wddm/d3dcheck.c drivers/graphics/wddm/draw_verify.inc
 	mkdir -p build/x64
 	$(CC64) $(FLAGS) -std=c99 -Wpedantic -Wshadow -fno-builtin -fno-stack-protector \
 	  -fno-tree-loop-distribute-patterns -DWINVER=0x0601 -D_WIN32_WINNT=0x0601 \

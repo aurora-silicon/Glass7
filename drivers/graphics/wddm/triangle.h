@@ -23,7 +23,9 @@
 #define G7_TRI_BUSY        3u
 #define G7_TRI_READY       4u
 #define G7_TRI_FAULT       5u
-#define G7_TRI_MAX_DRAWS   64u
+/* Keep aggregate command and diagnostic log sizes bounded independently. */
+#define G7_TRI_MAX_DRAWS   4096u
+#define G7_TRI_MAX_FENCES  192u
 #define G7_TRI_BATCH       16u
 #define G7_TRI_SLOTS       4u
 #define G7_TRI_SLOT(seq)   (((seq) - 1u) % G7_TRI_SLOTS)

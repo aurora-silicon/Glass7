@@ -94,7 +94,11 @@ static HRESULT APIENTRY G7UmdCreateResource(HANDLE hDevice, D3DDDIARG_CREATERESO
         return D3DDDIERR_NOTAVAILABLE;
     if (pData->MultisampleType == D3DDDIMULTISAMPLE_NONMASKABLE && pData->MultisampleQuality > 0u)
         return D3DDDIERR_NOTAVAILABLE;
-    if (pData->Flags.ZBuffer || pData->Flags.CubeMap || pData->Flags.Volume ||
+#ifndef G7_LAB_PS20
+    if (pData->Flags.ZBuffer)
+        return D3DDDIERR_NOTAVAILABLE;
+#endif
+    if (pData->Flags.CubeMap || pData->Flags.Volume ||
         pData->Flags.Overlay || pData->Flags.Video || pData->Flags.CaptureBuffer ||
         pData->Flags.DecodeRenderTarget || pData->Flags.DecodeCompressedBuffer ||
         pData->Flags.VideoProcessRenderTarget || pData->Flags.AutogenMipmap ||
@@ -102,8 +106,15 @@ static HRESULT APIENTRY G7UmdCreateResource(HANDLE hDevice, D3DDDIARG_CREATERESO
         return D3DDDIERR_NOTAVAILABLE;
 
     BOOLEAN is_linear = (pData->Flags.VertexBuffer || pData->Flags.IndexBuffer) ? TRUE : FALSE;
+#ifdef G7_LAB_PS20
+    BOOLEAN is_depth = (pData->Flags.ZBuffer || umd_is_depth_format(pData->Format)) ? TRUE : FALSE;
+    UINT depth_bpp = 0u;
+#else
+    BOOLEAN is_depth = FALSE;
+#endif
     if (is_linear) {
-        if (pData->Flags.SharedResource || pData->Flags.Primary || pData->SurfCount != 1u)
+        if (is_depth || pData->Flags.SharedResource || pData->Flags.Primary ||
+            pData->SurfCount != 1u)
             return D3DDDIERR_NOTAVAILABLE;
         if (pData->Format != D3DDDIFMT_VERTEXDATA &&
             pData->Format != D3DDDIFMT_INDEX16 &&
@@ -113,6 +124,22 @@ static HRESULT APIENTRY G7UmdCreateResource(HANDLE hDevice, D3DDDIARG_CREATERESO
         UINT sz = pData->pSurfList[0].Width;
         if (sz == 0u || sz > G7_MAX_BUFFER_BYTES)
             return E_INVALIDARG;
+#ifdef G7_LAB_PS20
+    } else if (is_depth) {
+        if (!pData->Flags.ZBuffer || !umd_is_depth_format(pData->Format))
+            return D3DDDIERR_NOTAVAILABLE;
+        if (pData->Flags.SharedResource || pData->Flags.Primary ||
+            pData->Flags.Texture || pData->Flags.RenderTarget ||
+            pData->SurfCount != 1u)
+            return D3DDDIERR_NOTAVAILABLE;
+        depth_bpp = umd_depth_bpp(pData->Format);
+        UINT w = pData->pSurfList[0].Width;
+        UINT h = pData->pSurfList[0].Height;
+        if (!w || w > G7_KMD_MAX_DIM || !h || h > G7_KMD_MAX_DIM || depth_bpp == 0u)
+            return D3DDDIERR_NOTAVAILABLE;
+        if ((UINT64)w * (UINT64)depth_bpp * (UINT64)h > (UINT64)G7_KMD_MAX_SURFACE_BYTES)
+            return D3DDDIERR_OUTOFVIDEOMEMORY;
+#endif
     } else {
         if (!umd_is_color32_format(pData->Format))
             return D3DDDIERR_NOTAVAILABLE;
@@ -140,8 +167,9 @@ static HRESULT APIENTRY G7UmdCreateResource(HANDLE hDevice, D3DDDIARG_CREATERESO
     res->mip_levels = pData->MipLevels;
     res->surf_count = pData->SurfCount;
     res->is_linear_buffer = is_linear;
+    res->is_depth_stencil = is_depth;
 
-    BOOLEAN need_km = (!is_linear && pData->Pool != D3DDDIPOOL_SYSTEMMEM) ? TRUE : FALSE;
+    BOOLEAN need_km = (!is_linear && !is_depth && pData->Pool != D3DDDIPOOL_SYSTEMMEM) ? TRUE : FALSE;
 
     for (UINT k = 0u; k < pData->SurfCount; k++) {
         const D3DDDI_SURFACEINFO *si = &pData->pSurfList[k];
@@ -167,6 +195,30 @@ static HRESULT APIENTRY G7UmdCreateResource(HANDLE hDevice, D3DDDIARG_CREATERESO
 
         sub->width = si->Width;
         sub->height = si->Height;
+
+#ifdef G7_LAB_PS20
+        if (is_depth) {
+            UINT min_pitch = si->Width * depth_bpp;
+            if (pData->Pool == D3DDDIPOOL_SYSTEMMEM && si->pSysMem) {
+                UINT pitch = si->SysMemPitch ? si->SysMemPitch : min_pitch;
+                if (pitch < min_pitch ||
+                    (UINT64)pitch * (UINT64)si->Height > (UINT64)G7_KMD_MAX_SURFACE_BYTES)
+                    goto fail_invalid;
+                sub->pitch = pitch;
+                sub->byte_size = pitch * si->Height;
+                sub->sys_ptr = (VOID *)(ULONG_PTR)si->pSysMem;
+                sub->owns_sys_ptr = FALSE;
+            } else {
+                sub->pitch = min_pitch;
+                sub->byte_size = sub->pitch * si->Height;
+                sub->sys_ptr = umd_alloc(sub->byte_size);
+                if (!sub->sys_ptr)
+                    goto fail_oom;
+                sub->owns_sys_ptr = TRUE;
+            }
+            continue;
+        }
+#endif
 
         if (!need_km) {
             /* D3DDDIPOOL_SYSTEMMEM surface: keep runtime pSysMem or allocate private heap buffer. */
@@ -357,6 +409,10 @@ static HRESULT APIENTRY G7UmdDestroyResource(HANDLE hDevice, HANDLE hResource) {
         dev->rt0 = NULL;
         dev->rt0_sub = 0u;
     }
+    if (dev->ds == res) {
+        dev->ds = NULL;
+        dev->ds_sub = 0u;
+    }
     umd_unbind_resource(&dev->state, res);
     for (G7_STATEBLOCK *sb = dev->stateblocks; sb; sb = sb->next)
         umd_unbind_resource(&sb->state, res);
@@ -421,8 +477,15 @@ static HRESULT APIENTRY G7UmdLock(HANDLE hDevice, D3DDDIARG_LOCK *pData) {
             if (pData->Area.left < 0 || pData->Area.top < 0 ||
                 (UINT)pData->Area.left >= sub->width || (UINT)pData->Area.top >= sub->height)
                 return E_INVALIDARG;
+#ifdef G7_LAB_PS20
+            UINT bpp = res->is_depth_stencil ? umd_depth_bpp(res->format) : 4u;
+            if (bpp == 0u)
+                return D3DDDIERR_INVALIDCALL;
+#else
+            UINT bpp = 4u;
+#endif
             byte_offset = (SIZE_T)pData->Area.top * (SIZE_T)sub->pitch +
-                          (SIZE_T)pData->Area.left * 4u;
+                          (SIZE_T)pData->Area.left * (SIZE_T)bpp;
         }
     }
 
@@ -623,7 +686,7 @@ static HRESULT APIENTRY G7UmdPresent(HANDLE hDevice, CONST D3DDDIARG_PRESENT *pD
 
     if (pData->hSrcResource) {
         G7_RESOURCE *src = umd_find_resource(dev, pData->hSrcResource);
-        if (!src || pData->SrcSubResourceIndex >= src->surf_count)
+        if (!src || src->is_depth_stencil || pData->SrcSubResourceIndex >= src->surf_count)
             return D3DDDIERR_INVALIDHANDLE;
         G7_SUBRES *sub = &src->subs[pData->SrcSubResourceIndex];
         if (!sub->has_km_alloc)
@@ -637,7 +700,7 @@ static HRESULT APIENTRY G7UmdPresent(HANDLE hDevice, CONST D3DDDIARG_PRESENT *pD
 
     if (pData->hDstResource) {
         G7_RESOURCE *dst = umd_find_resource(dev, pData->hDstResource);
-        if (!dst || pData->DstSubResourceIndex >= dst->surf_count)
+        if (!dst || dst->is_depth_stencil || pData->DstSubResourceIndex >= dst->surf_count)
             return D3DDDIERR_INVALIDHANDLE;
         G7_SUBRES *sub = &dst->subs[pData->DstSubResourceIndex];
         if (!sub->has_km_alloc)
@@ -673,7 +736,8 @@ static HRESULT APIENTRY G7UmdColorFill(HANDLE hDevice, CONST D3DDDIARG_COLORFILL
         return E_INVALIDARG;
 
     G7_RESOURCE *res = umd_find_resource(dev, pData->hResource);
-    if (!res || res->is_linear_buffer || pData->SubResourceIndex >= res->surf_count)
+    if (!res || res->is_linear_buffer || res->is_depth_stencil ||
+        pData->SubResourceIndex >= res->surf_count)
         return D3DDDIERR_INVALIDHANDLE;
 
     G7_MAPPED_SUBRES map;
@@ -693,12 +757,39 @@ static HRESULT APIENTRY G7UmdColorFill(HANDLE hDevice, CONST D3DDDIARG_COLORFILL
     return S_OK;
 }
 
+#ifdef G7_LAB_PS20
+static HRESULT APIENTRY G7UmdDepthFill(HANDLE hDevice, CONST D3DDDIARG_DEPTHFILL *pData) {
+    G7_DEVICE *dev = umd_get_device(hDevice);
+    if (!dev || !pData)
+        return E_INVALIDARG;
+
+    G7_RESOURCE *res = umd_find_resource(dev, pData->hResource);
+    if (!res || res->is_linear_buffer || !res->is_depth_stencil ||
+        pData->SubResourceIndex >= res->surf_count)
+        return D3DDDIERR_INVALIDHANDLE;
+
+    G7_MAPPED_SUBRES map;
+    HRESULT hr = umd_map_subres(dev, res, pData->SubResourceIndex, FALSE, TRUE, &map);
+    if (FAILED(hr))
+        return hr;
+
+    RECT clipped;
+    if (umd_clip_rect(pData->DstRect, 0, 0, (LONG)map.width, (LONG)map.height, &clipped)) {
+        umd_depth_fill_rect((UINT8 *)map.ptr, map.pitch, res->format, clipped, pData->Depth);
+    }
+
+    umd_unmap_subres(dev, &map);
+    return S_OK;
+}
+#endif
+
 static HRESULT APIENTRY G7UmdClear(HANDLE hDevice, CONST D3DDDIARG_CLEAR *pData,
                                    UINT NumRect, CONST RECT *pRect) {
     G7_DEVICE *dev = umd_get_device(hDevice);
     if (!dev || !pData)
         return E_INVALIDARG;
 
+#ifndef G7_LAB_PS20
     /* Honestly reject depth/stencil clear since no Z/stencil buffer is supported. */
     if (pData->Flags & (D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL))
         return D3DDDIERR_NOTAVAILABLE;
@@ -750,6 +841,106 @@ static HRESULT APIENTRY G7UmdClear(HANDLE hDevice, CONST D3DDDIARG_CLEAR *pData,
 
     umd_unmap_subres(dev, &map);
     return S_OK;
+#else
+    BOOLEAN clear_color = (pData->Flags & D3DCLEAR_TARGET) ? TRUE : FALSE;
+    BOOLEAN clear_z = (pData->Flags & D3DCLEAR_ZBUFFER) ? TRUE : FALSE;
+    BOOLEAN clear_s = (pData->Flags & D3DCLEAR_STENCIL) ? TRUE : FALSE;
+    if (!clear_color && !clear_z && !clear_s)
+        return S_OK;
+
+    if (clear_color && (!dev->rt0 || dev->rt0_sub >= dev->rt0->surf_count))
+        return D3DDDIERR_INVALIDCALL;
+    if (clear_z || clear_s) {
+        if (!dev->ds || dev->ds_sub >= dev->ds->surf_count || !dev->ds->is_depth_stencil)
+            return D3DDDIERR_INVALIDCALL;
+        if (clear_s && !umd_depth_has_stencil(dev->ds->format))
+            return D3DDDIERR_INVALIDCALL;
+    }
+
+    if (clear_color) {
+        G7_MAPPED_SUBRES map;
+        HRESULT hr = umd_map_subres(dev, dev->rt0, dev->rt0_sub, FALSE, TRUE, &map);
+        if (FAILED(hr))
+            return hr;
+
+        RECT bounds = { 0, 0, (LONG)map.width, (LONG)map.height };
+        BOOLEAN non_empty = TRUE;
+        if (dev->state.has_viewport) {
+            RECT vp = {
+                (LONG)dev->state.viewport.X,
+                (LONG)dev->state.viewport.Y,
+                (LONG)(dev->state.viewport.X + dev->state.viewport.Width),
+                (LONG)(dev->state.viewport.Y + dev->state.viewport.Height),
+            };
+            non_empty = umd_clip_rect(vp, 0, 0, (LONG)map.width, (LONG)map.height, &bounds);
+        }
+        if (non_empty && dev->state.rs[D3DDDIRS_SCISSORTESTENABLE] && dev->state.has_scissor) {
+            non_empty = umd_clip_rect(dev->state.scissor, bounds.left, bounds.top,
+                                      bounds.right, bounds.bottom, &bounds);
+        }
+
+        if (non_empty) {
+            UINT32 color = (UINT32)pData->FillColor;
+            if (dev->rt0->format == D3DDDIFMT_X8R8G8B8)
+                color |= 0xFF000000u;
+
+            if (NumRect == 0u || !pRect) {
+                umd_fill_rect32((UINT8 *)map.ptr, map.pitch, bounds, color);
+            } else {
+                for (UINT i = 0u; i < NumRect; i++) {
+                    RECT r;
+                    if (umd_clip_rect(pRect[i], bounds.left, bounds.top,
+                                      bounds.right, bounds.bottom, &r))
+                        umd_fill_rect32((UINT8 *)map.ptr, map.pitch, r, color);
+                }
+            }
+        }
+        umd_unmap_subres(dev, &map);
+    }
+
+    if (clear_z || clear_s) {
+        G7_MAPPED_SUBRES ds_map;
+        HRESULT hr = umd_map_subres(dev, dev->ds, dev->ds_sub, FALSE, FALSE, &ds_map);
+        if (FAILED(hr))
+            return hr;
+
+        RECT bounds = { 0, 0, (LONG)ds_map.width, (LONG)ds_map.height };
+        BOOLEAN non_empty = TRUE;
+        if (dev->state.has_viewport) {
+            RECT vp = {
+                (LONG)dev->state.viewport.X,
+                (LONG)dev->state.viewport.Y,
+                (LONG)(dev->state.viewport.X + dev->state.viewport.Width),
+                (LONG)(dev->state.viewport.Y + dev->state.viewport.Height),
+            };
+            non_empty = umd_clip_rect(vp, 0, 0, (LONG)ds_map.width, (LONG)ds_map.height, &bounds);
+        }
+        if (non_empty && dev->state.rs[D3DDDIRS_SCISSORTESTENABLE] && dev->state.has_scissor) {
+            non_empty = umd_clip_rect(dev->state.scissor, bounds.left, bounds.top,
+                                      bounds.right, bounds.bottom, &bounds);
+        }
+
+        if (non_empty) {
+            if (NumRect == 0u || !pRect) {
+                umd_depth_clear_rect((UINT8 *)ds_map.ptr, ds_map.pitch, dev->ds->format,
+                                     bounds, clear_z, pData->FillDepth,
+                                     clear_s, pData->FillStencil);
+            } else {
+                for (UINT i = 0u; i < NumRect; i++) {
+                    RECT r;
+                    if (umd_clip_rect(pRect[i], bounds.left, bounds.top,
+                                      bounds.right, bounds.bottom, &r))
+                        umd_depth_clear_rect((UINT8 *)ds_map.ptr, ds_map.pitch, dev->ds->format,
+                                             r, clear_z, pData->FillDepth,
+                                             clear_s, pData->FillStencil);
+                }
+            }
+        }
+        umd_unmap_subres(dev, &ds_map);
+    }
+
+    return S_OK;
+#endif
 }
 
 static HRESULT umd_blt_2d(G7_DEVICE *dev,
@@ -876,6 +1067,137 @@ static HRESULT umd_blt_2d(G7_DEVICE *dev,
     return S_OK;
 }
 
+#ifdef G7_LAB_PS20
+static HRESULT umd_blt_depth_2d(G7_DEVICE *dev,
+                                G7_RESOURCE *src_res, UINT src_sub, RECT sr,
+                                G7_RESOURCE *dst_res, UINT dst_sub, RECT dr,
+                                BOOLEAN mirror_x, BOOLEAN mirror_y) {
+    if (sr.left < 0 || sr.top < 0 || sr.right <= sr.left || sr.bottom <= sr.top)
+        return E_INVALIDARG;
+    if (dr.left < 0 || dr.top < 0 || dr.right <= dr.left || dr.bottom <= dr.top)
+        return E_INVALIDARG;
+
+    G7_SUBRES *ss = &src_res->subs[src_sub];
+    G7_SUBRES *ds = &dst_res->subs[dst_sub];
+    if ((UINT)sr.right > ss->width || (UINT)sr.bottom > ss->height ||
+        (UINT)dr.right > ds->width || (UINT)dr.bottom > ds->height)
+        return E_INVALIDARG;
+
+    UINT bpp = umd_depth_bpp(src_res->format);
+    if (bpp != 2u && bpp != 4u)
+        return D3DDDIERR_NOTAVAILABLE;
+
+    BOOLEAN same_sub = (src_res == dst_res && src_sub == dst_sub) ? TRUE : FALSE;
+
+    G7_MAPPED_SUBRES smap, dmap;
+    HRESULT hr = umd_map_subres(dev, dst_res, dst_sub, FALSE, same_sub ? FALSE : TRUE, &dmap);
+    if (FAILED(hr))
+        return hr;
+
+    if (same_sub) {
+        smap = dmap;
+        smap.km_locked = FALSE;
+    } else {
+        hr = umd_map_subres(dev, src_res, src_sub, TRUE, FALSE, &smap);
+        if (FAILED(hr)) {
+            umd_unmap_subres(dev, &dmap);
+            return hr;
+        }
+    }
+
+    UINT sw = (UINT)(sr.right - sr.left);
+    UINT sh = (UINT)(sr.bottom - sr.top);
+    UINT dw = (UINT)(dr.right - dr.left);
+    UINT dh = (UINT)(dr.bottom - dr.top);
+
+    if (sw == dw && sh == dh && !mirror_x && !mirror_y) {
+        BOOLEAN reverse_y = (same_sub && dr.top > sr.top) ? TRUE : FALSE;
+        SIZE_T row_bytes = (SIZE_T)dw * (SIZE_T)bpp;
+        for (UINT line = 0u; line < dh; line++) {
+            UINT y = reverse_y ? (dh - 1u - line) : line;
+            const UINT8 *src_row =
+                (const UINT8 *)smap.ptr +
+                (SIZE_T)(sr.top + (LONG)y) * (SIZE_T)smap.pitch +
+                (SIZE_T)sr.left * (SIZE_T)bpp;
+            UINT8 *dst_row =
+                (UINT8 *)dmap.ptr +
+                (SIZE_T)(dr.top + (LONG)y) * (SIZE_T)dmap.pitch +
+                (SIZE_T)dr.left * (SIZE_T)bpp;
+            umd_move(dst_row, src_row, row_bytes);
+        }
+        if (!same_sub)
+            umd_unmap_subres(dev, &smap);
+        umd_unmap_subres(dev, &dmap);
+        return S_OK;
+    }
+
+    UINT8 *scratch = NULL;
+    const UINT8 *src_base = (const UINT8 *)smap.ptr;
+    UINT src_pitch = smap.pitch;
+    LONG src_ox = sr.left;
+    LONG src_oy = sr.top;
+
+    if (same_sub) {
+        SIZE_T scratch_bytes = (SIZE_T)sw * (SIZE_T)sh * (SIZE_T)bpp;
+        scratch = (UINT8 *)umd_alloc(scratch_bytes);
+        if (!scratch) {
+            umd_unmap_subres(dev, &dmap);
+            return E_OUTOFMEMORY;
+        }
+        for (UINT y = 0u; y < sh; y++) {
+            const UINT8 *src_row =
+                (const UINT8 *)smap.ptr +
+                (SIZE_T)(sr.top + (LONG)y) * (SIZE_T)smap.pitch +
+                (SIZE_T)sr.left * (SIZE_T)bpp;
+            umd_copy(scratch + (SIZE_T)y * (SIZE_T)sw * (SIZE_T)bpp,
+                     src_row, (SIZE_T)sw * (SIZE_T)bpp);
+        }
+        src_base = scratch;
+        src_pitch = sw * bpp;
+        src_ox = 0;
+        src_oy = 0;
+    }
+
+    for (UINT y = 0u; y < dh; y++) {
+        UINT sy = (UINT)(((UINT64)y * (UINT64)sh) / (UINT64)dh);
+        if (mirror_y)
+            sy = sh - 1u - sy;
+        const UINT8 *src_row =
+            src_base + (SIZE_T)(src_oy + (LONG)sy) * (SIZE_T)src_pitch +
+            (SIZE_T)src_ox * (SIZE_T)bpp;
+        UINT8 *dst_row =
+            (UINT8 *)dmap.ptr + (SIZE_T)(dr.top + (LONG)y) * (SIZE_T)dmap.pitch +
+            (SIZE_T)dr.left * (SIZE_T)bpp;
+        if (bpp == 2u) {
+            const UINT16 *s16 = (const UINT16 *)src_row;
+            UINT16 *d16 = (UINT16 *)dst_row;
+            for (UINT x = 0u; x < dw; x++) {
+                UINT sx = (UINT)(((UINT64)x * (UINT64)sw) / (UINT64)dw);
+                if (mirror_x)
+                    sx = sw - 1u - sx;
+                d16[x] = s16[sx];
+            }
+        } else {
+            const UINT32 *s32 = (const UINT32 *)src_row;
+            UINT32 *d32 = (UINT32 *)dst_row;
+            for (UINT x = 0u; x < dw; x++) {
+                UINT sx = (UINT)(((UINT64)x * (UINT64)sw) / (UINT64)dw);
+                if (mirror_x)
+                    sx = sw - 1u - sx;
+                d32[x] = s32[sx];
+            }
+        }
+    }
+
+    if (scratch)
+        umd_free(scratch);
+    if (!same_sub)
+        umd_unmap_subres(dev, &smap);
+    umd_unmap_subres(dev, &dmap);
+    return S_OK;
+}
+#endif
+
 static HRESULT APIENTRY G7UmdBlt(HANDLE hDevice, CONST D3DDDIARG_BLT *pData) {
     G7_DEVICE *dev = umd_get_device(hDevice);
     if (!dev || !pData)
@@ -890,6 +1212,20 @@ static HRESULT APIENTRY G7UmdBlt(HANDLE hDevice, CONST D3DDDIARG_BLT *pData) {
         pData->SrcSubResourceIndex >= src->surf_count ||
         pData->DstSubResourceIndex >= dst->surf_count)
         return D3DDDIERR_INVALIDHANDLE;
+
+#ifdef G7_LAB_PS20
+    if (src->is_depth_stencil != dst->is_depth_stencil)
+        return D3DDDIERR_NOTAVAILABLE;
+    if (src->is_depth_stencil) {
+        if (src->format != dst->format || pData->Flags.SrcColorKey)
+            return D3DDDIERR_NOTAVAILABLE;
+        return umd_blt_depth_2d(dev,
+                                src, pData->SrcSubResourceIndex, pData->SrcRect,
+                                dst, pData->DstSubResourceIndex, pData->DstRect,
+                                pData->Flags.MirrorLeftRight ? TRUE : FALSE,
+                                pData->Flags.MirrorUpDown ? TRUE : FALSE);
+    }
+#endif
 
     return umd_blt_2d(dev,
                       src, pData->SrcSubResourceIndex, pData->SrcRect,
@@ -909,7 +1245,8 @@ static HRESULT APIENTRY G7UmdTexBlt(HANDLE hDevice, CONST D3DDDIARG_TEXBLT *pDat
 
     G7_RESOURCE *src = umd_find_resource(dev, pData->hSrcResource);
     G7_RESOURCE *dst = umd_find_resource(dev, pData->hDstResource);
-    if (!src || !dst || src->is_linear_buffer || dst->is_linear_buffer)
+    if (!src || !dst || src->is_linear_buffer || dst->is_linear_buffer ||
+        src->is_depth_stencil || dst->is_depth_stencil)
         return D3DDDIERR_INVALIDHANDLE;
 
     RECT dr = {

@@ -40,7 +40,7 @@ int g7_agx_triangle(G7_TRIANGLE *t)
         .no_vertex_clustering = 1u
     };
     if (!triangle_out || !pool.active || pool.fault || !gpu.running ||
-        t->cmd.sequence != next || next > G7_TRI_MAX_DRAWS || (t->cmd.color >> 24) != 255u)
+        t->cmd.sequence != next || next > G7_TRI_MAX_FENCES || (t->cmd.color >> 24) != 255u)
         return -1;
     for (unsigned i = 0; i < n; i++) {
         uint32_t xy = t->cmd.xy[i];

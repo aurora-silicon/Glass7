@@ -1,6 +1,10 @@
 /* Honest WDDM 1.1 D3D9 / D3D9Ex capability reporting for Glass7 UMD. */
 
+#ifdef G7_LAB_PS20
+static const FORMATOP g7_umd_formats[6] = {
+#else
 static const FORMATOP g7_umd_formats[2] = {
+#endif
     {
         /* Display mode format: opaque 32-bit X8R8G8B8 only carries DISPLAYMODE + 3DACCELERATION. */
         .Format = D3DDDIFMT_X8R8G8B8,
@@ -30,6 +34,44 @@ static const FORMATOP g7_umd_formats[2] = {
         .BltMsTypes = 0u,
         .PrivateFormatBitCount = 0u,
     },
+#ifdef G7_LAB_PS20
+    {
+        /* 24-bit depth + 8-bit stencil (required for 10Level9 FL 9_1). */
+        .Format = D3DDDIFMT_D24S8,
+        .Operations = FORMATOP_ZSTENCIL |
+                      FORMATOP_ZSTENCIL_WITH_ARBITRARY_COLOR_DEPTH,
+        .FlipMsTypes = 0u,
+        .BltMsTypes = 0u,
+        .PrivateFormatBitCount = 0u,
+    },
+    {
+        /* 24-bit depth without stencil. */
+        .Format = D3DDDIFMT_D24X8,
+        .Operations = FORMATOP_ZSTENCIL |
+                      FORMATOP_ZSTENCIL_WITH_ARBITRARY_COLOR_DEPTH,
+        .FlipMsTypes = 0u,
+        .BltMsTypes = 0u,
+        .PrivateFormatBitCount = 0u,
+    },
+    {
+        /* 16-bit depth without stencil (required for 10Level9 FL 9_1). */
+        .Format = D3DDDIFMT_D16,
+        .Operations = FORMATOP_ZSTENCIL |
+                      FORMATOP_ZSTENCIL_WITH_ARBITRARY_COLOR_DEPTH,
+        .FlipMsTypes = 0u,
+        .BltMsTypes = 0u,
+        .PrivateFormatBitCount = 0u,
+    },
+    {
+        /* Lockable 16-bit depth without stencil. */
+        .Format = D3DDDIFMT_D16_LOCKABLE,
+        .Operations = FORMATOP_ZSTENCIL |
+                      FORMATOP_ZSTENCIL_WITH_ARBITRARY_COLOR_DEPTH,
+        .FlipMsTypes = 0u,
+        .BltMsTypes = 0u,
+        .PrivateFormatBitCount = 0u,
+    },
+#endif
 };
 
 static const D3DDDIQUERYTYPE g7_umd_queries[1] = {
@@ -158,15 +200,49 @@ static void g7_umd_fill_d3d9_caps(D3DCAPS9 *c) {
     c->MaxVertexShaderConst = 0u;
 #ifdef G7_LAB_PS20
     /* Only enable in the dedicated shader lab. The interpreter rejects
-       unsupported programs at creation and has one 2D texture input.
+       unsupported programs at creation and has two 2D texture inputs.
        Linear filtering is implemented for supported 2D XRGB/ARGB textures;
-       mip, anisotropic, cube, volume, vertex-texture and StretchRect linear
-       filter caps remain disabled. */
-    c->PrimitiveMiscCaps |= G7_D3DPMISCCAPS_FOGINFVF;
+       depth/stencil testing (D24S8/D24X8/D16/D16_LOCKABLE), depth bias,
+       two-sided stencil, perspective-correct interpolation, separate alpha
+       blend, and blend factor are genuinely implemented in software.
+       W-buffer, mip, anisotropic, cube, volume, vertex-texture, multi-stage,
+       HW vertex processing, and StretchRect linear filter caps remain disabled. */
+    c->PrimitiveMiscCaps |= G7_D3DPMISCCAPS_FOGINFVF |
+                            D3DPMISCCAPS_MASKZ |
+                            D3DPMISCCAPS_SEPARATEALPHABLEND;
+    c->RasterCaps |= D3DPRASTERCAPS_ZTEST |
+                     D3DPRASTERCAPS_DEPTHBIAS |
+                     D3DPRASTERCAPS_SLOPESCALEDEPTHBIAS |
+                     D3DPRASTERCAPS_COLORPERSPECTIVE |
+                     D3DPRASTERCAPS_MIPMAPLODBIAS;
+    c->ZCmpCaps = D3DPCMPCAPS_NEVER |
+                  D3DPCMPCAPS_LESS |
+                  D3DPCMPCAPS_EQUAL |
+                  D3DPCMPCAPS_LESSEQUAL |
+                  D3DPCMPCAPS_GREATER |
+                  D3DPCMPCAPS_NOTEQUAL |
+                  D3DPCMPCAPS_GREATEREQUAL |
+                  D3DPCMPCAPS_ALWAYS;
+    c->StencilCaps = D3DSTENCILCAPS_KEEP |
+                     D3DSTENCILCAPS_ZERO |
+                     D3DSTENCILCAPS_REPLACE |
+                     D3DSTENCILCAPS_INCRSAT |
+                     D3DSTENCILCAPS_DECRSAT |
+                     D3DSTENCILCAPS_INVERT |
+                     D3DSTENCILCAPS_INCR |
+                     D3DSTENCILCAPS_DECR |
+                     D3DSTENCILCAPS_TWOSIDED;
+    c->LineCaps |= D3DLINECAPS_ZTEST;
+    c->SrcBlendCaps |= D3DPBLENDCAPS_SRCALPHASAT |
+                       D3DPBLENDCAPS_BLENDFACTOR;
+    c->DestBlendCaps = c->SrcBlendCaps;
+    c->TextureCaps |= D3DPTEXTURECAPS_PERSPECTIVE;
     c->PixelShaderVersion = D3DPS_VERSION(2u, 0u);
     c->PixelShader1xMaxValue = 8.0f;
     c->PS20Caps.NumTemps = D3DPS20_MIN_NUMTEMPS;
     c->PS20Caps.NumInstructionSlots = D3DPS20_MIN_NUMINSTRUCTIONSLOTS;
+    c->MaxTextureBlendStages = 2u;
+    c->MaxSimultaneousTextures = 2u;
     c->TextureFilterCaps |= D3DPTFILTERCAPS_MINFLINEAR |
                             D3DPTFILTERCAPS_MAGFLINEAR;
 #else
@@ -232,7 +308,12 @@ static HRESULT APIENTRY G7UmdGetCaps(HANDLE hAdapter, CONST D3DDDIARG_GETCAPS *p
         if (!pData->pData || pData->DataSize < sizeof(DDIMULTISAMPLEQUALITYLEVELSDATA))
             return E_INVALIDARG;
         DDIMULTISAMPLEQUALITYLEVELSDATA *ms = (DDIMULTISAMPLEQUALITYLEVELSDATA *)pData->pData;
-        if (ms->MsType == D3DDDIMULTISAMPLE_NONE && umd_is_color32_format(ms->Format)) {
+        if (ms->MsType == D3DDDIMULTISAMPLE_NONE &&
+            (umd_is_color32_format(ms->Format)
+#ifdef G7_LAB_PS20
+             || umd_is_depth_format(ms->Format)
+#endif
+            )) {
             ms->QualityLevels = 1u;
             return S_OK;
         }
