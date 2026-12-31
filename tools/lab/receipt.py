@@ -191,8 +191,29 @@ def engine_result(s, *, smp_jit=False, count=2):
                 instructions=int(exited[3]) if has_exit else None)
 
 
+def hw_mmu_result(s, count):
+    ready = b"[G7MMU] bsp=1 vector=1 arena=1\n"
+    active = b"[CSM-HWMMU] EL1 4KiB Hardware Shadow MMU ACTIVE:"
+    shutdown = b"[CSM-HWMMU] Shutdown stats (vCPU0):"
+    stats = list(re.finditer(rb"^\[G7MMU\] cpu=(\d+) fills4K=(\d+) fills2M=(\d+) "
+                             rb"bails=(\d+) restored=([01])\n", s, re.M))
+    cores = [dict(cpu=int(m[1]), fills_4k=int(m[2]), fills_2m=int(m[3]),
+                  bails=int(m[4]), restored=m[5] == b"1") for m in stats]
+    ok = (s.count(active) == s.count(ready) == s.count(shutdown) == 1
+          and s.count(b"[G7MMU]") == count + 1
+          and [c["cpu"] for c in cores] == list(range(count))
+          and all(c["restored"] and c["fills_4k"] + c["fills_2m"] > 0 for c in cores)
+          and s.find(b"Volatile CSM boot") < s.find(active) < s.find(b"[CSM] Initialized:")
+          < s.find(ready) < s.find(worker_launch(count))
+          < s.find(b"[CSM-POWER] close ack=1") < s.find(b"[CSM] Guest exited:")
+          < stats[0].start() <= stats[-1].start() < s.find(shutdown)
+          and b"[HWMMU-" not in s)
+    return dict(passed=ok, cores=cores)
+
+
 def inspect(run, target, *, require_work=False, require_display=False,
-            require_network=False, require_interpreter=False, require_smp_jit=False, cpus=None):
+            require_network=False, require_interpreter=False, require_smp_jit=False, cpus=None,
+            require_hw_mmu=False):
     def load(name):
         return json.loads((run / name).read_bytes())
 
@@ -298,12 +319,21 @@ def inspect(run, target, *, require_work=False, require_display=False,
         outcome = outcome and extra["agx"]["passed"]
     smp = not radio and "AuroraCsmCore.c" in profile_info
     count = 2 if smp else 1
-    if (run / "smp.json").exists() or cpus is not None:
+    shadow = "AuroraCsmHwMmu.c" in profile_info
+    if (run / "smp.json").exists() or cpus is not None or shadow or require_hw_mmu:
         require(smp and (run / "smp.json").is_file(), "missing physical SMP profile")
-        count = load("smp.json")["physical_cpus"]
+        config = load("smp.json")
+        count = config["physical_cpus"]
         require(type(count) is int and count in (4, 8, 12, 16) and cpus in (None, count),
                 "physical CPU count mismatch")
+        require(config.get("hw_mmu", False) is shadow and (not require_hw_mmu or shadow)
+                and (not shadow or count == 16), "hardware MMU profile mismatch")
         require_smp_jit = True
+    if shadow:
+        extra["hw_mmu"] = hw_mmu_result(s, count)
+        outcome = outcome and extra["hw_mmu"]["passed"]
+    elif smp:
+        require(b"[G7MMU]" not in s, "unexpected hardware MMU run")
     if require_interpreter or require_smp_jit:
         key = "smp_jit" if require_smp_jit else "interpreter"
         require(not (require_interpreter and require_smp_jit) and not require_network
@@ -385,10 +415,12 @@ if __name__ == "__main__":
                         help="require every JIT, CPU and an offline desktop")
     parser.add_argument("--cpus", type=int, choices=(4, 8, 12, 16),
                         help="require this many distinct physical cores and verified guest CPUs")
+    parser.add_argument("--require-hw-mmu", action="store_true",
+                        help="require shadow page fills and restored EL1 state on every physical CPU")
     args = parser.parse_args()
     result = inspect(args.run, args.target, require_work=args.require_work,
                      require_display=args.require_display, require_network=args.require_network,
                      require_interpreter=args.require_interpreter, require_smp_jit=args.require_smp_jit,
-                     cpus=args.cpus)
+                     cpus=args.cpus, require_hw_mmu=args.require_hw_mmu)
     print(json.dumps(result, indent=2))
     raise SystemExit(0 if result["passed"] else 1)

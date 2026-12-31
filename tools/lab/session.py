@@ -84,7 +84,7 @@ def stage(args):
         tmp = Path(work)
         overlay = tmp / "overlay"
         compose(args.source.resolve(), overlay, interpreter=args.interpreter,
-                smp=args.smp, smp_jit=args.smp_jit, cpus=args.cpus)
+                smp=args.smp, smp_jit=args.smp_jit, cpus=args.cpus, hw_mmu=args.hw_mmu)
         changes = {f.name: digest(f) for f in overlay.iterdir()}
         evidence = changes
         if args.agx is not None:
@@ -146,7 +146,10 @@ def stage(args):
                            ("overlay", evidence)]:
             (tmp / f"{name}.json").write_text(json.dumps(data, indent=2) + "\n")
         if args.cpus:
-            (tmp / "smp.json").write_text(json.dumps({"physical_cpus": args.cpus}) + "\n")
+            smp = {"physical_cpus": args.cpus}
+            if args.hw_mmu:
+                smp["hw_mmu"] = True
+            (tmp / "smp.json").write_text(json.dumps(smp) + "\n")
         tmp.rename(out)
 
 
@@ -164,4 +167,5 @@ if __name__ == "__main__":
     variant.add_argument("--smp-jit", action="store_true", help="match the offline SMP translator")
     parser.add_argument("--cpus", type=int, choices=PHYSICAL_CPUS,
                         help="match the physical core count passed to prepare.py with --smp-jit")
+    parser.add_argument("--hw-mmu", action="store_true", help="match the EL1 shadow paging build")
     stage(parser.parse_args())

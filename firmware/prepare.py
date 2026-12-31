@@ -61,8 +61,10 @@ def export(mu, out, guest):
         tree.rename(out)
 
 
-def compose(source, out, interpreter=False, *, smp=False, smp_jit=False, cpus=None):
+def compose(source, out, interpreter=False, *, smp=False, smp_jit=False, cpus=None, hw_mmu=False):
     """Apply NT6 changes to a private copy with Mu's own restart and cooling policy."""
+    if hw_mmu and (not smp_jit or cpus != 16 or smp or interpreter):
+        raise ValueError("--hw-mmu requires --smp-jit --cpus 16")
     if cpus is not None and (not smp_jit or cpus not in PHYSICAL_CPUS):
         raise ValueError("--cpus requires --smp-jit and a physical J516c worker count")
     verify(source, "nt5")
@@ -106,6 +108,9 @@ def compose(source, out, interpreter=False, *, smp=False, smp_jit=False, cpus=No
             # Keep Mu's physical worker scheduling and thermal admission.
             patch(HERE / "dual-jit.patch", "--exclude=AuroraCsmCore.c")
             patch(HERE / "physical-jit.patch")
+            if hw_mmu:
+                shutil.copyfile(source / CSM / "AuroraCsmHwMmu.c", out / "AuroraCsmHwMmu.c")
+                patch(HERE / "physical-hwmmu.patch")
         elif smp_jit:
             patch(HERE / "dual-jit.patch")
     elif not interpreter:
@@ -133,6 +138,8 @@ if __name__ == "__main__":
                          help="experimental offline SMP translator for installed x64 disks (default 2 CPUs)")
     parser.add_argument("--cpus", type=int, choices=PHYSICAL_CPUS,
                         help="use one physical J516c core per vCPU with --smp-jit")
+    parser.add_argument("--hw-mmu", action="store_true",
+                        help="require experimental EL1 shadow paging on all 16 physical cores")
     args = parser.parse_args()
     output = args.out.resolve()
     if output.exists() or args.out.is_symlink() or output.is_relative_to(HERE.parent):
@@ -143,5 +150,6 @@ if __name__ == "__main__":
     source = args.source.resolve() if args.source else output / "mu"
     if args.mu:
         export(args.mu.resolve(), source, "nt5")
-    compose(source, output / "overlay", args.interpreter, smp=args.smp, smp_jit=args.smp_jit, cpus=args.cpus)
+    compose(source, output / "overlay", args.interpreter, smp=args.smp, smp_jit=args.smp_jit,
+            cpus=args.cpus, hw_mmu=args.hw_mmu)
     print(output / "overlay")
