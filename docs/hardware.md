@@ -302,6 +302,21 @@ release. Follow the [16-core procedure](j516c.md#processor-and-display-checks)
 with the revised firmware SHA-256
 `2e48dbdc546d48fbdb1a9251bd9729d78a3bd92d7ceb1267b6ae1c9ed39a48f0`.
 
+On macOS, the first emulator run timed out before logon. Two more runs
+verified all 16 CPUs and reached the shell, but Windows rejected every
+display candidate during `CDS_TEST` (exit 20). The original emulator
+passed that check on the same disk. Glass7 `01efdab5f099` keeps the
+emulator's original fixed scheduling policy. Its rebuilt executable
+matched the passing control byte for byte, but a further replay reached
+the 210 s limit before logon. The reason for the mode rejections and
+the variability in emulator startup remain uncertain.
+
+The firmware rebuild passed offline staging. All executable sections
+in the 96 AArch64 EFI modules matched the tested build. Module differences
+were confined to build paths and debug IDs. The rebuilt image SHA-256 was
+`8e1e73667d1bba799a93568ba38f67dccd40bb5d44192c59f8f34b69d55d04c8`.
+The timings above come from the two boots before that rebuild.
+
 ### Offline AGX checks
 
 The first render build stopped in UEFI PrePi before CSM, GPU or disk startup.
