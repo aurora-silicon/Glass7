@@ -126,6 +126,26 @@ static void load(char *out)
               (unsigned)(100 * user / (kernel + user)));
 }
 
+// Check the live DOS namespace. The offline PnP registry retains removed
+// devices, so counting registry instances can report a phantom second disk.
+static void storage(char *out)
+{
+    static const WCHAR *const names[] = {L"PhysicalDrive0", L"PhysicalDrive1", L"CdRom0"};
+    WCHAR target[512];
+    unsigned found[3];
+    for (unsigned i = 0; i < 3; i++) {
+        found[i] = QueryDosDeviceW(names[i], target, 512) != 0;
+        if (!found[i]) {
+            DWORD err = GetLastError();
+            if (err != ERROR_FILE_NOT_FOUND) {
+                wsprintfA(out, "storage_error=%lu", err);
+                return;
+            }
+        }
+    }
+    wsprintfA(out, "disk0=%u disk1=%u cdrom0=%u", found[0], found[1], found[2]);
+}
+
 // The host chooses between two local channels. Never return event text,
 // machine names, account SIDs or arbitrary insertion data.
 static void events(char *out, BOOL system_log)
@@ -205,6 +225,8 @@ static BOOL dispatch(char *line, unsigned n)
         status(result);
     else if (!lstrcmpA(cmd, "load"))
         load(result);
+    else if (!lstrcmpA(cmd, "storage"))
+        storage(result);
     else if (!lstrcmpA(cmd, "system"))
         events(result, TRUE);
     else if (!lstrcmpA(cmd, "application"))

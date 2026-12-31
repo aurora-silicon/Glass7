@@ -4,8 +4,10 @@ OPTIONS = {
     "--trial-timing": "measure elapsed cooling, display and I/O time",
     "--trial-console": "use the dedicated USB COM1 console and RAM-only guest writes",
     "--fine-timer": "experimental 1 ms EFI timer tick during Windows",
-    "--adaptive-cooling": "experimental removal of the fixed wait on verified cool samples",
+    "--adaptive-cooling": "use a 1 ms minimum wait on verified cool samples",
     "--live-status": "publish transmit-only USB counters on the installed desktop",
+    "--worker-wake": "reserve idle CPU grants for a mid-window wakeup",
+    "--ide-only": "present the Windows disk only on its PIIX IDE controller",
     "--fast-display": "experimental NEON updates for native display output",
 }
 
@@ -22,7 +24,7 @@ def flags(args):
 def validate_options(parser, args):
     if args.live_status and args.trial_console:
         parser.error("--live-status excludes --trial-console")
-    if args.adaptive_cooling and not ((args.trial_console or args.live_status) and args.fine_timer):
-        parser.error("--adaptive-cooling requires --fine-timer and a USB status or console profile")
+    if args.adaptive_cooling and not (args.trial_console or args.live_status):
+        parser.error("--adaptive-cooling requires a USB status or console profile")
     if flags(args) and not args.trial_timing:
         parser.error("diagnostic options require --trial-timing")

@@ -67,6 +67,7 @@ diagnostics and end the disposable run.
 | `status` | Logical CPUs, uptime, free memory, mode, taskbar responsiveness and folder presence |
 | `load` | One guest second of aggregate CPU busy and user time |
 | `system`, `application` | Last 256 records in the named Windows log, counts by severity and the newest error or warning ID, record number and Unix time |
+| `storage` | Presence of PhysicalDrive0, PhysicalDrive1 and CdRom0 in the live DOS device namespace. Returns only flags or a lookup error. |
 | `folder` | Open the system drive in Explorer, wait for a visible responsive shell view, then close the test window |
 | `done` | Close the utility and let the disposable launcher restart the guest |
 

@@ -80,10 +80,20 @@ def timing(serial):
                 mean_workers_requesting_time=round(ready / windows, 2))
 
 
-def report(path):
+def read_receipt(path):
     if path.is_symlink() or not path.is_file() or path.stat().st_size != 131072:
         raise ValueError("expected a regular 128 KiB trial receipt")
-    data = path.read_bytes()
+    return path.read_bytes()
+
+
+def report(path, previous=None):
+    data = read_receipt(path)
+    if previous is not None:
+        old = read_receipt(previous)
+        # Serial is written before the header. Reject an incomplete update
+        # as well as a previous clean exit left untouched by a failed boot.
+        if old[:4096] == data[:4096] or old[65536:] == data[65536:]:
+            raise ValueError("unchanged trial header or serial log from the previous boot")
     if not re.match(rb"G7(BOOT|RAM)1 final=1 failed=0 opened=0 mtp=1 ", data):
         raise ValueError("missing clean trial completion")
     serial = data[65536:]
@@ -95,7 +105,9 @@ def report(path):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("receipt", type=Path)
+    parser.add_argument("--previous", type=Path, help="reject stale data using the pre-boot receipt")
+    args = parser.parse_args()
     try:
-        print(json.dumps(report(parser.parse_args().receipt), indent=2))
+        print(json.dumps(report(args.receipt, args.previous), indent=2))
     except (OSError, ValueError) as exc:
         parser.error(str(exc))

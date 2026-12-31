@@ -113,6 +113,7 @@ def compose(source, out, interpreter=False, *, smp=False, smp_jit=False, cpus=No
             if hw_mmu:
                 shutil.copyfile(source / CSM / "AuroraCsmHwMmu.c", out / "AuroraCsmHwMmu.c")
                 patch(HERE / "physical-hwmmu.patch")
+                patch(HERE / "nvme/mu-pool-integrity.patch")
         elif smp_jit:
             patch(HERE / "dual-jit.patch")
     elif not interpreter:
@@ -176,6 +177,8 @@ if __name__ == "__main__":
                        cwd=output / "overlay", check=True)
         subprocess.run(["git", "apply", "--whitespace=nowarn", HERE / "nvme/mu-persistent.patch"],
                        cwd=output / "overlay", check=True)
+        subprocess.run(["git", "apply", HERE / "nvme/mu-disk-io.patch"],
+                       cwd=output / "overlay", check=True)
         if args.trial_console:
             shutil.copyfile(HERE / "nvme/Glass7Console.inc", output / "overlay/Glass7Console.inc")
         for enabled, patch in ((args.trial_timing, "mu-trial-timing"),
@@ -183,7 +186,9 @@ if __name__ == "__main__":
                                (args.fine_timer, "mu-fine-timer"),
                                (args.adaptive_cooling, "mu-thermal-trial"),
                                (args.live_status, "mu-live-status"),
-                               (args.fast_display, "mu-fast-display")):
+                               (args.fast_display, "mu-fast-display"),
+                               (args.ide_only, "mu-ide-only"),
+                               (args.worker_wake, "mu-worker-wake")):
             if enabled:
                 subprocess.run(["git", "apply", HERE / "nvme" / (patch + ".patch")],
                                cwd=output / "overlay", check=True)

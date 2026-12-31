@@ -14,7 +14,7 @@ import time
 import tty
 import zlib
 
-COMMANDS = ("ping", "status", "load", "system", "application", "folder", "done")
+COMMANDS = ("ping", "status", "load", "storage", "system", "application", "folder", "done")
 
 
 @contextlib.contextmanager
@@ -79,7 +79,7 @@ def request(fd, command, timeout):
             body, _, check = line.rpartition(b" ")
             if check != b"%08X" % zlib.crc32(body):
                 continue
-            if not re.fullmatch(rb"(?: [a-z_]{1,20}=[0-9]{1,10})+", body[11:]):
+            if not re.fullmatch(rb"(?: [a-z_][a-z0-9_]{0,19}=[0-9]{1,10})+", body[11:]):
                 continue
             fields = {k: int(v) for k, v in (pair.split("=") for pair in body[12:].decode().split())}
             return dict(command=command, host_ms=round(1000 * (time.monotonic() - start)), fields=fields)

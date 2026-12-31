@@ -1,0 +1,63 @@
+--- a/AuroraCsmDevices.c
++++ b/AuroraCsmDevices.c
+@@ -4614,9 +4614,9 @@
+     CsmWriteLe16 (D->Cfg + 0x2C, 0x1AF4u);
+     CsmWriteLe16 (D->Cfg + 0x2E, 0x1100u);
+-    // Enable Primary & Secondary IDE decode in PIIX3 IDETIM registers
++    // Primary HDD only. This profile has no optical media.
+     D->Cfg[0x40] = 0x00u;
+     D->Cfg[0x41] = 0x80u;
+     D->Cfg[0x42] = 0x00u;
+-    D->Cfg[0x43] = 0x80u;
++    D->Cfg[0x43] = 0x00u;
+   }
+
+@@ -4728,20 +4728,6 @@
+   }
+
+-  // 00:1F.0 Multi-function bridge header so Windows 7 pci.sys enumerates 00:1F.2!
+-  D = PciAddDev (M, 0x1F, 0, 0x8086, 0x2918, 0x02, 0x06, 0x80, 0x00, 0x80);
+-  if (D) {
+-    CsmWriteLe16 (D->Cfg + 0x04, 0x0007u);
+-  }
+-
+-  // 00:1F.2 Intel ICH9 AHCI (BAR5 = CSM_GPA_AHCI_ABAR 16 KiB, IRQ 11, Pin 1)
+-  D = PciAddDev (M, 0x1F, 2, 0x8086, 0x2922, 0x02, 0x01, 0x06, 0x01, 0x00);
+-  if (D) {
+-    CsmWriteLe16 (D->Cfg + 0x04, 0x0007u);  // IO | Mem | BusMaster
+-    CsmWriteLe32 (D->Cfg + 0x24, (CSM_U32)CSM_GPA_AHCI_ABAR);
+-    D->Cfg[0x3C] = 11u;                     // Interrupt Line = IRQ 11
+-    D->Cfg[0x3D] = 1u;                      // Interrupt Pin = INTA#
+-    D->Cfg[0x90] = 0x40u;                   // AHCI mode
+-    D->Cfg[0x92] = 0x03u;                   // Ports 0 & 1 enabled
+-  }
++  // The PIIX IDE controller owns the only drive. Do not enumerate
++  // a second path to the same writable disk through ICH9 AHCI.
+
+   // --- i8042 PS/2 Controller ---
+--- a/AuroraCsmStorage.c
++++ b/AuroraCsmStorage.c
+@@ -949,5 +949,6 @@
+     P->Present = (Sz > 0);
+   } else {
+-    Sz         = StorageGetDiskSize (M, CSM_DRIVE_HDD);
++    // The fixed ABAR is still decoded. Keep its HDD absent across resets.
++    Sz         = 0;
+     P->IsAtapi = CSM_FALSE;
+     P->DriveId = CSM_DRIVE_HDD;
+@@ -973,8 +974,5 @@
+   )
+ {
+-  CSM_U64  HddSize;
+   CSM_U32  I;
+-
+-  HddSize = StorageGetDiskSize (M, CSM_DRIVE_HDD);
+
+   // CAP: S64A (31) | SCLO (24) | ISS=Gen2 (21) | SAM (18) | PMD (15) |
+@@ -983,5 +981,5 @@
+   M->Ahci.Ghc  = 0x80000000u;  // AE=1 (AHCI Enable), IE=0
+   M->Ahci.Is   = 0;
+-  M->Ahci.Pi   = (HddSize > 0) ? 0x00000003u : 0x00000001u;
++  M->Ahci.Pi   = 0;
+   M->Ahci.Vs   = 0x00010300u;  // AHCI 1.3.0
+   M->Ahci.Cap2 = 0;

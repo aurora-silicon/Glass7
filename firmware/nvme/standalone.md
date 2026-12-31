@@ -141,8 +141,13 @@ up to 448 timestamped samples. Keep the [receipt](#check-two-real-boots)
 private and decode it locally.
 
 ~~~sh
-python3.12 -B firmware/nvme/trial_timing.py "$LAB/boot1.bin" > "$LAB/timing.json"
+python3.12 -B firmware/nvme/trial_timing.py "$LAB/boot1.bin" --previous "$LAB/preboot.bin" > "$LAB/timing.json"
 ~~~
+
+Save the same 128 KiB region before arming the boot as `preboot.bin`.
+A failed exit can leave the previous successful receipt on disk.
+The comparison rejects an unchanged header or serial region. Omit
+`--previous` for historical files without a matching pre-boot copy.
 
 Compare the command, current and target state distributions separately.
 T6031 uses the T8112 status layout. The J516c boot commands are P5 for
@@ -179,14 +184,35 @@ Only pair.py takes `--trial-capture`.
 | Profile | Shared flags | Extra Aura patches in order |
 | --- | --- | --- |
 | Disposable COM1 | `--trial-timing --trial-console` | `aura-j516c-dvfs.patch`, `aura-console.patch` |
-| Adaptive COM1 | previous flags plus `--fine-timer --adaptive-cooling` | `aura-thermal-trial.patch`, `aura-j516c-dvfs.patch`, `aura-console.patch` |
+| Adaptive COM1 | previous flags plus `--adaptive-cooling` | `aura-thermal-trial.patch`, `aura-j516c-dvfs.patch`, `aura-console.patch` |
 | Installed status | `--trial-timing --live-status` | `aura-thermal-trial.patch`, `aura-live-status.patch` |
 
-The installed monitor uses the original waits by default. The combined
-experimental profile [lost the console during a repeat launch](../../docs/hardware.md#j516c-console-and-timing-probes-on-31-december-2026).
-Keep those experiments on disposable boots. Use
-`--fine-timer --adaptive-cooling` together to opt into the experimental
-cooling policy. Keep the two Aura patches in the same order in either case.
+The default cooling floor remains 2 ms. With `--adaptive-cooling` the
+[thermal policy](#thermal-policy) can reduce it to 1 ms. Use the same
+Aura patches for adaptive installed status as for installed status.
+
+The earlier zero-floor experiment [lost the console during a repeat launch](../../docs/hardware.md#j516c-console-and-timing-probes-on-31-december-2026).
+The EFI tick experiment (`--fine-timer`) is independent and remains off
+unless requested.
+
+For a Windows disk prepared with boot-start PIIX IDE drivers, add
+`--ide-only` on both sides to keep the HDD on primary IDE and remove
+the duplicate AHCI path. Verify the disposable guest's `storage` response
+reports `disk0=1 disk1=0 cdrom0=0` before using this topology with the
+installed disk. Do not switch an AHCI-only Windows installation to IDE.
+
+For the 16-CPU scheduling experiment, add `--worker-wake` to both
+commands. The boot CPU redistributes the unused portion of a 500 µs
+window to idle workers. The worker charges execution time against its
+grant, so a wakeup during a window can run immediately. The aggregate
+grant remains limited by the existing power policy.
+
+Persistent builds assemble fragmented DMA reads in the channel buffer
+and check the results of the guest memory transfers. A write matching
+a clean, correctly tagged cache line needs no new commit. All changed
+data still uses synchronous publication. Disk requests continue to
+sample power while the device lock is held. Only the normal input poll
+can sleep for cooling.
 
 Add `--fast-display` to both commands to use NEON for native framebuffer
 updates. This retains the CPU display path. For GPU development see the
@@ -246,14 +272,16 @@ the existing power and graphics probes. See
 [the board description](https://github.com/aurora-silicon/linux/blob/main/arch/arm64/boot/dts/apple/t6031-aurora.dtsi)
 and [fan control](https://github.com/aurora-silicon/linux/blob/main/drivers/hwmon/macsmc-hwmon.c).
 The J516c restore device trees in builds 25G76 and 26A428 contain a 12 ms
-CLPC thermal interval. Glass7 polls the SMC every 1.05 seconds. The firmware
-and Linux temperature limits cannot be copied directly into this loop.
+CLPC thermal interval. The adaptive Glass7 build polls the SMC every
+1.05 seconds. The firmware and Linux temperature limits cannot be copied
+directly into this loop.
 
-The adaptive profile removes the fixed 2 ms floor after two good samples
-below 72 °C with all core readings, AC, at least 20% battery, a pack below
-38 °C, confirmed boost and both fans at or above 4500 RPM. It withdraws
-the grant at 75 °C or on loss of eligibility. Stale data restores the
-floor. The hotter delay tiers, emergency exits and AP budgets still apply.
+The adaptive profile lowers the minimum wait from 2 ms to 1 ms after
+two consecutive samples below 72 °C with all 16 core readings, AC, at
+least 20% battery, a pack below 38 °C, confirmed boost and both fans
+at or above 4500 RPM. At 75 °C, on loss of eligibility or with stale
+data, the 2 ms minimum returns. The hotter delay tiers, emergency exits
+and AP budgets still apply.
 Check `G7THERM` transitions, the timer period on entry and exit and the
 count of short waits before interpreting results.
 

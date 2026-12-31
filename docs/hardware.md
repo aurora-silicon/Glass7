@@ -758,3 +758,83 @@ sample was 69.3 °C. The test disconnected the reader in software and
 did not physically unplug the cable. These counters do not prove a
 responsive shell. Only the disposable console profile runs the Windows
 agent or permits diagnostic requests.
+
+### J516c crash and Explorer investigation
+
+A Windows 7 SP1 x64 triage dump recovered from the installed pagefile
+matched the photographed stop code and all four parameters. The stop
+was [BAD_POOL_HEADER 0x19, subtype 3](https://learn.microsoft.com/en-us/windows-hardware/drivers/debugger/bug-check-0x19--bad-pool-header).
+The captured pages have inconsistent free-list links. The matching kernel
+symbols and return instructions place the check in `ExDeferredFreePool`,
+called by `ExFreePoolWithTag`. This identifies the detection site. It
+does not identify the earlier writer. Keep the dump and disk data private.
+
+The physical MMU overlay retains global mapping tracking on a local ASID
+rollover. A later full reset must invalidate translations refilled from
+surviving page tables. Local resets also check that a previously recorded
+slot still describes a non-global mapping. Changes of output address or
+global scope clear and invalidate the old mapping before installing its
+replacement.
+
+The same overlay also preserves full barriers around locked operations
+with TSO enabled. The interpreter formerly executed locked NOT and NEG
+as separate reads and writes. Eight concurrent workers lost updates in
+8 of 20 NOT rounds and 7 of 20 NEG rounds on the old code. The new
+compare-and-exchange loops lost no updates in 20 rounds each. The five
+shadow mapping scenarios also passed in a host model. The CPU, JIT and
+hardware MMU sources in those checks match the combined board build.
+These tests do not establish the origin of the photographed corruption.
+
+The same HDD appeared behind both PIIX IDE and ICH9 AHCI. Windows recorded
+`partmgr` event 59 and retained two Aurora HDD instances on channels 0 and
+1. On the original topology a live Windows query also found both disk
+names. No CD-ROM was present. The existing `cdrom` service entry starts
+at system startup. Event 7026 alone cannot establish a delay. We left
+Windows services and the registry unchanged.
+
+For the [standalone tests](../firmware/nvme/standalone.md#usb-diagnostics-and-cooling-on-j516c),
+start a fresh disposable Windows 7 console image per boot. Check build
+7601 with `ping`, then query `storage` on the updated console. Confirm
+16 CPUs. Once `status` reports a responsive shell, wait six seconds,
+request `load`, then request `folder` three times for the baseline or
+six times for the candidate. Check for closure and wait two seconds
+between requests. Record the time to a responsive visible shell view,
+excluding replies marked busy. Query `system` and `application` and
+request `done`. Verify the trial record against a pre-boot copy. Check
+the 24 GiB base, both map banks, every published block, both GPT copies
+and the regular boot files after returning to Arch.
+
+For the combined build, use `--trial-timing --trial-console --ide-only
+--adaptive-cooling --worker-wake` on both sides and `--trial-capture`
+only on the Aura pair. Keep the original display path and EFI tick.
+For persistent use, replace `--trial-console` with `--live-status` and
+omit `--trial-capture`. The installed monitor sends counters only.
+
+On 31 December 2026 the J516c returned these guest times in milliseconds.
+The shell column is the first positive status sample since Windows started.
+Each folder time runs from launching `explorer.exe C:\` to a responsive
+foreground `SHELLDLL_DefView`. Cooling is the fraction of recorded firmware
+time spent waiting. The test covered a fresh RAM overlay on each boot.
+
+| Run | Profile | Shell | Folder times in launch order | Cooling |
+| --- | --- | ---: | --- | ---: |
+| 18 | Original | 183468 | 37688, 14640, 31250 | 39.2% |
+| 21 | Combined | 45171 | 2641, 1515, 1422, 1562, 2828, 2625 | 22.7% |
+| 22 | Same firmware | 47390 | 2344, 1969, 1453, 1390, 3266, 2531 | 23.1% |
+
+Run 19 reused the previous timing record. Run 20 lost the console and
+exited on the deadline with the disk open. We excluded both. Runs 21
+and 22 used identical firmware hashes. Each reported one disk, closed
+all six windows, parked 15 workers, acknowledged fan release and passed
+the storage checks. Peak retained temperatures were 69.5 °C and 69.6 °C.
+The newest System error was still 7026. These short runs measure the
+combined changes and cannot isolate the effect of each change or rule
+out a later pool failure.
+
+SHA-256 of each accepted 128 KiB trial record follows.
+
+~~~text
+18  eee76d5cd43c3abb1e320183e3209a968d3ec3c62d605babd8a456a4a33bf402
+21  d17421d907fa6edbd0de13513d1f9867d9dbc879ebe575e86dd929c755e4b285
+22  6dca36db5b2b08ee6ee0a6ec03d0fb64c4f368c5f7b89c0e34c1a9ebcceadd1b
+~~~

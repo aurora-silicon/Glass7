@@ -200,7 +200,7 @@
 @@ -2221,30 +2382,83 @@
    // Delay the next slice of guest work while hot. Use a firmware timer that
    // has already fired successfully on this boot. Never spin in the guest.
-   if ((H->PowerDelay != 0ULL) && (H->PowerTimer != NULL) && GetInterruptState ()) {
+   if (AllowWait && (H->PowerDelay != 0ULL) && (H->PowerTimer != NULL) && GetInterruptState ()) {
 +#if defined(__aarch64__) || defined(_M_ARM64)
 +    UINT64   SavedVbar = 0ULL;
 +    BOOLEAN  SwappedVbar = FALSE;

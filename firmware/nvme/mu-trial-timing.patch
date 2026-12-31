@@ -62,7 +62,7 @@
 +    ++G7Lines;
      if (H->PowerSessionOpen && !H->PowerReleased &&
          G7PowerNowNs (H) - H->PowerLastNs >= G7PowerIntervalNs (H)) {
-       PollLegacyPower (H, UefiNowNs (H));
+       PollLegacyPower (H, UefiNowNs (H), FALSE);
 --- a/AuroraCsmUefiHost.c
 +++ b/AuroraCsmUefiHost.c
 @@ -2191,6 +2191,9 @@

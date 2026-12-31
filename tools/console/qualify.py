@@ -69,6 +69,9 @@ def exercise(fd, cpus):
     load = sample("load")
     if not 0 <= load["user_pct"] <= load["busy_pct"] <= 100:
         raise ValueError("invalid guest load")
+    storage = sample("storage")
+    if storage.get("disk0") != 1 or any(storage.get(k) not in (0, 1) for k in ("disk1", "cdrom0")):
+        raise ValueError("guest storage enumeration failed")
     for channel in ("system", "application"):
         events = sample(channel)
         if "log_error" in events or not 0 < events["checked"] <= 256:
