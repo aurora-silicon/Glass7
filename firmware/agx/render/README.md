@@ -2,9 +2,9 @@
 
 The [Windows trial](../TRIANGLE.md) uses a fixed Mesa AGX3B shader
 bundle and a private firmware render target. The G15C geometry and
-fragment queues run on the M3 Max. The desktop presentation profile
-uses the same firmware job context and overlapping GPU address ranges,
-so these modes run separately. Only the RAM profile exposes the
+fragment queues run on the M3 Max. The optional [combined profile](../TRIANGLE.md#combined-ram-profile)
+uses one job with separate GPU address spaces for the overlapping render
+and presentation ranges. It switches spaces at retirement boundaries. Only the RAM profile exposes the
 triangle mailbox to Windows.
 
 The RAM trial starts with

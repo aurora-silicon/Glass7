@@ -262,7 +262,11 @@ def step_arm64_codegen_and_efi_link(
 
     for name in UPSTREAM_CORE_SOURCES:
         cc_one(core_dir / name)
-    for rel in ("src/g7_agx_g15c_compat.c", "src/g7_agx_j516c_contract.c"):
+    for rel in (
+        "src/g7_agx_g15c_compat.c",
+        "src/g7_agx_j516c_contract.c",
+        "src/g7_agx_shared_job.c",
+    ):
         cc_one(AGX_DIR / rel)
     for name in RENDER_FREESTANDING_SOURCES:
         cc_one(RENDER_DIR / name)
@@ -470,6 +474,7 @@ def step_host_e2e(
         str(RENDER_DIR / "g7_render_submit.c"),
         str(RENDER_DIR / "g7_render_trial.c"),
         str(AGX_DIR / "src/g7_agx_g15c_compat.c"),
+        str(AGX_DIR / "src/g7_agx_shared_job.c"),
         str(core / "agx_uat.c"),
         str(core / "agxw_boot_common.c"),
         str(core / "agxw_contract.c"),

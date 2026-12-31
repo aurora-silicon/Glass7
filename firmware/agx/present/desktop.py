@@ -13,6 +13,7 @@ HERE = Path(__file__).resolve().parent
 # Rebuilt twice with the public Mesa revision recorded by the compiler.
 # A receipt beside the header cannot on its own authenticate executable data.
 BUNDLE_SHA256 = "df8f91d0ef26444fa0f332198c21bed1f707fcabd046f1964244c7ec0cce803d"
+RENDER_BUNDLE_SHA256 = "a3aba01911e4ff51965ab5bc719f9027c39ec58eeef646bd359452615bd9b373"
 
 INERT_AGX_CAP = (
     "STATIC\n"
@@ -135,12 +136,15 @@ def detect_profile(overlay, text):
     agx.fail("need either the RAM bench console or the --live-status installed overlay")
 
 
-def patch_host(overlay, triangle=False):
+def patch_host(overlay, triangle=False, combined=False):
+    if combined and not triangle:
+        agx.fail("combined profile requires triangle=True")
     host = overlay / "AuroraCsmUefiHost.c"
     if host.is_symlink() or not host.is_file():
         agx.fail("missing AuroraCsmUefiHost.c in overlay")
     orig = host.read_text(encoding="utf-8")
     profile = detect_profile(overlay, orig)
+    has_present = (not triangle) or combined
     text = orig
     replace = agx.replace_exact
     text = replace(text, '#include "Glass7Disk.inc"\n',
@@ -149,9 +153,15 @@ def patch_host(overlay, triangle=False):
     if triangle:
         if profile != "trial-console":
             agx.fail("triangle submission requires the RAM trial console")
-        text = replace(text, '#define G7_AGX_MODE_ID 4u',
-                       '#define G7_NATIVE_TRIANGLES 1\n#define G7_AGX_MODE_ID 4u', "triangle profile")
-    else:
+        defines = (
+            '#define G7_NATIVE_TRIANGLES 1\n'
+            '#define G7_COMBINED_PRESENT_TRIANGLE 1\n'
+            '#define G7_AGX_MODE_ID 4u'
+            if combined else
+            '#define G7_NATIVE_TRIANGLES 1\n#define G7_AGX_MODE_ID 4u'
+        )
+        text = replace(text, '#define G7_AGX_MODE_ID 4u', defines, "triangle profile")
+    if has_present:
         text = replace(text, "STATIC void UefiPresentFb (",
                        '#include "g7_present.h"\n#include "G7PresentFrame.inc"\n\n'
                        'STATIC void UefiPresentFb (', "desktop presenter")
@@ -194,17 +204,20 @@ def patch_host(overlay, triangle=False):
         if re.search(rf"(?<!STATIC BOOLEAN )\b{func}\s*\(", text):
             agx.fail(f"upload safety check failed: live {func}() call remained")
     if (text.count("G7AgxSelfTest (H);") != 1 or
-            text.count("G7PresentFrame (Host, Pixels, W, H, Pitch)") != int(not triangle) or
+            text.count("G7PresentFrame (Host, Pixels, W, H, Pitch)") != int(has_present) or
             text.count("G7PresentService ();") != 1 or
             text.count("G7PresentAbort ();") != 1):
         agx.fail("safety check failed: unexpected desktop hook count")
+    if combined and ("#define G7_NATIVE_TRIANGLES 1" not in text or
+                     "#define G7_COMBINED_PRESENT_TRIANGLE 1" not in text):
+        agx.fail("safety check failed: missing combined feature defines")
     if not (text.index("MinGuardBase") <
             text.index("G7AgxSelfTest (H);") <
             text.index("ApTtbr0El1 = UefiBuildApDramOnlyTtbr0 (") <
             text.index("ExitReason = CsmMachineRun (M);")):
         agx.fail("unexpected desktop launch order")
     if not (text.index('#include "G7AgxHost.inc"') <
-            text.index('STATIC void UefiPresentFb (' if triangle else '#include "G7PresentFrame.inc"') <
+            text.index('#include "G7PresentFrame.inc"' if has_present else 'STATIC void UefiPresentFb (') <
             text.index("PollLegacyPower (")):
         agx.fail("unexpected desktop declaration order before PollLegacyPower")
     if not (text.index("STATIC void UefiPresentFb (") <
@@ -218,7 +231,7 @@ def patch_host(overlay, triangle=False):
             agx.fail("safety check failed: console or guest input leaked into --live-status")
 
     host.write_text(text, encoding="utf-8")
-    if profile == "trial-console" and not triangle:
+    if profile == "trial-console" and has_present:
         # Correlate the private bench stream with completed desktop copies.
         console = overlay / "Glass7Console.inc"
         hook = "      G7Rx = Args.Arg3;"
@@ -229,17 +242,35 @@ def patch_host(overlay, triangle=False):
     return profile
 
 
-def compose_desktop(source, output, glass, shaders, *, triangle=False):
+def compose_desktop(source, output, glass, shaders, render_shaders=None, *, triangle=False):
+    if render_shaders is not None and not triangle:
+        agx.fail("render shader directory requires triangle=True")
+    combined = bool(triangle and render_shaders is not None)
     overlay = output / "overlay"
     agx.verify_mu_export(source)
     agx.ensure_no_symlinks(overlay, "overlay")
     agx.ensure_no_symlinks(shaders, "shaders")
+    if combined:
+        agx.ensure_no_symlinks(render_shaders, "render_shaders")
     host = HERE.parent / "host"
     includes = [host / "G7AgxHost.inc"]
-    if triangle:
+    render_receipt = None
+    if combined:
+        receipt = verify_bundle(shaders)
+        render_receipt = agx.verify_shader_dir(render_shaders)
+        if agx.sha256_file(render_shaders / "g7_render_bundle.h") != RENDER_BUNDLE_SHA256:
+            agx.fail("unqualified triangle shader bundle")
+        subprocess.run(["git", "apply", host / "triangle.patch"], cwd=overlay, check=True)
+        includes.extend([
+            HERE / "g7_present.h",
+            HERE / "G7PresentFrame.inc",
+            HERE.parents[2] / "drivers/graphics/wddm/triangle.h",
+            host / "G7Triangle.inc",
+            host / "G7TriangleService.inc",
+        ])
+    elif triangle:
         receipt = agx.verify_shader_dir(shaders)
-        if agx.sha256_file(shaders / "g7_render_bundle.h") != (
-                "a3aba01911e4ff51965ab5bc719f9027c39ec58eeef646bd359452615bd9b373"):
+        if agx.sha256_file(shaders / "g7_render_bundle.h") != RENDER_BUNDLE_SHA256:
             agx.fail("unqualified triangle shader bundle")
         subprocess.run(["git", "apply", host / "triangle.patch"], cwd=overlay, check=True)
         includes.extend([HERE.parents[2] / "drivers/graphics/wddm/triangle.h",
@@ -247,15 +278,18 @@ def compose_desktop(source, output, glass, shaders, *, triangle=False):
     else:
         receipt = verify_bundle(shaders)
         includes.extend([HERE / "g7_present.h", HERE / "G7PresentFrame.inc"])
-    profile = patch_host(overlay, triangle)
+    profile = patch_host(overlay, triangle, combined=combined)
     agx.patch_inf(source / agx.CSM_REL / "AuroraCsm.inf", overlay / "AuroraCsm.inf")
-    if profile == "trial-console" and not triangle:
+    if profile == "trial-console" and ((not triangle) or combined):
         includes.append(HERE / "G7PresentBench.inc")
     for path in includes:
         shutil.copyfile(path, overlay / path.name)
+    lib_mode = "combined" if combined else ("triangle" if triangle else "present")
     with tempfile.TemporaryDirectory(dir=output) as tmp:
         lib, probe, inputs = agx.build_agx_library(
-            glass_root=glass.resolve(), mode="triangle" if triangle else "present", shader_dir=shaders,
+            glass_root=glass.resolve(), mode=lib_mode,
+            shader_dir=shaders,
+            render_shader_dir=render_shaders if combined else None,
             work_dir=Path(tmp), overlay_dir=overlay, tools=agx.resolve_tools())
     audit = dict(
         target="j516c",
@@ -269,6 +303,11 @@ def compose_desktop(source, output, glass, shaders, *, triangle=False):
         guest_gpu_caps=0,
         hardware_tested=False,
     )
-    if triangle:
+    if combined:
+        audit["combined"] = True
+        audit["desktop_present"] = True
+        audit["native_triangles"] = True
+        audit["render_shader"] = render_receipt
+    elif triangle:
         audit["native_triangles"] = True
     (output / "desktop.json").write_text(json.dumps(audit, indent=2) + "\n")

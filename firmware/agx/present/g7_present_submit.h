@@ -84,6 +84,8 @@ struct g7_present_submit_status {
     uint64_t last_elapsed_us;
 };
 
+struct g7_agx_shared_job;
+
 /* Open the single-shot native G15C compute presentation session on a running
  * J516c boot instance. Allocates all private DMA buffers in strict 16 KiB page
  * multiples through ops->allocate, maps them into a guarded 42/42 user UAT VM,
@@ -91,6 +93,14 @@ struct g7_present_submit_status {
  * job context. Returns 0 on success or a negative g7_present_submit_result. */
 int g7_present_open(struct agxw_g17_boot *boot,
                     const struct agxw_g17_job_ops *ops);
+
+/* Open or attach the native G15C compute presentation session onto a shared
+ * single-context G15C job coordinator (combined desktop + triangle profile).
+ * Uses its own isolated 42/42 user UAT VM switched safely via TTBAT replace +
+ * ASID TLBI so overlapping fixed shader VAs never collide with render. */
+int g7_present_open_shared(struct agxw_g17_boot *boot,
+                           const struct agxw_g17_job_ops *ops,
+                           struct g7_agx_shared_job *shared);
 
 /* Snapshot touched source rows into private GPU DMA, dispatch the G15C compute
  * shader synchronously, wait within bounded deadlines, and verify hardware
@@ -107,6 +117,11 @@ int g7_present_submit(const struct g7_present *params,
 void g7_present_close(void);
 
 void g7_present_submit_get_status(struct g7_present_submit_status *out);
+
+#ifdef G7P_HOST_TEST_RESET
+/* Host-only offline test harness helper; never compiled into UEFI builds. */
+void g7_present_submit_test_reset(void);
+#endif
 
 #if defined(__cplusplus)
 }

@@ -94,6 +94,8 @@ struct g7_render_submit_status {
     uint32_t cached_color;
 };
 
+struct g7_agx_shared_job;
+
 /* Legacy caller-allocated single-shot open helpers (modes 2, 3, 5). */
 int g7_render_submit_init(struct agxw_g17_boot *boot,
                           const struct agxw_g17_job_ops *ops,
@@ -106,6 +108,15 @@ int g7_render_submit_init_depth(struct agxw_g17_boot *boot,
                                 const struct g7_render_program_bundle *bundle,
                                 uint64_t depth_pa, void *depth_cpu);
 
+/* Caller-allocated single-shot open/attach onto a shared single-context G15C
+ * job coordinator (combined desktop + triangle profile). */
+int g7_render_submit_init_shared(struct agxw_g17_boot *boot,
+                                 const struct agxw_g17_job_ops *ops,
+                                 const struct g7_render_buffers *buffers,
+                                 const struct g7_render_program_bundle *bundle,
+                                 uint32_t flags,
+                                 struct g7_agx_shared_job *shared);
+
 /* Self-allocating single-shot open for live disposable hardware trials.
  * Allocates all private DMA spans via ops->allocate() and applies flags
  * (G7R_OPEN_DEPTH, G7R_OPEN_LIVE_TRIAL, G7R_OPEN_CACHED_COLOR). */
@@ -113,6 +124,12 @@ int g7_render_submit_open(struct agxw_g17_boot *boot,
                           const struct agxw_g17_job_ops *ops,
                           const struct g7_render_program_bundle *bundle,
                           uint32_t flags);
+
+int g7_render_submit_open_shared(struct agxw_g17_boot *boot,
+                                 const struct agxw_g17_job_ops *ops,
+                                 const struct g7_render_program_bundle *bundle,
+                                 uint32_t flags,
+                                 struct g7_agx_shared_job *shared);
 
 /* Idempotent teardown before parent g7_agx_stop(). Fails-stop any in-flight
  * work, retains firmware DMA/UAT mappings, blocks further submits, and leaves

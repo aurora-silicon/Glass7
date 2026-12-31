@@ -13,20 +13,26 @@
  *   3 = depth     (3-pass 128x128 Z32F ZLS occlusion + 49,152 color + Z readback)
  *   4 = desktop   (private compute surfaces, BSP-owned until teardown)
  *   5 = paired RAM-only Windows draws on the BSP, CPU scanout
+ *   6 = combined  (paired RAM-only desktop compute + native triangle on one
+ *                  shared single-context G15C job with isolated 42/42 UAT VMs)
  */
 #include "g7_agx_platform.h"
 #include <string.h>
 
 #ifndef G7_AGX_MODE
-#error "G7_AGX_MODE must be defined (1=boot-only, 2=render, 3=depth, 4=desktop, 5=triangle)"
+#error "G7_AGX_MODE must be defined (1=boot-only, 2=render, 3=depth, 4=desktop, 5=triangle, 6=combined)"
 #endif
 
-#if G7_AGX_MODE == 4
+#if G7_AGX_MODE == 6
+#include "g7_agx_shared_job.h"
+#endif
+
+#if G7_AGX_MODE == 4 || G7_AGX_MODE == 6
 #include "g7_present.h"
 #include "g7_present_submit.h"
 #endif
 
-#if G7_AGX_MODE == 2 || G7_AGX_MODE == 3 || G7_AGX_MODE == 5
+#if G7_AGX_MODE == 2 || G7_AGX_MODE == 3 || G7_AGX_MODE == 5 || G7_AGX_MODE == 6
 #include "g7_render_submit.h"
 #include "g7_render_bundle.h"
 #endif
@@ -42,7 +48,7 @@ extern int g7_agx_overlap(void *, uint64_t, uint64_t);
 extern uint64_t g7_agx_reserve(uint64_t, uint64_t);
 
 #define PAGE_BYTES   UINT64_C(0x4000)
-#if G7_AGX_MODE == 4
+#if G7_AGX_MODE == 4 || G7_AGX_MODE == 6
 #define READBACK_BYTES G7P_READBACK_BYTES
 static int readback_allocated;
 #else
@@ -59,6 +65,9 @@ static struct agxw_g17_boot_config config;
 static struct agxw_g17_boot_ops bops;
 #if G7_AGX_MODE >= 2
 static struct agxw_g17_job_ops jops;
+#endif
+#if G7_AGX_MODE == 6
+static struct g7_agx_shared_job g_shared_job;
 #endif
 static struct g7_agx_j516c_resources res;
 static struct {
@@ -152,13 +161,19 @@ static uint64_t retain(uint64_t n)
     return pa;
 }
 
-#if G7_AGX_MODE == 4 || G7_AGX_MODE == 5
+#if G7_AGX_MODE == 4 || G7_AGX_MODE == 5 || G7_AGX_MODE == 6
 int g7_agx_idle(void)
 {
-    // Only called between synchronous presents on the firmware BSP.
+    // Only called between synchronous presents/draws on the firmware BSP.
     // Drain firmware messages even when the desktop is completely static.
+#if G7_AGX_MODE == 6
+    return !pool.active || !gpu.running || pool.fault || gpu.faulted ||
+           gpu.powered_off || g7_agx_shared_job_idle(&g_shared_job) != 0 ||
+           pool.fault;
+#else
     return !pool.active || !gpu.running || pool.fault ||
            agxw_g15_boot_poll(&gpu) || agxw_g15_boot_halted(&gpu) || pool.fault;
+#endif
 }
 #endif
 
@@ -263,7 +278,7 @@ static int job_alloc(void *ctx, uint32_t purpose, uint64_t n, struct agxw_g17_jo
         if (n > HOST_BYTES - pool.cached_used) return -1;
         pa = pool.base + RETAIN_BYTES + READBACK_BYTES + pool.cached_used;
         pool.cached_used += n;
-#if G7_AGX_MODE == 4
+#if G7_AGX_MODE == 4 || G7_AGX_MODE == 6
     } else if (purpose == G7P_MEM_READBACK) {
         if (readback_allocated || n != READBACK_BYTES) return -1;
         pa = pool.base + RETAIN_BYTES;
@@ -285,7 +300,7 @@ static int physical_read(void *ctx, uint64_t pa, void *out, uint32_t n)
         (pa & (PAGE_BYTES - 1u)) + n > PAGE_BYTES)
         return -1;
     int allowed = n <= pool.used && pa - pool.base <= pool.used - n;
-#if G7_AGX_MODE == 4
+#if G7_AGX_MODE == 4 || G7_AGX_MODE == 6
     uint64_t rb = pool.base + RETAIN_BYTES;
     allowed |= readback_allocated && pa >= rb && pa - rb <= READBACK_BYTES - n;
 #endif
@@ -296,11 +311,23 @@ static int physical_read(void *ctx, uint64_t pa, void *out, uint32_t n)
 }
 #endif
 
+#if G7_AGX_MODE == 5 || G7_AGX_MODE == 6
+#include "g7_triangle.inc"
+#endif
+
 void g7_agx_stop(void)
 {
     if (!pool.active) return;
 #if G7_AGX_MODE == 4
     g7_present_close();
+#elif G7_AGX_MODE == 5
+    triangle_out = NULL;
+    g7_render_submit_close();
+#elif G7_AGX_MODE == 6
+    triangle_out = NULL;
+    g7_present_close();
+    g7_render_submit_close();
+    g7_agx_shared_job_close(&g_shared_job);
 #endif
     struct agxw_g17_gpu_off_result result = {0};
     pool.active = 0;
@@ -399,10 +426,6 @@ int g7_agx_start(const uint64_t *r)
     g7_agx_log("rtkit-running", gpu.trace.id_version, gpu.trace.total_cores, pool.used);
     return 0;
 }
-
-#if G7_AGX_MODE == 5
-#include "g7_triangle.inc"
-#endif
 
 int g7_agx_run_selftest(void)
 {
@@ -562,6 +585,178 @@ int g7_agx_run_selftest(void)
     g7_agx_log("render-pass", st.retirements, 128u * 128u * 2u, st.verified_pages);
     return 0;
 #endif
+#elif G7_AGX_MODE == 6
+    /* Combined RAM-only preflight:
+     *   1. Open VM_present on the shared single-context G15C job + Compute Pass 1 (209 px).
+     *   2. Attach isolated VM_render via agxw_g15_job_rebind_ex() + Peterson TTBAT
+     *      replace + ASID TLBI, then retire Render Pass 1 & 2 (32,768 px).
+     *   3. Round-trip back to VM_present via agxw_g15_job_handoff_fast() + TTBAT
+     *      replace + ASID TLBI with inverted RGB pixels (209 px) AND re-verify
+     *      all 16,384 pixels of render's color buffer to prove zero cross-VM
+     *      aliasing across overlapping 0x60_0000_0000 before Windows runs. */
+    static const uint32_t src1[] = {
+        0xaaff0000u, 0x5500ff00u, 0x000000ffu, 0xbadu,
+        0xffffffffu, 0x7f234567u, 0x00000000u, 0xbadu,
+    };
+    static const uint32_t src2[] = {
+        0xaa00ffffu, 0x55ff00ffu, 0x00ffff00u, 0xbadu,
+        0xff000000u, 0x7fdcba98u, 0x00ffffffu, 0xbadu,
+    };
+    const struct g7_present p = {3, 2, 4, 19, 11, 24, 2, 1, 0, 11};
+    uint32_t *pout = NULL;
+    struct g7_render_buffers b;
+    struct g7_render_submit_status st;
+    struct g7_agx_shared_job_status sst;
+
+    g7_agx_shared_job_init(&g_shared_job);
+    int rc = g7_present_open_shared(&gpu, &jops, &g_shared_job);
+    if (rc || pool.fault) {
+        g7_agx_log("compute-open-failed", (uint32_t)rc, pool.used, pool.fault);
+        return -1;
+    }
+
+    rc = g7_present_submit(&p, src1, &pout);
+    if (rc || !pout || pool.fault) {
+        g7_agx_log("compute-failed", (uint32_t)rc, pool.used, pool.fault);
+        return -2;
+    }
+    for (unsigned y = 0; y < 11u; y++) {
+        for (unsigned x = 0; x < 19u; x++) {
+            uint32_t rgb = src1[y * 2u / 11u * 4u + x * 3u / 19u];
+            uint32_t want = 0xc0000000u | (((rgb >> 16) & 255u) << 22) |
+                            (((rgb >> 8) & 255u) << 12) | ((rgb & 255u) << 2);
+            uint32_t got = pout[(1u + y) * 24u + 2u + x];
+            if (got != want) {
+                g7_agx_log("compute-pixel", y * 19u + x, got, want);
+                return -3;
+            }
+        }
+    }
+
+#define REGION6(name, size) do {                                        \
+        b.name##_pa = retain(size);                                     \
+        if (!b.name##_pa) {                                             \
+            g7_agx_log("render-alloc-failed", size, pool.used, 0);      \
+            return -4;                                                  \
+        }                                                               \
+        b.name##_cpu = PTR(b.name##_pa);                                \
+        memset(b.name##_cpu, 0, size);                                  \
+    } while (0)
+    REGION6(vdm, G7R_VDM_SIZE);
+    REGION6(data, G7R_DATA_SIZE);
+    REGION6(color, G7R_COLOR_SIZE);
+    REGION6(usc_helper, G7R_USC_HELPER_SIZE);
+    REGION6(usc_code, G7R_USC_CODE_SIZE);
+#undef REGION6
+
+    const uint32_t one = UINT32_C(0x3f800000), half = UINT32_C(0x3f000000);
+    const uint32_t lo = UINT32_C(0xbf400000), hi = UINT32_C(0x3f400000);
+    struct g7_render_vertex v[3] = {
+        {{lo, lo, half, one}, {one, 0, 0, one}},
+        {{hi, lo, half, one}, {one, 0, 0, one}},
+        {{0,  hi, half, one}, {one, 0, 0, one}},
+    };
+    const struct g7_render_draw d = {
+        .primitive = G7R_PRIM_TRIANGLES, .vertex_count = 3u, .instance_count = 1u,
+    };
+    struct g7_render_frame f = {
+        .width = 128u, .height = 128u, .stride_B = 512u,
+        .pixel_format = G7R_FMT_BGRA8_UNORM, .clear_rgba_bits = {0, 0, one, one},
+        .vertices = v, .vertex_count = 3u, .draws = &d, .draw_count = 1u,
+        .no_vertex_clustering = 1u,
+    };
+
+    g7_agx_log("render-open", pool.used, pool.ntables, 0);
+    rc = g7_render_submit_init_shared(&gpu, &jops, &b, &g7_render_compiled_bundle,
+                                      G7R_OPEN_LIVE_TRIAL, &g_shared_job);
+    g7_render_submit_get_status(&st);
+    g7_agx_log("render-init", (uint32_t)rc, st.verified_pages, (uint32_t)st.last_upstream_status);
+    if (rc || pool.fault || st.verified_pages != G7R_TOTAL_USER_PAGES) return -5;
+
+    volatile const uint32_t *out = b.color_cpu;
+    for (unsigned pass = 0; pass < 2u; pass++) {
+        uint32_t fg = pass ? UINT32_C(0xff0000ff) : UINT32_C(0xffff0000);
+        uint32_t bg = pass ? UINT32_C(0xffff0000) : UINT32_C(0xff0000ff);
+        if (pass) {
+            for (unsigned i = 0; i < 3u; i++) {
+                v[i].color_bits[0] = 0u;
+                v[i].color_bits[2] = one;
+            }
+            f.clear_rgba_bits[0] = one;
+            f.clear_rgba_bits[2] = 0u;
+        }
+        rc = g7_render_submit_frame(&f, pass + 1u);
+        g7_render_submit_get_status(&st);
+        g7_agx_log("render-retire", (uint32_t)rc, st.retirements, st.last_elapsed_us);
+        if (rc || st.faulted || pool.fault || st.retirements != pass + 1u) {
+            g7_agx_log("render-failed", (uint32_t)st.last_upstream_status, st.last_polls, pool.fault);
+            return -6;
+        }
+        barrier(NULL);
+        unsigned wrong = 0u;
+        for (int y = 0; y < 128; y++) {
+            for (int x = 0; x < 128; x++) {
+                int dx = 2 * x + 1 - 128;
+                if (dx < 0) dx = -dx;
+                int inside = y >= 16 && 2 * dx < 224 - (2 * y + 1);
+                wrong += out[y * 128 + x] != (inside ? fg : bg);
+            }
+        }
+        g7_agx_log("render-pixels", wrong, out[64 * 128 + 64], out[0]);
+        if (wrong) return -7;
+    }
+    g7_agx_log("render-pass", st.retirements, 128u * 128u * 2u, st.verified_pages);
+
+    pout = NULL;
+    rc = g7_present_submit(&p, src2, &pout);
+    if (rc || !pout || pool.fault) {
+        g7_agx_log("combined-compute-failed", (uint32_t)rc, pool.used, pool.fault);
+        return -8;
+    }
+    for (unsigned y = 0; y < 11u; y++) {
+        for (unsigned x = 0; x < 19u; x++) {
+            uint32_t rgb = src2[y * 2u / 11u * 4u + x * 3u / 19u];
+            uint32_t want = 0xc0000000u | (((rgb >> 16) & 255u) << 22) |
+                            (((rgb >> 8) & 255u) << 12) | ((rgb & 255u) << 2);
+            uint32_t got = pout[(1u + y) * 24u + 2u + x];
+            if (got != want) {
+                g7_agx_log("combined-compute-pixel", y * 19u + x, got, want);
+                return -9;
+            }
+        }
+    }
+
+    barrier(NULL);
+    {
+        unsigned iso_wrong = 0u;
+        for (int y = 0; y < 128; y++) {
+            for (int x = 0; x < 128; x++) {
+                int dx = 2 * x + 1 - 128;
+                if (dx < 0) dx = -dx;
+                int inside = y >= 16 && 2 * dx < 224 - (2 * y + 1);
+                iso_wrong += out[y * 128 + x] !=
+                             (inside ? UINT32_C(0xff0000ff) : UINT32_C(0xffff0000));
+            }
+        }
+        if (iso_wrong) {
+            g7_agx_log("combined-isolation", iso_wrong, out[64 * 128 + 64], out[0]);
+            return -10;
+        }
+    }
+
+    g7_agx_shared_job_get_status(&g_shared_job, &sst);
+    if (!sst.opened || sst.faulted || sst.closed || !sst.present_bound ||
+        !sst.render_bound || sst.rebind_count != 1u ||
+        sst.fast_handoff_count < 1u || sst.switches < 2u) {
+        g7_agx_log("combined-state-failed", sst.switches, sst.rebind_count,
+                   sst.fast_handoff_count);
+        return -11;
+    }
+
+    triangle_out = out;
+    g7_agx_log("compute-pass", 19u * 11u, pool.used, pool.cached_used);
+    g7_agx_log("combined-pass", sst.switches, sst.rebind_count, sst.fast_handoff_count);
+    return 0;
 #else
 #error "unsupported G7_AGX_MODE"
 #endif

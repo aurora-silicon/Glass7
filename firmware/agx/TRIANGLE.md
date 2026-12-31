@@ -1,9 +1,9 @@
 # Native Windows triangle trial on J516c
 
 This experiment uses the Apple vertex, tiler and fragment hardware. The
-regular Windows session and G15C desktop conversion remain separate. Only
+installed Windows session stays on its regular display driver. Only
 the paired RAM guest may request a draw. Windows never supplies shaders,
-GPU addresses, dimensions, counts or a destination pointer. The firmware
+GPU addresses, dimensions or a destination pointer. The firmware
 owns a fixed 128×128 offscreen target. The Windows driver expands a lossless
 two-color readback into the locked render target. The rest of the pipeline
 still uses the software implementation.
@@ -15,7 +15,7 @@ still uses the software implementation.
 * Reject out-of-range positions, unsupported states and nonopaque colors.
   Copy the bounded input under the device lock. No scheduler or firmware
   lock may be held while polling a GPU job. The BSP alone owns the queue.
-* Serialize escapes and check a nonzero, matching completion sequence.
+* Serialize MMIO accesses and check each caller and completion fence.
   Never read partially published results. A timeout cannot recycle a
   pending job. Failed or corrupt submissions disable the path.
 * Require a post-boot retirement and validated pixels for each requested
@@ -62,6 +62,22 @@ The signed test must also retire all eight draws from G7D3D in order.
 These exercise two colored quads, an offset triangle, a shader quad and
 a separate 9Ex triangle. Since the shader quad has uniform inputs, the
 CPU computes its color once per triangle. This does not qualify arbitrary
-Windows shader execution on the Apple GPU. The lab limits requests to
-64 draws per boot and rejects nonuniform colors, varying shader UVs,
-textures, blending, alpha tests, fog and partial channel writes.
+Windows shader execution on the Apple GPU. The lab limits each boot to 4,096 triangles and 192 submissions.
+It rejects nonuniform colors, varying shader UVs, textures, depth,
+stencil, blending, alpha tests, fog and partial channel writes.
+
+## Combined RAM profile
+
+Use the same public Glass path for both `--agx-present GLASS PRESENT`
+and `--agx-triangle GLASS RENDER` during preparation and pairing. Retain
+all other RAM safeguards. One firmware job owns compute and render queues.
+The BSP switches the isolated GPU address spaces only after retirement.
+This serializes access to the hardware while the guest can post more work.
+Presentation verifies the converted output and copies it to GOP. It still
+uses the CPU for that copy and for expanding the offscreen coverage.
+
+For the extended Windows workload, package with `--ps20 --queue-stress`.
+Add `--require-depth --require-linear --require-stress` to the replay
+commands. Add `--require-queue` for Metal and `--require-combined` for
+the board. This demands verified frames in the actual Windows mode as
+well as the ordered rendering receipts. Check live Aero separately.

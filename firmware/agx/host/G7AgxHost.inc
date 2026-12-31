@@ -148,6 +148,9 @@ static VOID G7AgxSelfTest (UEFI_CSM_HOST_CTX *H) {
       H->FbStride > 4096u || H->GopH > 2304u ||
       (UINTN)H->FbStride * H->GopH * 4u > H->Gop->Mode->FrameBufferSize ||
       G7Stop || !H->PowerSessionOpen || H->PowerReleased || H->PowerInvalidStreak ||
+#ifdef G7_COMBINED_PRESENT_TRIANGLE
+      H->Machine->Vga.G7TriangleState != 0u ||
+#endif
       EFI_ERROR (gBS->LocateProtocol (&gEfiCpuArchProtocolGuid, NULL, (VOID **)&G7AgxCpu)) ||
       !G7AgxCpu) {
     g7_agx_log ("desktop-refused", H ? H->GopW : 0, H ? H->GopH : 0, H ? H->FbStride : 0);
@@ -232,7 +235,11 @@ static VOID G7AgxSelfTest (UEFI_CSM_HOST_CTX *H) {
 #if G7_AGX_MODE_ID == 4
     if (rc == 0) {
       G7PresentHost = H;
-#ifdef G7_NATIVE_TRIANGLES
+#ifdef G7_COMBINED_PRESENT_TRIANGLE
+      g7_agx_log ("desktop-ready", H->GopW, H->GopH, H->FbStride);
+      H->Machine->Vga.G7TriangleState = G7_TRI_IDLE;
+      g7_agx_log ("triangle-ready", 128, 128, G7_TRI_MAX_DRAWS);
+#elif defined(G7_NATIVE_TRIANGLES)
       H->Machine->Vga.G7TriangleState = G7_TRI_IDLE;
       g7_agx_log ("triangle-ready", 128, 128, G7_TRI_MAX_DRAWS);
 #else

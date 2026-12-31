@@ -2,13 +2,18 @@
 # SPDX-License-Identifier: MIT
 """Fail-closed verifier for J516c disposable G7RAM1 native render trial receipts.
 
-Supports two live trial receipt profiles:
+Supports three live trial receipt profiles:
   - triangle (default): active Mode 5 (--agx-triangle) paired RAM trial logs
-    ([G7AGX] render-pass 2 8000 10A, [G7AGX] triangle-ready 80 80 40, paired
+    ([G7AGX] render-pass 2 8000 10A, [G7AGX] triangle-ready 80 80 40 or 1000, paired
     [G7AGX] tri-retired / tri-result events with consecutive sequences 1..N
     and retirements == seq + 2, plus optional D3D9/D3D9Ex exact mask checks).
   - trial: structured [G7RTRIAL] records emitted by g7_render_trial_execute()
     with monotonic generation/request correlation and wrong=0 verification.
+  - combined: opt-in RAM-only Mode 6 (--agx-present + --agx-triangle) logs
+    requiring BOTH G15C desktop compute presentation (compute-pass D1,
+    combined-pass with switches >= 2 / rebinds == 1 / fast_handoffs >= 1,
+    desktop-ready, [G7GPU] first frames=1, zero [G7GPU] abort/fallback-cpu)
+    AND native triangle draws on the shared single-context G15C job.
 
 Always requires a fresh 128 KiB G7RAM1 receipt distinct from --previous,
 clean DVFS + G7TIME counters via firmware/nvme/trial_timing.py, zero fault/
@@ -30,10 +35,23 @@ from nvme import trial_timing
 
 FAULT_RE = re.compile(
     rb"\[G7AGX\] (?:render-failed|depth-failed|tri-fault|tri-color|idle-fault|"
-    rb"boot-failed|g7r_timeout|g7r_core_timeout|g7r_fw_fault|g7r_unexpected_idle|"
+    rb"boot-failed|compute-open-failed|compute-failed|compute-pixel|"
+    rb"combined-compute-failed|combined-compute-pixel|combined-isolation|"
+    rb"combined-state-failed|"
+    rb"g7r_timeout|g7r_core_timeout|g7r_fw_fault|g7r_unexpected_idle|"
     rb"g7r_retire_proof|g7r_ttbat_drift|g7r_guard_mapped|g7r_uat_verify|"
-    rb"g7r_pbe_phys|g7r_vdm_term|g7r_vdm_root)\b",
+    rb"g7r_pbe_phys|g7r_vdm_term|g7r_vdm_root|"
+    rb"g7p_timeout|g7p_core_timeout|g7p_fw_fault|g7p_retire_proof|"
+    rb"g7p_ttbat_drift|g7p_guard_mapped|g7p_uat_verify|"
+    rb"g7s_open_state|g7s_open_ttbat|g7s_attach_busy|g7s_attach_drift|"
+    rb"g7s_rebind_fail|g7s_attach_replace|g7s_attach_verify|g7s_acq_state|"
+    rb"g7s_acq_not_idle|g7s_acq_drift|g7s_handoff_fast|g7s_replace_ctx|"
+    rb"g7s_replace_verify|g7s_idle_busy|g7s_idle_drift|g7s_idle_fault)\b",
     re.I,
+)
+
+COMBINED_PASS_RE = re.compile(
+    rb"\[G7AGX\] combined-pass ([0-9A-Fa-f]+) ([0-9A-Fa-f]+) ([0-9A-Fa-f]+)\r*\n"
 )
 
 TRI_EVENT_RE = re.compile(
@@ -69,7 +87,7 @@ def verify_receipt(
     min_trials: int = 1,
     require_d3d_pair: bool = False,
 ) -> dict:
-    if profile not in ("triangle", "trial"):
+    if profile not in ("triangle", "trial", "combined"):
         raise ValueError(f"unsupported profile: {profile!r}")
     if min_trials < 0:
         raise ValueError("--min-trials must be >= 0")
@@ -95,10 +113,41 @@ def verify_receipt(
 
     events: list[dict] = []
     last_event_end = -1
+    combined_info: dict | None = None
 
-    if profile == "triangle":
-        if not re.search(rb"\[G7AGX\] triangle-ready 80 80 40\r*\n", serial):
-            raise ValueError("missing [G7AGX] triangle-ready 80 80 40 advertisement")
+    if profile == "combined":
+        if not re.search(
+            rb"\[G7AGX\] mode 4 0 0\r*\n.*\[G7AGX\] compute-pass D1 "
+            rb".*\[G7AGX\] desktop-ready D80 8BA D80\r*\n"
+            rb".*\[G7AGX\] triangle-ready 80 80 (?:40|1000)\r*\n"
+            rb".*\[G7GPU\] first frames=1 ",
+            serial,
+            re.S,
+        ):
+            raise ValueError("missing combined G15C desktop+triangle startup qualification")
+        if re.search(rb"\[G7GPU\] (?:abort|fallback-cpu)\b", serial):
+            raise ValueError("desktop presentation aborted or fell back to CPU in combined trial")
+        cm = COMBINED_PASS_RE.search(serial)
+        if not cm:
+            raise ValueError("missing [G7AGX] combined-pass round-trip proof")
+        switches = int(cm.group(1), 16)
+        rebinds = int(cm.group(2), 16)
+        fast_handoffs = int(cm.group(3), 16)
+        if switches < 2 or rebinds != 1 or fast_handoffs < 1:
+            raise ValueError(
+                f"invalid combined-pass counters: switches={switches} "
+                f"rebinds={rebinds} fast_handoffs={fast_handoffs}"
+            )
+        combined_info = {
+            "preflight_switches": switches,
+            "preflight_rebinds": rebinds,
+            "preflight_fast_handoffs": fast_handoffs,
+            "desktop_present_live": True,
+        }
+
+    if profile in ("triangle", "combined"):
+        if not re.search(rb"\[G7AGX\] triangle-ready 80 80 (?:40|1000)\r*\n", serial):
+            raise ValueError("missing bounded 128x128 triangle-ready advertisement")
         matches = list(TRI_EVENT_RE.finditer(serial))
         if len(matches) % 2 != 0:
             raise ValueError("unpaired tri-retired / tri-result events in receipt")
@@ -198,7 +247,7 @@ def verify_receipt(
     ):
         raise ValueError("missing clean AP park -> [G7AGX] power-off 0 0 0 -> power close after draws")
 
-    return {
+    out = {
         "schema": "glass7.agx.render-trial-receipt.v1",
         "status": "ok",
         "profile": profile,
@@ -209,13 +258,16 @@ def verify_receipt(
         "draws": events,
         "gpu_shutdown": True,
     }
+    if combined_info is not None:
+        out["combined"] = combined_info
+    return out
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("receipt", type=Path, help="fresh 128 KiB G7RAM1 board receipt")
     ap.add_argument("--previous", required=True, type=Path, help="prior 128 KiB receipt")
-    ap.add_argument("--profile", choices=("triangle", "trial"), default="triangle")
+    ap.add_argument("--profile", choices=("triangle", "trial", "combined"), default="triangle")
     ap.add_argument("--min-trials", type=int, default=1)
     ap.add_argument("--require-d3d-pair", action="store_true")
     args = ap.parse_args()

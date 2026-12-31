@@ -10,6 +10,7 @@
 
 #include "g7_render_submit.h"
 #include "g7_depth.h"
+#include "g7_agx_shared_job.h"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -107,6 +108,7 @@ struct g7r_span_spec {
 
 struct g7r_submit_state {
     struct agxw_g17_job job;
+    struct g7_agx_shared_job *shared;
     struct agxw_kernel_uat_mapper user_vm;
     uint64_t scratch_pages[G7R_MAX_BATCH_PAGES];
     struct ntasi_agx_uat_path_snapshot scratch_journal[G7R_MAX_BATCH_PAGES];
@@ -162,6 +164,11 @@ void g7_render_submit_test_reset(void)
     memset(&g_rsub, 0, sizeof(g_rsub));
 }
 #endif
+
+static struct agxw_g17_job *rsub_job(void)
+{
+    return g_rsub.shared != NULL ? &g_rsub.shared->job : &g_rsub.job;
+}
 
 static int rsub_fail(int err, int32_t upstream)
 {
@@ -325,7 +332,8 @@ static int boot_live(const struct agxw_g17_boot *boot)
 }
 
 static int validate_boot_and_ops(const struct agxw_g17_boot *boot,
-                                 const struct agxw_g17_job_ops *ops)
+                                 const struct agxw_g17_job_ops *ops,
+                                 struct g7_agx_shared_job *shared)
 {
     const struct agxw_kernel_uat_ops *uops;
 
@@ -365,6 +373,28 @@ static int validate_boot_and_ops(const struct agxw_g17_boot *boot,
         uops->write64 == NULL || uops->sync_tlbi == NULL ||
         uops->resolve_page == NULL)
         return G7R_SUBMIT_ERR_STATE;
+    if (shared != NULL) {
+        if (boot->ops.tlbi_asid == NULL)
+            return G7R_SUBMIT_ERR_STATE;
+        if (shared->faulted)
+            return G7R_SUBMIT_ERR_FAULT;
+        if (shared->closed || shared->vms[1].bound)
+            return G7R_SUBMIT_ERR_STATE;
+        if (shared->busy)
+            return G7R_SUBMIT_ERR_BUSY;
+        if (!shared->opened) {
+            if (boot->job_contexts != 0u)
+                return G7R_SUBMIT_ERR_BUSY;
+        } else {
+            if (shared->boot != boot ||
+                shared->context < G7R_CTX_MIN || shared->context > G7R_CTX_MAX ||
+                boot->job_contexts != (UINT64_C(1) << shared->context))
+                return G7R_SUBMIT_ERR_STATE;
+            if (!agxw_g15_job_handoff_ready(&shared->job))
+                return G7R_SUBMIT_ERR_BUSY;
+        }
+        return G7R_SUBMIT_OK;
+    }
     if (boot->job_contexts != 0u)
         return G7R_SUBMIT_ERR_BUSY;
     return G7R_SUBMIT_OK;
@@ -648,6 +678,7 @@ static int verify_span_pages(const struct g7r_span_spec *sp,
 static int verify_phys_exact(uint64_t va, const uint8_t *expected,
                              uint32_t bytes, const char *err_tag)
 {
+    struct agxw_g17_job *job = rsub_job();
     uint8_t readback[48];
     uint64_t page_va;
     uint64_t page_off;
@@ -671,8 +702,8 @@ static int verify_phys_exact(uint64_t va, const uint8_t *expected,
     }
 
     memset(readback, 0, sizeof(readback));
-    st = g_rsub.job.ops.read_physical(g_rsub.job.ops.context,
-                                      page_pa + page_off, readback, bytes);
+    st = job->ops.read_physical(job->ops.context,
+                                page_pa + page_off, readback, bytes);
     if (st != 0) {
         G7R_ERR_LOG(err_tag, page_pa + page_off, (uint64_t)bytes, (uint64_t)(uint32_t)st);
         return rsub_fail(G7R_SUBMIT_ERR_READ_PHYS, st);
@@ -689,6 +720,7 @@ static int verify_phys_exact(uint64_t va, const uint8_t *expected,
 static int verify_vdm_stream_phys(const void *payload, uint32_t payload_bytes,
                                   uint32_t known_vdm_bytes)
 {
+    struct agxw_g17_job *job = rsub_job();
     uint64_t vdm_va;
     uint64_t page_va;
     uint64_t page_off;
@@ -713,8 +745,8 @@ static int verify_vdm_stream_phys(const void *payload, uint32_t payload_bytes,
     if (ust != AGXW_KERNEL_UAT_OK)
         return rsub_fail(G7R_SUBMIT_ERR_INVALID_CMD, ust);
 
-    if (g_rsub.job.ops.read_physical(g_rsub.job.ops.context,
-                                     page_pa + page_off, head, 4u) != 0)
+    if (job->ops.read_physical(job->ops.context,
+                               page_pa + page_off, head, 4u) != 0)
         return rsub_fail(G7R_SUBMIT_ERR_READ_PHYS, 0);
 
     if (ld_le32(head) != G7R_VDM_BARRIER_G15C) {
@@ -778,13 +810,18 @@ static int terminal_fault(const char *tag_name, int err, int32_t upstream,
                           int capture_snapshot, uint64_t elapsed_us,
                           uint32_t polls)
 {
-    if (capture_snapshot && g_rsub.boot != NULL && g_rsub.boot->g15 != NULL &&
-        !g_rsub.boot->powered_off) {
-        agxw_g15_boot_clear_fault_capture(g_rsub.boot);
-        agxw_g15_boot_capture_fault_snapshot(g_rsub.boot);
+    if (g_rsub.shared != NULL) {
+        g7_agx_shared_job_fault(g_rsub.shared, upstream, job_stop_status,
+                                detail, capture_snapshot);
+    } else {
+        if (capture_snapshot && g_rsub.boot != NULL && g_rsub.boot->g15 != NULL &&
+            !g_rsub.boot->powered_off) {
+            agxw_g15_boot_clear_fault_capture(g_rsub.boot);
+            agxw_g15_boot_capture_fault_snapshot(g_rsub.boot);
+        }
+        if (g_rsub.job.published && !g_rsub.job.faulted)
+            agxw_g15_job_fail_stop(&g_rsub.job, job_stop_status, detail);
     }
-    if (g_rsub.job.published && !g_rsub.job.faulted)
-        agxw_g15_job_fail_stop(&g_rsub.job, job_stop_status, detail);
     log_render_fault(tag_name, upstream != 0 ? upstream : err,
                      (uint32_t)(detail & UINT64_C(0xffffffff)),
                      elapsed_us, polls);
@@ -861,12 +898,15 @@ static int render_submit_init_common(struct agxw_g17_boot *boot,
                                      const struct g7_render_buffers *buffers,
                                      const struct g7_render_program_bundle *bundle,
                                      uint32_t flags,
-                                     uint64_t depth_pa, void *depth_cpu)
+                                     uint64_t depth_pa, void *depth_cpu,
+                                     struct g7_agx_shared_job *shared)
 {
     struct g7r_span_spec spans[G7R_DEPTH_SPANS];
+    struct g7_agx_shared_span shared_spans[G7R_DEPTH_SPANS + 2u];
     struct ntasi_agx_uat_prot prot_rw;
     struct ntasi_agx_uat_prot prot_ux;
     struct agxw_g17_job_vm job_vm;
+    struct agxw_g17_job *job;
     struct g7_render_frame init_frame;
     uint64_t ttbat_check[2] = {0u, 0u};
     uint8_t vs_unif_want[8];
@@ -882,6 +922,7 @@ static int render_submit_init_common(struct agxw_g17_boot *boot,
     uint8_t root0_from_uat = 0u;
     uint8_t root1_from_uat = 0u;
     uint32_t i;
+    int attach_existing;
     int st;
     int32_t ust;
 
@@ -894,7 +935,7 @@ static int render_submit_init_common(struct agxw_g17_boot *boot,
     if (depth_mode && (depth_pa == 0u || depth_cpu == NULL))
         return rsub_fail(G7R_SUBMIT_ERR_ARGUMENT, 0);
 
-    st = validate_boot_and_ops(boot, ops);
+    st = validate_boot_and_ops(boot, ops, shared);
     if (st != G7R_SUBMIT_OK)
         return rsub_fail(st, 0);
 
@@ -920,9 +961,26 @@ static int render_submit_init_common(struct agxw_g17_boot *boot,
     if (st != G7R_SUBMIT_OK)
         return rsub_fail(st, 0);
 
-    st = select_context(boot, &ctx);
-    if (st != G7R_SUBMIT_OK)
-        return rsub_fail(st, 0);
+    if (shared != NULL) {
+        for (i = 0u; i < span_count; ++i) {
+            shared_spans[i].pa = spans[i].pa;
+            shared_spans[i].cpu = (uintptr_t)spans[i].cpu;
+            shared_spans[i].size = spans[i].size;
+            shared_spans[i].role = G7_AGX_SHARED_ROLE_RENDER;
+            shared_spans[i].pad = 0u;
+        }
+        if (g7_agx_shared_job_check_disjoint(shared, shared_spans, span_count) != G7_AGX_SHARED_OK)
+            return rsub_fail(G7R_SUBMIT_ERR_ARGUMENT, 0);
+    }
+
+    attach_existing = (shared != NULL && shared->opened) ? 1 : 0;
+    if (attach_existing) {
+        ctx = shared->context;
+    } else {
+        st = select_context(boot, &ctx);
+        if (st != G7R_SUBMIT_OK)
+            return rsub_fail(st, 0);
+    }
 
     if (ntasi_agx_uat_user_protection(true, true, &prot_rw) != NTASI_AGX_UAT_OK ||
         ntasi_agx_uat_user_protection(true, false, &prot_ux) != NTASI_AGX_UAT_OK)
@@ -937,6 +995,7 @@ static int render_submit_init_common(struct agxw_g17_boot *boot,
     memset(&g_rsub, 0, sizeof(g_rsub));
     g_rsub.attempted = 1u;
     g_rsub.boot = boot;
+    g_rsub.shared = shared;
     g_rsub.context = ctx;
     g_rsub.bufs = *buffers;
     g_rsub.live_trial = (uint8_t)live_trial;
@@ -951,6 +1010,7 @@ static int render_submit_init_common(struct agxw_g17_boot *boot,
     g_rsub.cached_startup_ticks = us_to_ticks(boot, G7R_SUBMIT_LIVE_STARTUP_TIMEOUT_US);
     g_rsub.cached_normal_ticks = us_to_ticks(boot, G7R_SUBMIT_LIVE_NORMAL_TIMEOUT_US);
     g_rsub.meta = bundle->meta;
+    job = rsub_job();
 
     st = g7_render_install_program(bundle, buffers->vdm_cpu, buffers->data_cpu,
                                    buffers->usc_helper_cpu, buffers->usc_code_cpu);
@@ -996,6 +1056,20 @@ static int render_submit_init_common(struct agxw_g17_boot *boot,
         }
     }
     g_rsub.roots_from_uat_ops = (root0_from_uat && root1_from_uat) ? 1u : 0u;
+
+    if (shared != NULL) {
+        shared_spans[span_count + 0u] = (struct g7_agx_shared_span){
+            g_rsub.ttb0_root.physical_address, 0u, G7R_PAGE_SIZE,
+            G7_AGX_SHARED_ROLE_RENDER, 0u};
+        shared_spans[span_count + 1u] = (struct g7_agx_shared_span){
+            g_rsub.ttb1_root.physical_address, 0u, G7R_PAGE_SIZE,
+            G7_AGX_SHARED_ROLE_RENDER, 0u};
+        if (g7_agx_shared_job_check_disjoint(shared, shared_spans,
+                                             span_count + 2u) != G7_AGX_SHARED_OK) {
+            g_rsub.faulted = 1u;
+            return rsub_fail(G7R_SUBMIT_ERR_ALLOC, 0);
+        }
+    }
 
     agxw_kernel_uat_init(&g_rsub.user_vm, &boot->config.uat_ops);
     ust = agxw_kernel_uat_configure_geometry(&g_rsub.user_vm,
@@ -1047,44 +1121,86 @@ static int render_submit_init_common(struct agxw_g17_boot *boot,
     g_rsub.ttb1 = ntasi_agx_uat_ttbr_encode(g_rsub.ttb1_root.physical_address,
                                             (uint16_t)ctx);
 
-    st = agxw_g15_boot_publish_context(boot, ctx, g_rsub.ttb0, g_rsub.ttb1);
-    if (st != 0) {
-        G7R_ERR_LOG("g7r_publish_ctx", ctx, g_rsub.ttb0, (uint64_t)(uint32_t)st);
-        g_rsub.faulted = 1u;
-        return rsub_fail(G7R_SUBMIT_ERR_PUBLISH, st);
-    }
-
-    if (agxw_g17_boot_read_context(boot, ctx, ttbat_check) != 0 ||
-        ttbat_check[0] != g_rsub.ttb0 || ttbat_check[1] != g_rsub.ttb1) {
-        G7R_ERR_LOG("g7r_ttbat_readback", ctx, ttbat_check[0], ttbat_check[1]);
-        g_rsub.faulted = 1u;
-        return rsub_fail(G7R_SUBMIT_ERR_PUBLISH, -1);
-    }
-
-    memset(&job_vm, 0, sizeof(job_vm));
-    job_vm.context = ctx;
-    job_vm.ttb0 = g_rsub.ttb0;
-    job_vm.ttb1 = g_rsub.ttb1;
-    job_vm.mapper = &g_rsub.user_vm;
-
     clean_all_open_buffers(boot);
 
-    st = agxw_g15_job_open(&g_rsub.job, boot, ops, NULL, &job_vm,
-                           g_rsub.cmd_scratch, G7R_RENDER_CMD_BYTES);
-    if (st != 0) {
-        G7R_ERR_LOG("g7r_job_open", (uint64_t)(uint32_t)st,
-                    (uint64_t)g_rsub.job.trace.stage, g_rsub.job.trace.detail);
-        if (g_rsub.job.published && !g_rsub.job.faulted)
-            agxw_g15_job_fail_stop(&g_rsub.job, st, g_rsub.job.trace.detail);
-        g_rsub.faulted = 1u;
-        return rsub_fail(G7R_SUBMIT_ERR_JOB_OPEN, st);
-    }
+    if (!attach_existing) {
+        st = agxw_g15_boot_publish_context(boot, ctx, g_rsub.ttb0, g_rsub.ttb1);
+        if (st != 0) {
+            G7R_ERR_LOG("g7r_publish_ctx", ctx, g_rsub.ttb0, (uint64_t)(uint32_t)st);
+            g_rsub.faulted = 1u;
+            return rsub_fail(G7R_SUBMIT_ERR_PUBLISH, st);
+        }
 
-    if (!g_rsub.job.published || g_rsub.job.faulted || !g_rsub.job.graphics_ready ||
-        !agxw_g15_job_retirement_proven(&g_rsub.job)) {
-        return terminal_fault("g7r_open_state", G7R_SUBMIT_ERR_JOB_OPEN,
-                              AGXW_G17_JOB_ERR_STATE, AGXW_G17_JOB_ERR_STATE,
-                              ctx, 0, 0u, 0u);
+        if (agxw_g17_boot_read_context(boot, ctx, ttbat_check) != 0 ||
+            ttbat_check[0] != g_rsub.ttb0 || ttbat_check[1] != g_rsub.ttb1) {
+            G7R_ERR_LOG("g7r_ttbat_readback", ctx, ttbat_check[0], ttbat_check[1]);
+            g_rsub.faulted = 1u;
+            return rsub_fail(G7R_SUBMIT_ERR_PUBLISH, -1);
+        }
+
+        memset(&job_vm, 0, sizeof(job_vm));
+        job_vm.context = ctx;
+        job_vm.ttb0 = g_rsub.ttb0;
+        job_vm.ttb1 = g_rsub.ttb1;
+        job_vm.mapper = &g_rsub.user_vm;
+
+        st = agxw_g15_job_open(job, boot, ops, NULL, &job_vm,
+                               g_rsub.cmd_scratch, G7R_RENDER_CMD_BYTES);
+        if (st != 0) {
+            G7R_ERR_LOG("g7r_job_open", (uint64_t)(uint32_t)st,
+                        (uint64_t)job->trace.stage, job->trace.detail);
+            if (shared != NULL) {
+                g7_agx_shared_job_fault(shared, st, st, job->trace.detail, 0);
+            } else if (job->published && !job->faulted) {
+                agxw_g15_job_fail_stop(job, st, job->trace.detail);
+            }
+            g_rsub.faulted = 1u;
+            return rsub_fail(G7R_SUBMIT_ERR_JOB_OPEN, st);
+        }
+
+        if (!job->published || job->faulted || !job->graphics_ready ||
+            (shared != NULL && (!job->common_ready || !job->compute_owner ||
+                                !job->compute_installed)) ||
+            !agxw_g15_job_retirement_proven(job)) {
+            return terminal_fault("g7r_open_state", G7R_SUBMIT_ERR_JOB_OPEN,
+                                  AGXW_G17_JOB_ERR_STATE, AGXW_G17_JOB_ERR_STATE,
+                                  ctx, 0, 0u, 0u);
+        }
+
+        if (shared != NULL) {
+            int rst = g7_agx_shared_job_register_open(shared, boot,
+                                                      G7_AGX_SHARED_ROLE_RENDER,
+                                                      ctx, &g_rsub.user_vm,
+                                                      g_rsub.ttb0, g_rsub.ttb1,
+                                                      shared_spans, span_count + 2u);
+            if (rst != G7_AGX_SHARED_OK) {
+                g_rsub.faulted = 1u;
+                return rsub_fail(G7R_SUBMIT_ERR_JOB_OPEN, rst);
+            }
+        }
+    } else {
+        int ast = g7_agx_shared_job_attach_vm(shared, boot,
+                                              G7_AGX_SHARED_ROLE_RENDER,
+                                              &g_rsub.user_vm,
+                                              g_rsub.ttb0, g_rsub.ttb1,
+                                              shared_spans, span_count + 2u);
+        if (ast != G7_AGX_SHARED_OK) {
+            g_rsub.faulted = 1u;
+            return rsub_fail(ast == G7_AGX_SHARED_ERR_PUBLISH
+                                 ? G7R_SUBMIT_ERR_PUBLISH
+                                 : G7R_SUBMIT_ERR_JOB_OPEN,
+                             shared->last_upstream_status != 0
+                                 ? shared->last_upstream_status
+                                 : ast);
+        }
+
+        st = agxw_g15_job_check_render_vm(job, &g_rsub.user_vm,
+                                          g_rsub.cmd_scratch, G7R_RENDER_CMD_BYTES);
+        if (st != 0) {
+            return terminal_fault("g7r_attach_chk", G7R_SUBMIT_ERR_INVALID_CMD, st,
+                                  AGXW_G17_JOB_ERR_TRANSLATE,
+                                  job->refusal.detail.range_address, 0, 0u, 0u);
+        }
     }
 
     for (i = 0u; i < span_count; ++i) {
@@ -1143,7 +1259,7 @@ int g7_render_submit_init(struct agxw_g17_boot *boot,
                           const struct g7_render_buffers *buffers,
                           const struct g7_render_program_bundle *bundle)
 {
-    return render_submit_init_common(boot, ops, buffers, bundle, 0u, 0u, NULL);
+    return render_submit_init_common(boot, ops, buffers, bundle, 0u, 0u, NULL, NULL);
 }
 
 int g7_render_submit_init_depth(struct agxw_g17_boot *boot,
@@ -1153,13 +1269,26 @@ int g7_render_submit_init_depth(struct agxw_g17_boot *boot,
                                 uint64_t depth_pa, void *depth_cpu)
 {
     return render_submit_init_common(boot, ops, buffers, bundle,
-                                     G7R_OPEN_DEPTH, depth_pa, depth_cpu);
+                                     G7R_OPEN_DEPTH, depth_pa, depth_cpu, NULL);
 }
 
-int g7_render_submit_open(struct agxw_g17_boot *boot,
-                          const struct agxw_g17_job_ops *ops,
-                          const struct g7_render_program_bundle *bundle,
-                          uint32_t flags)
+int g7_render_submit_init_shared(struct agxw_g17_boot *boot,
+                                 const struct agxw_g17_job_ops *ops,
+                                 const struct g7_render_buffers *buffers,
+                                 const struct g7_render_program_bundle *bundle,
+                                 uint32_t flags,
+                                 struct g7_agx_shared_job *shared)
+{
+    if (shared == NULL || (flags & G7R_OPEN_DEPTH) != 0u)
+        return rsub_fail(G7R_SUBMIT_ERR_ARGUMENT, 0);
+    return render_submit_init_common(boot, ops, buffers, bundle, flags, 0u, NULL, shared);
+}
+
+static int render_submit_open_common(struct agxw_g17_boot *boot,
+                                     const struct agxw_g17_job_ops *ops,
+                                     const struct g7_render_program_bundle *bundle,
+                                     uint32_t flags,
+                                     struct g7_agx_shared_job *shared)
 {
     struct g7_render_buffers bufs;
     uint64_t depth_pa = 0u;
@@ -1174,7 +1303,7 @@ int g7_render_submit_open(struct agxw_g17_boot *boot,
     if (bundle == NULL)
         return rsub_fail(G7R_SUBMIT_ERR_ARGUMENT, 0);
 
-    st = validate_boot_and_ops(boot, ops);
+    st = validate_boot_and_ops(boot, ops, shared);
     if (st != G7R_SUBMIT_OK)
         return rsub_fail(st, 0);
     if (g7_render_validate_bundle(bundle) != G7R_ENCODE_OK)
@@ -1217,7 +1346,7 @@ int g7_render_submit_open(struct agxw_g17_boot *boot,
     }
 
     st = render_submit_init_common(boot, ops, &bufs, bundle,
-                                   flags, depth_pa, depth_cpu);
+                                   flags, depth_pa, depth_cpu, shared);
     if (st != G7R_SUBMIT_OK) {
         g_rsub.attempted = 1u;
         g_rsub.faulted = 1u;
@@ -1225,12 +1354,40 @@ int g7_render_submit_open(struct agxw_g17_boot *boot,
     return st;
 }
 
+int g7_render_submit_open(struct agxw_g17_boot *boot,
+                          const struct agxw_g17_job_ops *ops,
+                          const struct g7_render_program_bundle *bundle,
+                          uint32_t flags)
+{
+    return render_submit_open_common(boot, ops, bundle, flags, NULL);
+}
+
+int g7_render_submit_open_shared(struct agxw_g17_boot *boot,
+                                 const struct agxw_g17_job_ops *ops,
+                                 const struct g7_render_program_bundle *bundle,
+                                 uint32_t flags,
+                                 struct g7_agx_shared_job *shared)
+{
+    if (shared == NULL)
+        return rsub_fail(G7R_SUBMIT_ERR_ARGUMENT, 0);
+    return render_submit_open_common(boot, ops, bundle, flags, shared);
+}
+
 void g7_render_submit_close(void)
 {
     if (!g_rsub.initialized && g_rsub.closed)
         return;
 
-    if (g_rsub.initialized && !g_rsub.faulted && g_rsub.job.published) {
+    if (g_rsub.shared != NULL) {
+        if (g_rsub.initialized && !g_rsub.faulted &&
+            g_rsub.shared->opened && !g_rsub.shared->faulted &&
+            g_rsub.shared->busy &&
+            g_rsub.shared->active_role == G7_AGX_SHARED_ROLE_RENDER) {
+            g7_agx_shared_job_fault(g_rsub.shared, AGXW_G17_JOB_ERR_STATE,
+                                    AGXW_G17_JOB_ERR_STATE, (uint64_t)g_rsub.last_tag, 0);
+            g_rsub.faulted = 1u;
+        }
+    } else if (g_rsub.initialized && !g_rsub.faulted && g_rsub.job.published) {
         if (g_rsub.job.inflight_generation != 0u ||
             g_rsub.job.inflight_count != 0u ||
             !agxw_g15_job_retirement_proven(&g_rsub.job)) {
@@ -1247,18 +1404,33 @@ void g7_render_submit_close(void)
 int g7_render_submit_idle(void)
 {
     struct agxw_g17_boot *boot = g_rsub.boot;
+    struct agxw_g17_job *job = rsub_job();
+
+    if (g_rsub.shared != NULL) {
+        int st;
+        if (!g_rsub.initialized || g_rsub.closed || g_rsub.faulted)
+            return G7R_SUBMIT_ERR_STATE;
+        st = g7_agx_shared_job_idle(g_rsub.shared);
+        if (st == G7_AGX_SHARED_OK)
+            return G7R_SUBMIT_OK;
+        if (g_rsub.shared->faulted) {
+            g_rsub.faulted = 1u;
+            return rsub_fail(G7R_SUBMIT_ERR_FAULT, g_rsub.shared->last_upstream_status);
+        }
+        return st == G7_AGX_SHARED_ERR_BUSY ? G7R_SUBMIT_ERR_BUSY : G7R_SUBMIT_ERR_STATE;
+    }
 
     if (!g_rsub.initialized || g_rsub.closed || g_rsub.faulted ||
-        !boot_live(boot) || !g_rsub.job.published || g_rsub.job.faulted)
+        !boot_live(boot) || !job->published || job->faulted)
         return G7R_SUBMIT_ERR_STATE;
 
-    if (g_rsub.job.inflight_generation != 0u ||
-        g_rsub.job.inflight_count != 0u ||
-        !agxw_g15_job_retirement_proven(&g_rsub.job))
+    if (job->inflight_generation != 0u ||
+        job->inflight_count != 0u ||
+        !agxw_g15_job_retirement_proven(job))
         return G7R_SUBMIT_ERR_BUSY;
 
     if (agxw_g15_boot_poll(boot) != 0 || agxw_g15_boot_halted(boot) != 0 ||
-        boot->faulted || g_rsub.job.faulted) {
+        boot->faulted || job->faulted) {
         return terminal_fault("g7r_idle_fault", G7R_SUBMIT_ERR_FAULT,
                               AGXW_G17_JOB_ERR_FIRMWARE,
                               AGXW_G17_JOB_ERR_FIRMWARE,
@@ -1270,17 +1442,21 @@ int g7_render_submit_idle(void)
 
 int g7_render_submit_set_cluster_mode(uint32_t mode)
 {
+    struct agxw_g17_job *job = rsub_job();
+
     if (!g_rsub.initialized || g_rsub.closed || g_rsub.faulted ||
+        (g_rsub.shared != NULL && (g_rsub.shared->faulted || g_rsub.shared->closed)) ||
         !boot_live(g_rsub.boot))
         return rsub_fail(G7R_SUBMIT_ERR_STATE, 0);
     if (mode > 1u)
         return rsub_fail(G7R_SUBMIT_ERR_ARGUMENT, 0);
-    if (g_rsub.job.inflight_generation != 0u ||
-        g_rsub.job.inflight_count != 0u ||
-        !agxw_g15_job_retirement_proven(&g_rsub.job))
+    if ((g_rsub.shared != NULL && g_rsub.shared->busy) ||
+        job->inflight_generation != 0u ||
+        job->inflight_count != 0u ||
+        !agxw_g15_job_retirement_proven(job))
         return rsub_fail(G7R_SUBMIT_ERR_BUSY, 0);
 
-    agxw_g15_job_set_cluster_ta_mode(&g_rsub.job, mode);
+    agxw_g15_job_set_cluster_ta_mode(job, mode);
     g_rsub.cluster_ta_mode = mode;
     return G7R_SUBMIT_OK;
 }
@@ -1292,6 +1468,7 @@ static int render_submit_command_internal(const void *payload,
                                           uint64_t color_invalidate_bytes)
 {
     struct agxw_g17_boot *boot = g_rsub.boot;
+    struct agxw_g17_job *job = rsub_job();
     uint64_t ttbat_cur[2] = {0u, 0u};
     uint64_t start_ticks;
     uint64_t budget_ticks = 0u;
@@ -1301,50 +1478,72 @@ static int render_submit_command_internal(const void *payload,
     uint32_t polls = 0u;
     int st;
 
-    if (g_rsub.faulted)
+    if (g_rsub.faulted || (g_rsub.shared != NULL && g_rsub.shared->faulted)) {
+        g_rsub.faulted = 1u;
         return rsub_fail(G7R_SUBMIT_ERR_FAULT, 0);
-    if (!g_rsub.initialized || g_rsub.closed || !boot_live(boot) ||
-        !g_rsub.job.published || g_rsub.job.faulted) {
+    }
+    if (!g_rsub.initialized || g_rsub.closed ||
+        (g_rsub.shared != NULL && g_rsub.shared->closed) ||
+        !boot_live(boot) || !job->published || job->faulted) {
         G7R_ERR_LOG("g7r_submit_state", g_rsub.initialized, g_rsub.faulted,
                     boot != NULL ? (uint64_t)boot->faulted : 0u);
         return rsub_fail(G7R_SUBMIT_ERR_STATE, 0);
     }
     if (payload == NULL || payload_bytes < 240u)
         return rsub_fail(G7R_SUBMIT_ERR_INVALID_CMD, 0);
-    if (g_rsub.job.inflight_generation != 0u ||
-        g_rsub.job.inflight_count != 0u ||
-        !agxw_g15_job_retirement_proven(&g_rsub.job))
-        return rsub_fail(G7R_SUBMIT_ERR_BUSY, 0);
 
-    if (agxw_g17_boot_read_context(boot, g_rsub.context, ttbat_cur) != 0 ||
-        ttbat_cur[0] != g_rsub.ttb0 || ttbat_cur[1] != g_rsub.ttb1) {
-        return terminal_fault("g7r_ttbat_drift", G7R_SUBMIT_ERR_FAULT,
-                              AGXW_G17_JOB_ERR_STATE, AGXW_G17_JOB_ERR_STATE,
-                              ttbat_cur[0], 0, 0u, 0u);
+    if (g_rsub.shared != NULL) {
+        int ast = g7_agx_shared_job_acquire(g_rsub.shared, G7_AGX_SHARED_ROLE_RENDER);
+        if (ast == G7_AGX_SHARED_ERR_BUSY)
+            return rsub_fail(G7R_SUBMIT_ERR_BUSY, 0);
+        if (ast != G7_AGX_SHARED_OK) {
+            if (g_rsub.shared->faulted) {
+                g_rsub.faulted = 1u;
+                return rsub_fail(G7R_SUBMIT_ERR_FAULT,
+                                 g_rsub.shared->last_upstream_status);
+            }
+            return rsub_fail(G7R_SUBMIT_ERR_STATE,
+                             g_rsub.shared->last_upstream_status);
+        }
+    } else {
+        if (job->inflight_generation != 0u ||
+            job->inflight_count != 0u ||
+            !agxw_g15_job_retirement_proven(job))
+            return rsub_fail(G7R_SUBMIT_ERR_BUSY, 0);
+
+        if (agxw_g17_boot_read_context(boot, g_rsub.context, ttbat_cur) != 0 ||
+            ttbat_cur[0] != g_rsub.ttb0 || ttbat_cur[1] != g_rsub.ttb1) {
+            return terminal_fault("g7r_ttbat_drift", G7R_SUBMIT_ERR_FAULT,
+                                  AGXW_G17_JOB_ERR_STATE, AGXW_G17_JOB_ERR_STATE,
+                                  ttbat_cur[0], 0, 0u, 0u);
+        }
     }
 
-    if (g_rsub.job.generation >= G7R_MAX_GENERATION ||
+    if (job->generation >= G7R_MAX_GENERATION ||
         g_rsub.submits >= G7R_MAX_GENERATION) {
         return terminal_fault("g7r_gen_exhaust", G7R_SUBMIT_ERR_STATE,
                               AGXW_G17_JOB_ERR_BUSY, AGXW_G17_JOB_ERR_STATE,
-                              g_rsub.job.generation, 0, 0u, 0u);
+                              job->generation, 0, 0u, 0u);
     }
 
     clean_submit_inputs(boot);
 
-    st = agxw_g15_job_check_render_vm(&g_rsub.job, &g_rsub.user_vm,
+    st = agxw_g15_job_check_render_vm(job, &g_rsub.user_vm,
                                       payload, (size_t)payload_bytes);
     if (st != 0) {
         G7R_ERR_LOG("g7r_check_render", (uint64_t)(uint32_t)st,
-                    ((uint64_t)g_rsub.job.refusal.detail.step << 32) |
-                    (uint64_t)(uint32_t)g_rsub.job.refusal.translate_status,
-                    g_rsub.job.refusal.detail.range_address);
+                    ((uint64_t)job->refusal.detail.step << 32) |
+                    (uint64_t)(uint32_t)job->refusal.translate_status,
+                    job->refusal.detail.range_address);
+        g7_agx_shared_job_release(g_rsub.shared);
         return rsub_fail(G7R_SUBMIT_ERR_INVALID_CMD, st);
     }
 
     st = verify_vdm_stream_phys(payload, payload_bytes, known_vdm_bytes);
-    if (st != G7R_SUBMIT_OK)
+    if (st != G7R_SUBMIT_OK) {
+        g7_agx_shared_job_release(g_rsub.shared);
         return st;
+    }
 
     st = g7r_depth_validate_render_cmd(payload, payload_bytes, &g_rsub.user_vm,
                                        g_rsub.depth_enabled,
@@ -1352,19 +1551,21 @@ static int render_submit_command_internal(const void *payload,
     if (st != G7R_DEPTH_OK) {
         G7R_ERR_LOG("g7r_check_depth", (uint64_t)(uint32_t)st,
                     g_rsub.depth_enabled, G7R_DEPTH_VA);
+        g7_agx_shared_job_release(g_rsub.shared);
         return rsub_fail(G7R_SUBMIT_ERR_INVALID_CMD, st);
     }
 
-    g_rsub.job.defer_doorbell = 0u;
-    expected_gen = g_rsub.job.generation + 1u;
-    st = agxw_g15_job_submit(&g_rsub.job, payload, (size_t)payload_bytes,
+    job->defer_doorbell = 0u;
+    expected_gen = job->generation + 1u;
+    st = agxw_g15_job_submit(job, payload, (size_t)payload_bytes,
                              (uint64_t)tag, NULL);
     if (st != 0) {
-        if (g_rsub.job.faulted || boot->faulted) {
+        if (job->faulted || boot->faulted) {
             return terminal_fault("g7r_submit_kick", G7R_SUBMIT_ERR_FAULT, st,
                                   st < 0 ? st : AGXW_G17_JOB_ERR_FIRMWARE,
                                   (uint64_t)tag, 0, 0u, 0u);
         }
+        g7_agx_shared_job_release(g_rsub.shared);
         if (st == AGXW_G17_JOB_ERR_TRANSLATE)
             return rsub_fail(G7R_SUBMIT_ERR_INVALID_CMD, st);
         if (st == AGXW_G17_JOB_ERR_BUSY)
@@ -1372,7 +1573,7 @@ static int render_submit_command_internal(const void *payload,
         if (st == AGXW_G17_JOB_ERR_STATE)
             return rsub_fail(G7R_SUBMIT_ERR_STATE, st);
         G7R_ERR_LOG("g7r_submit_kick", (uint64_t)(uint32_t)st, (uint64_t)tag,
-                    g_rsub.job.trace.detail);
+                    job->trace.detail);
         return rsub_fail(G7R_SUBMIT_ERR_SUBMIT, st);
     }
 
@@ -1388,7 +1589,7 @@ static int render_submit_command_internal(const void *payload,
         int sv;
 
         retired_tag = ~(uint64_t)tag;
-        sv = agxw_g15_job_service(&g_rsub.job, &retired_tag);
+        sv = agxw_g15_job_service(job, &retired_tag);
         polls++;
 
         now_ticks = agxw_boot_ticks(boot);
@@ -1399,11 +1600,11 @@ static int render_submit_command_internal(const void *payload,
             uint64_t elapsed_us = ticks_to_us(boot, delta_ticks);
 
             if (retired_tag != (uint64_t)tag ||
-                g_rsub.job.generation != expected_gen ||
-                g_rsub.job.inflight_generation != 0u ||
-                g_rsub.job.inflight_count != 0u ||
-                !agxw_g15_job_generation_retired_proven(&g_rsub.job, expected_gen) ||
-                !agxw_g15_job_retirement_proven(&g_rsub.job)) {
+                job->generation != expected_gen ||
+                job->inflight_generation != 0u ||
+                job->inflight_count != 0u ||
+                !agxw_g15_job_generation_retired_proven(job, expected_gen) ||
+                !agxw_g15_job_retirement_proven(job)) {
                 g_rsub.last_polls = polls;
                 g_rsub.last_elapsed_us = elapsed_us;
                 return terminal_fault("g7r_retire_proof", G7R_SUBMIT_ERR_FAULT,
@@ -1413,7 +1614,7 @@ static int render_submit_command_internal(const void *payload,
 
             agxw_boot_barrier(boot);
             acquire_color_bytes(color_invalidate_bytes);
-            (void)agxw_g15_job_read_timestamps(&g_rsub.job, expected_gen,
+            (void)agxw_g15_job_read_timestamps(job, expected_gen,
                                                &ta_s, &ta_e, &fs_s, &fs_e);
             g_rsub.retirements++;
             g_rsub.last_generation = expected_gen;
@@ -1425,6 +1626,7 @@ static int render_submit_command_internal(const void *payload,
             g_rsub.last_elapsed_us = elapsed_us;
             g_rsub.last_error = G7R_SUBMIT_OK;
             g_rsub.last_upstream_status = 0;
+            g7_agx_shared_job_release(g_rsub.shared);
             return G7R_SUBMIT_OK;
         }
 
@@ -1479,6 +1681,7 @@ int g7_render_submit_frame_readback(const struct g7_render_frame *frame,
                                     uint32_t tag,
                                     const void **color_out)
 {
+    struct agxw_g17_job *job = rsub_job();
     uint32_t vdm_bytes = 0u;
     uint32_t stride_B;
     uint64_t color_bytes;
@@ -1487,16 +1690,20 @@ int g7_render_submit_frame_readback(const struct g7_render_frame *frame,
     if (color_out != NULL)
         *color_out = NULL;
 
-    if (g_rsub.faulted)
+    if (g_rsub.faulted || (g_rsub.shared != NULL && g_rsub.shared->faulted)) {
+        g_rsub.faulted = 1u;
         return rsub_fail(G7R_SUBMIT_ERR_FAULT, 0);
-    if (!g_rsub.initialized || g_rsub.closed || !boot_live(g_rsub.boot) ||
-        !g_rsub.job.published || g_rsub.job.faulted)
+    }
+    if (!g_rsub.initialized || g_rsub.closed ||
+        (g_rsub.shared != NULL && g_rsub.shared->closed) ||
+        !boot_live(g_rsub.boot) || !job->published || job->faulted)
         return rsub_fail(G7R_SUBMIT_ERR_STATE, 0);
     if (frame == NULL)
         return rsub_fail(G7R_SUBMIT_ERR_ARGUMENT, 0);
-    if (g_rsub.job.inflight_generation != 0u ||
-        g_rsub.job.inflight_count != 0u ||
-        !agxw_g15_job_retirement_proven(&g_rsub.job))
+    if ((g_rsub.shared != NULL && g_rsub.shared->busy) ||
+        job->inflight_generation != 0u ||
+        job->inflight_count != 0u ||
+        !agxw_g15_job_retirement_proven(job))
         return rsub_fail(G7R_SUBMIT_ERR_BUSY, 0);
 
     st = g7_render_encode_frame(&g_rsub.meta, frame,
@@ -1523,14 +1730,16 @@ int g7_render_submit_frame(const struct g7_render_frame *frame, uint32_t tag)
 
 const void *g7_render_submit_color_cpu(void)
 {
-    if (!g_rsub.initialized || g_rsub.closed || g_rsub.faulted)
+    if (!g_rsub.initialized || g_rsub.closed || g_rsub.faulted ||
+        (g_rsub.shared != NULL && (g_rsub.shared->closed || g_rsub.shared->faulted)))
         return NULL;
     return g_rsub.bufs.color_cpu;
 }
 
 const void *g7_render_submit_depth_cpu(void)
 {
-    if (!g_rsub.initialized || g_rsub.closed || g_rsub.faulted || !g_rsub.depth_enabled)
+    if (!g_rsub.initialized || g_rsub.closed || g_rsub.faulted || !g_rsub.depth_enabled ||
+        (g_rsub.shared != NULL && (g_rsub.shared->closed || g_rsub.shared->faulted)))
         return NULL;
     return g_rsub.depth_cpu;
 }
@@ -1540,7 +1749,7 @@ void g7_render_submit_get_status(struct g7_render_submit_status *out)
     if (out == NULL)
         return;
     out->initialized = g_rsub.initialized;
-    out->faulted = g_rsub.faulted;
+    out->faulted = (g_rsub.faulted || (g_rsub.shared != NULL && g_rsub.shared->faulted)) ? 1u : 0u;
     out->context = g_rsub.context;
     out->cluster_ta_mode = g_rsub.cluster_ta_mode;
     out->verified_pages = g_rsub.verified_pages;
@@ -1560,7 +1769,7 @@ void g7_render_submit_get_status(struct g7_render_submit_status *out)
     out->last_frag_end = g_rsub.last_frag_end;
     out->last_elapsed_us = g_rsub.last_elapsed_us;
     out->depth_enabled = g_rsub.depth_enabled;
-    out->closed = g_rsub.closed;
+    out->closed = (g_rsub.closed || (g_rsub.shared != NULL && g_rsub.shared->closed)) ? 1u : 0u;
     out->live_trial = g_rsub.live_trial;
     out->cached_color = g_rsub.cached_color;
 }

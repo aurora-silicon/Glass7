@@ -492,10 +492,17 @@ def run_efi_closed_link_probe(
     probe_obj = work_dir / "g7_agx_efi_link_probe.obj"
     efi_path = work_dir / "g7_agx_link_probe.efi"
     map_path = work_dir / "g7_agx_link_probe.map"
+    mode_id = (
+        6 if mode == "combined"
+        else 5 if mode == "triangle"
+        else 4 if mode == "present"
+        else MODE_IDS[mode]
+    )
 
     run_checked([
         tools["clang"],
         *TARGET_CFLAGS,
+        f"-DG7_AGX_MODE={mode_id}",
         "-I", str(HERE / "include/freestanding"),
         "-I", str(HERE / "include"),
         "-I", str(core_dir),
@@ -540,7 +547,7 @@ def run_efi_closed_link_probe(
         "g7_agx_j516c_validate_resources",
         "g7_agx_j516c_init_boot_config",
     ]
-    if mode in ("render", "depth", "triangle"):
+    if mode in ("render", "depth", "triangle", "combined"):
         required.extend([
             "agxw_g15_job_open",
             "agxw_g15_job_submit",
@@ -556,8 +563,41 @@ def run_efi_closed_link_probe(
             "g7r_depth_probe_verify_pass",
         ])
     if mode == "present":
-        required.extend(["g7_present_open", "g7_present_submit", "g7_present_close",
-                         "agxw_g15_job_open_compute"])
+        required.extend([
+            "g7_present_open",
+            "g7_present_submit",
+            "g7_present_close",
+            "g7_agx_idle",
+            "agxw_g15_job_open_compute",
+            "agxw_g15_job_submit_compute",
+        ])
+    if mode == "triangle":
+        required.extend([
+            "g7_agx_triangle",
+            "g7_agx_idle",
+            "g7_render_submit_close",
+        ])
+    if mode == "combined":
+        required.extend([
+            "g7_present_open_shared",
+            "g7_present_submit",
+            "g7_present_close",
+            "g7_render_submit_init_shared",
+            "g7_render_submit_close",
+            "g7_agx_shared_job_init",
+            "g7_agx_shared_job_register_open",
+            "g7_agx_shared_job_attach_vm",
+            "g7_agx_shared_job_acquire",
+            "g7_agx_shared_job_idle",
+            "g7_agx_shared_job_close",
+            "g7_agx_triangle",
+            "g7_agx_idle",
+            "agxw_g15_job_open_compute",
+            "agxw_g15_job_submit_compute",
+            "agxw_g15_job_rebind_ex",
+            "agxw_g15_job_handoff_fast",
+            "agxw_g15_boot_replace_context",
+        ])
     missing = [
         sym for sym in required
         if not re.search(rf"(?<![A-Za-z0-9_]){re.escape(sym)}(?![A-Za-z0-9_])", map_text)
@@ -580,6 +620,7 @@ def build_agx_library(
     glass_root: Path,
     mode: str,
     shader_dir: Path | None,
+    render_shader_dir: Path | None = None,
     work_dir: Path,
     overlay_dir: Path,
     tools: dict[str, str],
@@ -603,6 +644,11 @@ def build_agx_library(
         if shader_dir is None:
             fail("desktop conversion requires the compiled present shader")
         shutil.copyfile(shader_dir / "g7_present_bundle.h", inc_work / "g7_present_bundle.h")
+    if mode == "combined":
+        if shader_dir is None or render_shader_dir is None:
+            fail("combined mode requires both compiled present and render shaders")
+        shutil.copyfile(shader_dir / "g7_present_bundle.h", inc_work / "g7_present_bundle.h")
+        shutil.copyfile(render_shader_dir / "g7_render_bundle.h", inc_work / "g7_render_bundle.h")
 
     base_inc = [
         HERE / "include/freestanding",
@@ -611,7 +657,7 @@ def build_agx_library(
         HERE / "render",
         inc_work,
     ]
-    if mode == "present":
+    if mode in ("present", "combined"):
         base_inc.append(HERE / "present")
     upstream_deps: set[Path] = set()
     objs: list[Path] = []
@@ -645,7 +691,9 @@ def build_agx_library(
     for rel in ("src/g7_agx_g15c_compat.c", "src/g7_agx_j516c_contract.c"):
         compile_one(HERE / rel)
 
-    if mode in ("render", "depth", "triangle"):
+    if mode in ("render", "depth", "present", "triangle", "combined"):
+        compile_one(HERE / "src/g7_agx_shared_job.c")
+    if mode in ("render", "depth", "triangle", "combined"):
         for rel in (
             "render/g7_depth.c",
             "render/g7_render_encode.c",
@@ -654,12 +702,17 @@ def build_agx_library(
             compile_one(HERE / rel)
     if mode == "depth":
         compile_one(HERE / "render/g7_depth_probe.c")
-    if mode == "present":
+    if mode in ("present", "combined"):
         compile_one(HERE / "present/g7_present_submit.c")
 
     # Desktop composition has its own RAM-only admission and cannot be
     # selected through the single-CPU pre-guest self-test interface.
-    mode_id = 5 if mode == "triangle" else 4 if mode == "present" else MODE_IDS[mode]
+    mode_id = (
+        6 if mode == "combined"
+        else 5 if mode == "triangle"
+        else 4 if mode == "present"
+        else MODE_IDS[mode]
+    )
     compile_one(
         HERE / "host/g7_agx_platform.c",
         ("-march=armv8.5-a", f"-DG7_AGX_MODE={mode_id}"),

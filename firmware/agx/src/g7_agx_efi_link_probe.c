@@ -24,6 +24,18 @@
 extern int g7_agx_start(const uint64_t *ranges);
 extern void g7_agx_stop(void);
 extern int g7_agx_run_selftest(void);
+#if defined(G7_AGX_MODE) && (G7_AGX_MODE == 4 || G7_AGX_MODE == 5 || G7_AGX_MODE == 6)
+extern int g7_agx_idle(void);
+#endif
+#if defined(G7_AGX_MODE) && (G7_AGX_MODE == 4 || G7_AGX_MODE == 6)
+struct g7_present;
+extern int g7_present_submit(const struct g7_present *params,
+                             const uint32_t *source,
+                             uint32_t **result);
+#endif
+#if defined(G7_AGX_MODE) && (G7_AGX_MODE == 5 || G7_AGX_MODE == 6)
+extern int g7_agx_triangle(void *tri);
+#endif
 
 /* Synthetic BSP host stubs for standalone EFI closed-link verification only. */
 void g7_agx_log(const char *phase, uint64_t a, uint64_t b, uint64_t c)
@@ -68,6 +80,15 @@ uintptr_t EfiMain(void *ImageHandle, void *SystemTable)
         rc |= g7_agx_j516c_vdm_va_valid(UINT64_C(0x1000800000), UINT64_C(0x4000));
         rc |= g7_agx_start(g_probe_ranges);
         rc |= g7_agx_run_selftest();
+#if defined(G7_AGX_MODE) && (G7_AGX_MODE == 4 || G7_AGX_MODE == 5 || G7_AGX_MODE == 6)
+        rc |= g7_agx_idle();
+#endif
+#if defined(G7_AGX_MODE) && (G7_AGX_MODE == 4 || G7_AGX_MODE == 6)
+        rc |= g7_present_submit(NULL, NULL, NULL);
+#endif
+#if defined(G7_AGX_MODE) && (G7_AGX_MODE == 5 || G7_AGX_MODE == 6)
+        rc |= g7_agx_triangle(NULL);
+#endif
         g7_agx_stop();
         return (uintptr_t)(rc != 0 || boot_sz == 0u || job_sz == 0u || g15_sz == 0u);
     }
