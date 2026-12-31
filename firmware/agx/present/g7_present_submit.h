@@ -35,12 +35,16 @@ extern "C" {
 
 /* Bounded wait policy: cold initial startup allows 2.0 s; steady-state submits
  * use a subsecond 500 ms deadline and poll backstop so parent thermal polling
- * stays live and leaves headroom to terminate and power off cleanly. */
+ * stays live and leaves headroom to terminate and power off cleanly. Poll at
+ * 10 us for the first 2 ms to avoid 50 us completion quantization on short
+ * dispatches, then step at 50 us so counter-stall backstops remain > 500 ms. */
+#define G7P_SUBMIT_FAST_POLL_STEP_US  UINT32_C(10)
+#define G7P_SUBMIT_FAST_POLL_COUNT    UINT32_C(200)
 #define G7P_SUBMIT_POLL_STEP_US       UINT32_C(50)
 #define G7P_SUBMIT_STARTUP_TIMEOUT_US UINT64_C(2000000) /* 2.0 s */
-#define G7P_SUBMIT_STARTUP_MAX_POLLS  UINT32_C(45000)   /* counter-stall backstop */
+#define G7P_SUBMIT_STARTUP_MAX_POLLS  UINT32_C(45000)   /* counter-stall backstop (>2.2 s) */
 #define G7P_SUBMIT_NORMAL_TIMEOUT_US  UINT64_C(500000)  /* 500 ms subsecond */
-#define G7P_SUBMIT_NORMAL_MAX_POLLS   UINT32_C(12000)   /* counter-stall backstop (~600 ms) */
+#define G7P_SUBMIT_NORMAL_MAX_POLLS   UINT32_C(12000)   /* counter-stall backstop (~592 ms) */
 
 enum g7_present_submit_result {
     G7P_SUBMIT_OK              =  0,

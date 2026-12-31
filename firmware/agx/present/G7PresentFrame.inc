@@ -38,6 +38,8 @@
 #define G7_PRESENT_LOG_INTERVAL     120u
 #define G7_PRESENT_VERIFY_INTERVAL  120u
 #define G7_PRESENT_MAX_GUARDS       24u
+#define G7_PRESENT_MAX_BANDS        4u
+#define G7_PRESENT_BAND_GAP_ROWS    64u
 
 #define G7_PRESENT_FNV_OFFSET       0xCBF29CE484222325ULL
 #define G7_PRESENT_FNV_PRIME        0x00000100000001B3ULL
@@ -72,6 +74,7 @@ typedef struct {
   UINT32                LastPresentCount;
 
   UINT32                PartialFrames;
+  UINT32                ModePartialFrames;
   UINT32                SkippedFrames;
   UINT32                VerifiedFrames;
   UINT32                SpotCursor;
@@ -148,11 +151,12 @@ G7PresentResetForCpuFallback (
   IN     BOOLEAN            ForceHostReset
   )
 {
-  G7PresentState.Valid            = FALSE;
-  G7PresentState.LastW            = 0u;
-  G7PresentState.LastH            = 0u;
-  G7PresentState.BorderGuardValid = FALSE;
-  G7PresentState.PrevResult       = NULL;
+  G7PresentState.Valid             = FALSE;
+  G7PresentState.LastW             = 0u;
+  G7PresentState.LastH             = 0u;
+  G7PresentState.ModePartialFrames = 0u;
+  G7PresentState.BorderGuardValid  = FALSE;
+  G7PresentState.PrevResult        = NULL;
 
   // Resetting LastPresentW/H ensures UefiPresentFb clears letterbox margins,
   // rebuilds ScaleXEnd[] for the active width, and invalidates its CPU shadow.
@@ -226,8 +230,20 @@ G7PresentEnsureSnapBuf (
   return TRUE;
 }
 
+typedef struct {
+  UINT32   FirstRow;
+  UINT32   EndRow;
+  UINT32   MinX;
+  UINT32   MaxX;
+  UINT32   ChangedSrcX;
+  UINT32   ChangedSrcY;
+  BOOLEAN  HasChangedPx;
+  BOOLEAN  HasRgbChange;
+} G7_PRESENT_BAND;
+
 // Single-pass snapshot-and-diff for one guest row.
-// Every guest pixel word is loaded exactly once via relaxed atomic load so
+// Every guest pixel word is loaded from SrcRow strictly once (aligned 16-byte
+// NEON ldp on AArch64 or relaxed atomic scalar load on unaligned/tail words) so
 // concurrent guest AP writes cannot cause compare-then-copy TOCTOU mismatches
 // between the GPU submission buffer and the CPU reference verifier.
 STATIC BOOLEAN
@@ -236,99 +252,270 @@ G7PresentSnapshotRow (
   IN     CONST UINT32  *SrcRow,
   IN     UINT32        W,
   IN     BOOLEAN       ForceCopy,
+  IN     BOOLEAN       NeedRgbSample,
   OUT    UINT32        *ChangedXOut,
-  OUT    BOOLEAN       *HasRgbChangeOut
+  OUT    BOOLEAN       *HasRgbChangeOut,
+  OUT    UINT32        *MinXOut,
+  OUT    UINT32        *MaxXOut
   )
 {
-  BOOLEAN  Dirty     = FALSE;
-  BOOLEAN  HasRgb    = FALSE;
-  UINT32   ChangedX  = 0u;
-  BOOLEAN  Aligned64 = ((((UINTN)SrcRow | (UINTN)SnapRow) & 7u) == 0u);
+  BOOLEAN  Dirty    = FALSE;
+  BOOLEAN  HasRgb   = FALSE;
+  UINT32   ChangedX = 0u;
+  UINT32   MinX     = W;
+  UINT32   MaxX     = 0u;
+  UINT32   X        = 0u;
 
-  if (Aligned64) {
-    CONST UINT64  *S64   = (CONST UINT64 *)SrcRow;
-    UINT64        *D64   = (UINT64 *)SnapRow;
-    UINT32        Pairs  = W >> 1;
-    UINT32        TailX  = Pairs << 1;
-
-    if (ForceCopy) {
+  if (ForceCopy) {
+#if defined(__aarch64__) || defined(_M_ARM64)
+    if ((((UINTN)SrcRow | (UINTN)SnapRow) & 15u) == 0u) {
+      UINT32  B128 = W >> 5;
+      if (B128 > 0u) {
+        CONST UINT32  *S  = SrcRow;
+        UINT32        *D  = SnapRow;
+        UINT32        Rem = B128;
+        __asm__ volatile (
+          "1:\n\t"
+          "ldp q0, q1, [%[s]]\n\t"
+          "ldp q2, q3, [%[s], #32]\n\t"
+          "ldp q4, q5, [%[s], #64]\n\t"
+          "ldp q6, q7, [%[s], #96]\n\t"
+          "add %[s], %[s], #128\n\t"
+          "stp q0, q1, [%[d]]\n\t"
+          "stp q2, q3, [%[d], #32]\n\t"
+          "stp q4, q5, [%[d], #64]\n\t"
+          "stp q6, q7, [%[d], #96]\n\t"
+          "add %[d], %[d], #128\n\t"
+          "subs %w[rem], %w[rem], #1\n\t"
+          "b.ne 1b\n\t"
+          : [s] "+&r"(S), [d] "+&r"(D), [rem] "+&r"(Rem)
+          :
+          : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "cc", "memory"
+          );
+        X = B128 << 5;
+      }
+    }
+#endif
+    if (X < W && ((((UINTN)(SrcRow + X) | (UINTN)(SnapRow + X)) & 7u) == 0u)) {
+      CONST UINT64  *S64  = (CONST UINT64 *)(SrcRow + X);
+      UINT64        *D64  = (UINT64 *)(SnapRow + X);
+      UINT32        Pairs = (W - X) >> 1;
       for (UINT32 I = 0u; I < Pairs; I++) {
         D64[I] = __atomic_load_n (&S64[I], __ATOMIC_RELAXED);
       }
-      if ((W & 1u) != 0u) {
-        SnapRow[TailX] = __atomic_load_n (&SrcRow[TailX], __ATOMIC_RELAXED);
-      }
-      *ChangedXOut     = 0u;
-      *HasRgbChangeOut = FALSE;
-      return TRUE;
+      X += Pairs << 1;
     }
+    for (; X < W; X++) {
+      SnapRow[X] = __atomic_load_n (&SrcRow[X], __ATOMIC_RELAXED);
+    }
+    *ChangedXOut     = 0u;
+    *HasRgbChangeOut = FALSE;
+    *MinXOut         = 0u;
+    *MaxXOut         = W;
+    return TRUE;
+  }
+
+#if defined(__aarch64__) || defined(_M_ARM64)
+  if ((((UINTN)SrcRow | (UINTN)SnapRow) & 15u) == 0u && W >= 16u) {
+    UINT32        Blocks = W >> 4;
+    CONST UINT32  *S     = SrcRow;
+    UINT32        *D     = SnapRow;
+    UINT32        CurBlk = 0u;
+
+    while (CurBlk < Blocks && NeedRgbSample && !HasRgb) {
+      UINT32  Rem  = Blocks - CurBlk;
+      UINT64  Diff = 0ULL;
+      UINT32  Tmp[16] __attribute__((aligned (16)));
+
+      __asm__ volatile (
+        "1:\n\t"
+        "ldp q0, q1, [%[s]]\n\t"
+        "ldp q2, q3, [%[s], #32]\n\t"
+        "add %[s], %[s], #64\n\t"
+        "ldp q4, q5, [%[d]]\n\t"
+        "ldp q6, q7, [%[d], #32]\n\t"
+        "add %[d], %[d], #64\n\t"
+        "eor v16.16b, v0.16b, v4.16b\n\t"
+        "eor v17.16b, v1.16b, v5.16b\n\t"
+        "eor v18.16b, v2.16b, v6.16b\n\t"
+        "eor v19.16b, v3.16b, v7.16b\n\t"
+        "orr v16.16b, v16.16b, v17.16b\n\t"
+        "orr v18.16b, v18.16b, v19.16b\n\t"
+        "orr v16.16b, v16.16b, v18.16b\n\t"
+        "umaxp v16.4s, v16.4s, v16.4s\n\t"
+        "fmov %[diff], d16\n\t"
+        "cbnz %[diff], 2f\n\t"
+        "subs %w[rem], %w[rem], #1\n\t"
+        "b.ne 1b\n\t"
+        "b 3f\n\t"
+        "2:\n\t"
+        "stp q0, q1, [%[tmp]]\n\t"
+        "stp q2, q3, [%[tmp], #32]\n\t"
+        "3:\n\t"
+        : [s] "+&r"(S), [d] "+&r"(D), [rem] "+&r"(Rem), [diff] "=&r"(Diff)
+        : [tmp] "r"(Tmp)
+        : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7",
+          "v16", "v17", "v18", "v19", "cc", "memory"
+        );
+      if (Diff == 0ULL) {
+        CurBlk = Blocks;
+        break;
+      }
+
+      UINT32  HitBlk   = Blocks - Rem;
+      UINT32  BaseX    = HitBlk << 4;
+      UINT32  *SnapBlk = SnapRow + BaseX;
+      for (UINT32 K = 0u; K < 16u; K++) {
+        UINT32  NewPx = Tmp[K];
+        UINT32  OldPx = SnapBlk[K];
+        if (NewPx != OldPx) {
+          UINT32  Px = BaseX + K;
+          SnapBlk[K] = NewPx;
+          if (Px < MinX) {
+            MinX = Px;
+          }
+          if (Px + 1u > MaxX) {
+            MaxX = Px + 1u;
+          }
+          if (!HasRgb && (((OldPx ^ NewPx) & 0x00FFFFFFu) != 0u)) {
+            ChangedX = Px;
+            HasRgb   = TRUE;
+          } else if (!Dirty) {
+            ChangedX = Px;
+          }
+          Dirty = TRUE;
+        }
+      }
+      CurBlk = HitBlk + 1u;
+    }
+
+    if (CurBlk < Blocks) {
+      UINT32  Rem      = Blocks - CurBlk;
+      UINT32  FirstBlk = Blocks;
+      UINT32  LastBlk  = 0u;
+      UINT32  Idx      = CurBlk;
+      UINT64  Diff     = 0ULL;
+
+      __asm__ volatile (
+        "1:\n\t"
+        "ldp q0, q1, [%[s]]\n\t"
+        "ldp q2, q3, [%[s], #32]\n\t"
+        "add %[s], %[s], #64\n\t"
+        "ldp q4, q5, [%[d]]\n\t"
+        "ldp q6, q7, [%[d], #32]\n\t"
+        "eor v16.16b, v0.16b, v4.16b\n\t"
+        "eor v17.16b, v1.16b, v5.16b\n\t"
+        "eor v18.16b, v2.16b, v6.16b\n\t"
+        "eor v19.16b, v3.16b, v7.16b\n\t"
+        "orr v16.16b, v16.16b, v17.16b\n\t"
+        "orr v18.16b, v18.16b, v19.16b\n\t"
+        "orr v16.16b, v16.16b, v18.16b\n\t"
+        "umaxp v16.4s, v16.4s, v16.4s\n\t"
+        "fmov %[diff], d16\n\t"
+        "cbz %[diff], 2f\n\t"
+        "stp q0, q1, [%[d]]\n\t"
+        "stp q2, q3, [%[d], #32]\n\t"
+        "cmp %w[fb], %w[blks]\n\t"
+        "csel %w[fb], %w[idx], %w[fb], eq\n\t"
+        "add %w[lb], %w[idx], #1\n\t"
+        "2:\n\t"
+        "add %[d], %[d], #64\n\t"
+        "add %w[idx], %w[idx], #1\n\t"
+        "subs %w[rem], %w[rem], #1\n\t"
+        "b.ne 1b\n\t"
+        : [s] "+&r"(S), [d] "+&r"(D), [rem] "+&r"(Rem),
+          [idx] "+&r"(Idx), [fb] "+&r"(FirstBlk), [lb] "+&r"(LastBlk),
+          [diff] "=&r"(Diff)
+        : [blks] "r"(Blocks)
+        : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7",
+          "v16", "v17", "v18", "v19", "cc", "memory"
+        );
+      if (FirstBlk < Blocks) {
+        UINT32  BMin = FirstBlk << 4;
+        UINT32  BMax = LastBlk << 4;
+        if (BMin < MinX) {
+          MinX = BMin;
+        }
+        if (BMax > MaxX) {
+          MaxX = BMax;
+        }
+        if (!Dirty) {
+          ChangedX = BMin;
+        }
+        Dirty = TRUE;
+      }
+    }
+    X = Blocks << 4;
+  }
+#endif
+
+  if (X < W && ((((UINTN)(SrcRow + X) | (UINTN)(SnapRow + X)) & 7u) == 0u)) {
+    CONST UINT64  *S64  = (CONST UINT64 *)(SrcRow + X);
+    UINT64        *D64  = (UINT64 *)(SnapRow + X);
+    UINT32        Pairs = (W - X) >> 1;
 
     for (UINT32 I = 0u; I < Pairs; I++) {
       UINT64  NewPair = __atomic_load_n (&S64[I], __ATOMIC_RELAXED);
       UINT64  OldPair = D64[I];
       if (NewPair != OldPair) {
+        UINT32  OldLo = (UINT32)OldPair;
+        UINT32  NewLo = (UINT32)NewPair;
+        UINT32  OldHi = (UINT32)(OldPair >> 32);
+        UINT32  NewHi = (UINT32)(NewPair >> 32);
+        UINT32  PxLo  = X + (I << 1);
+        UINT32  PxHi  = PxLo + 1u;
+
         D64[I] = NewPair;
+        if (OldLo != NewLo) {
+          if (PxLo < MinX) MinX = PxLo;
+          if (PxLo + 1u > MaxX) MaxX = PxLo + 1u;
+        }
+        if (OldHi != NewHi) {
+          if (PxHi < MinX) MinX = PxHi;
+          if (PxHi + 1u > MaxX) MaxX = PxHi + 1u;
+        }
         if (!HasRgb) {
-          UINT32  OldLo = (UINT32)OldPair;
-          UINT32  NewLo = (UINT32)NewPair;
-          UINT32  OldHi = (UINT32)(OldPair >> 32);
-          UINT32  NewHi = (UINT32)(NewPair >> 32);
           if (((OldLo ^ NewLo) & 0x00FFFFFFu) != 0u) {
-            ChangedX = I << 1;
+            ChangedX = PxLo;
             HasRgb   = TRUE;
           } else if (((OldHi ^ NewHi) & 0x00FFFFFFu) != 0u) {
-            ChangedX = (I << 1) + 1u;
+            ChangedX = PxHi;
             HasRgb   = TRUE;
           } else if (!Dirty) {
-            ChangedX = (OldLo != NewLo) ? (I << 1) : ((I << 1) + 1u);
+            ChangedX = (OldLo != NewLo) ? PxLo : PxHi;
           }
         }
         Dirty = TRUE;
       }
     }
+    X += Pairs << 1;
+  }
 
-    if ((W & 1u) != 0u) {
-      UINT32  NewPx = __atomic_load_n (&SrcRow[TailX], __ATOMIC_RELAXED);
-      UINT32  OldPx = SnapRow[TailX];
-      if (NewPx != OldPx) {
-        SnapRow[TailX] = NewPx;
-        if (!HasRgb && (((OldPx ^ NewPx) & 0x00FFFFFFu) != 0u)) {
-          ChangedX = TailX;
-          HasRgb   = TRUE;
-        } else if (!Dirty) {
-          ChangedX = TailX;
-        }
-        Dirty = TRUE;
+  for (; X < W; X++) {
+    UINT32  NewPx = __atomic_load_n (&SrcRow[X], __ATOMIC_RELAXED);
+    UINT32  OldPx = SnapRow[X];
+    if (NewPx != OldPx) {
+      SnapRow[X] = NewPx;
+      if (X < MinX) {
+        MinX = X;
       }
-    }
-  } else {
-    if (ForceCopy) {
-      for (UINT32 X = 0u; X < W; X++) {
-        SnapRow[X] = __atomic_load_n (&SrcRow[X], __ATOMIC_RELAXED);
+      if (X + 1u > MaxX) {
+        MaxX = X + 1u;
       }
-      *ChangedXOut     = 0u;
-      *HasRgbChangeOut = FALSE;
-      return TRUE;
-    }
-
-    for (UINT32 X = 0u; X < W; X++) {
-      UINT32  NewPx = __atomic_load_n (&SrcRow[X], __ATOMIC_RELAXED);
-      UINT32  OldPx = SnapRow[X];
-      if (NewPx != OldPx) {
-        SnapRow[X] = NewPx;
-        if (!HasRgb && (((OldPx ^ NewPx) & 0x00FFFFFFu) != 0u)) {
-          ChangedX = X;
-          HasRgb   = TRUE;
-        } else if (!Dirty) {
-          ChangedX = X;
-        }
-        Dirty = TRUE;
+      if (!HasRgb && (((OldPx ^ NewPx) & 0x00FFFFFFu) != 0u)) {
+        ChangedX = X;
+        HasRgb   = TRUE;
+      } else if (!Dirty) {
+        ChangedX = X;
       }
+      Dirty = TRUE;
     }
   }
 
   *ChangedXOut     = ChangedX;
   *HasRgbChangeOut = HasRgb;
+  *MinXOut         = MinX;
+  *MaxXOut         = MaxX;
   return Dirty;
 }
 
@@ -513,6 +700,35 @@ G7PresentVerifyOutput (
     }
   }
 
+  // 1b. Check untouched band-boundary rows immediately outside [Y0, Y1) on
+  // steady-state partial updates (especially full-panel 1728x1117 where
+  // letterbox/padding GuardCount == 0 and bottom edge 8x8 groups have OOB lanes).
+  if (!ModeChanged && Rows < P->dst_height && G7PresentState.PrevResult == Result) {
+    UINT32  BandCols[3];
+    UINT32  BandColCount = 0u;
+
+    G7PresentAddUniqueU32 (BandCols, &BandColCount, 3u, 0u);
+    G7PresentAddUniqueU32 (BandCols, &BandColCount, 3u, DstW / 2u);
+    G7PresentAddUniqueU32 (BandCols, &BandColCount, 3u, DstW - 1u);
+
+    if (Y0 > 0u) {
+      for (UINT32 I = 0u; I < BandColCount; I++) {
+        if (!G7PresentVerifySample (P, SnapBuf, Result, BandCols[I], Y0 - 1u, &Hash, &Want, &Got)) {
+          G7PresentFailAbort (Host, "band-guard", -14, BandCols[I], Y0 - 1u, Want, Got);
+          return FALSE;
+        }
+      }
+    }
+    if (Y1 < P->dst_height) {
+      for (UINT32 I = 0u; I < BandColCount; I++) {
+        if (!G7PresentVerifySample (P, SnapBuf, Result, BandCols[I], Y1, &Hash, &Want, &Got)) {
+          G7PresentFailAbort (Host, "band-guard", -14, BandCols[I], Y1, Want, Got);
+          return FALSE;
+        }
+      }
+    }
+  }
+
   Hash = G7PresentFnvMixU32 (Hash, P->src_width);
   Hash = G7PresentFnvMixU32 (Hash, P->src_height);
   Hash = G7PresentFnvMixU32 (Hash, P->dst_width);
@@ -638,8 +854,8 @@ G7PresentVerifyOutput (
   return TRUE;
 }
 
-// Both rows use the same pitch and x offset. Peel the odd letterbox
-// pixels, then issue full-width stores to the write-combining panel.
+// Both rows use the same pitch and x offset. Peel the odd letterbox or span
+// pixels, then issue aligned 128-byte/64-byte/16-byte stores to the WC panel.
 STATIC VOID
 G7PresentCopyRow (UINT32 *Dst, CONST UINT32 *Src, UINT32 Pixels)
 {
@@ -649,22 +865,56 @@ G7PresentCopyRow (UINT32 *Dst, CONST UINT32 *Src, UINT32 Pixels)
     Pixels--;
   }
   if (!((UINTN)Src & 15u)) {
-    while (Pixels >= 32u) {
+    UINT32  B128 = Pixels >> 5;
+    if (B128 > 0u) {
       __asm__ volatile (
-        "ldp q0, q1, [%0]\n\t"
-        "ldp q2, q3, [%0, #32]\n\t"
-        "ldp q4, q5, [%0, #64]\n\t"
-        "ldp q6, q7, [%0, #96]\n\t"
-        "stp q0, q1, [%1]\n\t"
-        "stp q2, q3, [%1, #32]\n\t"
-        "stp q4, q5, [%1, #64]\n\t"
-        "stp q6, q7, [%1, #96]"
-        :: "r"(Src), "r"(Dst)
-        : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "memory");
-      Src += 32;
-      Dst += 32;
-      Pixels -= 32;
+        "1:\n\t"
+        "ldp q0, q1, [%[s]]\n\t"
+        "ldp q2, q3, [%[s], #32]\n\t"
+        "ldp q4, q5, [%[s], #64]\n\t"
+        "ldp q6, q7, [%[s], #96]\n\t"
+        "add %[s], %[s], #128\n\t"
+        "stp q0, q1, [%[d]]\n\t"
+        "stp q2, q3, [%[d], #32]\n\t"
+        "stp q4, q5, [%[d], #64]\n\t"
+        "stp q6, q7, [%[d], #96]\n\t"
+        "add %[d], %[d], #128\n\t"
+        "subs %w[rem], %w[rem], #1\n\t"
+        "b.ne 1b\n\t"
+        : [s] "+&r"(Src), [d] "+&r"(Dst), [rem] "+&r"(B128)
+        :
+        : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "cc", "memory");
+      Pixels &= 31u;
     }
+    if (Pixels >= 16u) {
+      __asm__ volatile (
+        "ldp q0, q1, [%[s]]\n\t"
+        "ldp q2, q3, [%[s], #32]\n\t"
+        "stp q0, q1, [%[d]]\n\t"
+        "stp q2, q3, [%[d], #32]\n\t"
+        :
+        : [s] "r"(Src), [d] "r"(Dst)
+        : "v0", "v1", "v2", "v3", "memory");
+      Src    += 16u;
+      Dst    += 16u;
+      Pixels -= 16u;
+    }
+    while (Pixels >= 4u) {
+      __asm__ volatile (
+        "ldr q0, [%[s]]\n\t"
+        "str q0, [%[d]]\n\t"
+        :
+        : [s] "r"(Src), [d] "r"(Dst)
+        : "v0", "memory");
+      Src    += 4u;
+      Dst    += 4u;
+      Pixels -= 4u;
+    }
+    while (Pixels > 0u) {
+      *Dst++ = *Src++;
+      Pixels--;
+    }
+    return;
   }
 #endif
   if (Pixels) CopyMem (Dst, Src, (UINTN)Pixels * sizeof (UINT32));
@@ -675,10 +925,12 @@ G7PresentCopyToGop (
   IN OUT UEFI_CSM_HOST_CTX        *Host,
   IN     CONST struct g7_present  *P,
   IN     CONST UINT32             *Result,
-  IN     BOOLEAN                  NeedClear
+  IN     BOOLEAN                  NeedClear,
+  IN     UINT32                   CopyX0,
+  IN     UINT32                   CopyX1
   )
 {
-  UINT32  Stride       = Host->FbStride;
+  UINT32  Stride = Host->FbStride;
 
   if (NeedClear) {
     UINT32  RightStart  = P->dst_x + P->dst_width;
@@ -688,16 +940,22 @@ G7PresentCopyToGop (
     if (P->dst_y > 0u) {
       ZeroMem (Host->FbBase, (UINTN)P->dst_y * (UINTN)Stride * sizeof (UINT32));
     }
-    for (UINT32 Y = 0u; Y < P->dst_height; Y++) {
-      UINT32        PanelY = P->dst_y + Y;
-      UINT32        *DstRow = Host->FbBase + (UINTN)PanelY * (UINTN)Stride;
-      CONST UINT32  *SrcRow = Result + (UINTN)PanelY * (UINTN)P->dst_pitch + P->dst_x;
-      if (P->dst_x > 0u) {
-        ZeroMem (DstRow, (UINTN)P->dst_x * sizeof (UINT32));
-      }
-      G7PresentCopyRow (DstRow + P->dst_x, SrcRow, P->dst_width);
-      if (RightCount > 0u) {
-        ZeroMem (DstRow + RightStart, (UINTN)RightCount * sizeof (UINT32));
+    if (P->dst_x == 0u && RightCount == 0u && P->dst_width == Stride && P->dst_pitch == Stride) {
+      UINT32        *DstBase = Host->FbBase + (UINTN)P->dst_y * (UINTN)Stride;
+      CONST UINT32  *SrcBase = Result + (UINTN)P->dst_y * (UINTN)P->dst_pitch;
+      G7PresentCopyRow (DstBase, SrcBase, P->dst_height * Stride);
+    } else {
+      for (UINT32 Y = 0u; Y < P->dst_height; Y++) {
+        UINT32        PanelY  = P->dst_y + Y;
+        UINT32        *DstRow = Host->FbBase + (UINTN)PanelY * (UINTN)Stride;
+        CONST UINT32  *SrcRow = Result + (UINTN)PanelY * (UINTN)P->dst_pitch + P->dst_x;
+        if (P->dst_x > 0u) {
+          ZeroMem (DstRow, (UINTN)P->dst_x * sizeof (UINT32));
+        }
+        G7PresentCopyRow (DstRow + P->dst_x, SrcRow, P->dst_width);
+        if (RightCount > 0u) {
+          ZeroMem (DstRow + RightStart, (UINTN)RightCount * sizeof (UINT32));
+        }
       }
     }
     if (BottomStart < Host->GopH) {
@@ -707,11 +965,19 @@ G7PresentCopyToGop (
         );
     }
   } else {
-    for (UINT32 R = 0u; R < P->row_count; R++) {
-      UINT32        PanelY = P->dst_y + P->first_row + R;
-      UINT32        *Dst   = Host->FbBase + (UINTN)PanelY * (UINTN)Stride + P->dst_x;
-      CONST UINT32  *Src   = Result + (UINTN)PanelY * (UINTN)P->dst_pitch + P->dst_x;
-      G7PresentCopyRow (Dst, Src, P->dst_width);
+    UINT32  SpanW = CopyX1 - CopyX0;
+    if (P->dst_x == 0u && CopyX0 == 0u && SpanW == Stride && P->dst_pitch == Stride) {
+      UINT32        PanelY0 = P->dst_y + P->first_row;
+      UINT32        *Dst    = Host->FbBase + (UINTN)PanelY0 * (UINTN)Stride;
+      CONST UINT32  *Src    = Result + (UINTN)PanelY0 * (UINTN)P->dst_pitch;
+      G7PresentCopyRow (Dst, Src, P->row_count * Stride);
+    } else {
+      for (UINT32 R = 0u; R < P->row_count; R++) {
+        UINT32        PanelY = P->dst_y + P->first_row + R;
+        UINT32        *Dst   = Host->FbBase + (UINTN)PanelY * (UINTN)Stride + P->dst_x + CopyX0;
+        CONST UINT32  *Src   = Result + (UINTN)PanelY * (UINTN)P->dst_pitch + P->dst_x + CopyX0;
+        G7PresentCopyRow (Dst, Src, SpanW);
+      }
     }
   }
   MemoryFence ();
@@ -733,6 +999,9 @@ G7PresentFrame (
 {
   struct g7_present  FullParams;
   struct g7_present  Params;
+  struct g7_present  LogParams;
+  G7_PRESENT_BAND    Bands[G7_PRESENT_MAX_BANDS];
+  UINT32             BandCount;
   UINTN              SrcBytes;
   UINTN              GuestBytes;
   UINTN              DstBytes;
@@ -741,14 +1010,8 @@ G7PresentFrame (
   BOOLEAN            ModeChanged;
   BOOLEAN            NeedFull;
   BOOLEAN            NeedClear;
-  UINT32             FirstDirty;
-  UINT32             EndDirty;
-  BOOLEAN            HasChangedPx;
-  BOOLEAN            HasRgbChange;
-  UINT32             ChangedSrcX;
-  UINT32             ChangedSrcY;
-  UINT32             *GpuResult;
-  INT32              Rc;
+  UINT32             TotalDstRows;
+  UINT64             FrameCopiedPixels;
   BOOLEAN            IsPartial;
   BOOLEAN            FullVerify;
   UINT64             SampleHash;
@@ -774,13 +1037,16 @@ G7PresentFrame (
 
   // Enforce native 30-bit centered scaling, alignment, and source/dest caps.
   // Eligibility misses fall back to CPU without aborting the GPU lifecycle.
+  DstBytes = (UINTN)Host->GopH * (UINTN)Host->FbStride * sizeof (UINT32);
   if (!Host->FbIs30Bit || !Host->FullHeightScale ||
       (((UINTN)Pixels) & 3u) != 0u || (((UINTN)Host->FbBase) & 3u) != 0u ||
       Pitch < W || W > G7_PRESENT_MAX_SRC_W || Pitch > G7_PRESENT_MAX_SRC_PITCH ||
       H > G7_PRESENT_MAX_SRC_H ||
       Host->FbStride < Host->GopW || Host->FbStride > G7_PRESENT_MAX_DST_PITCH ||
       Host->GopH > G7_PRESENT_MAX_DST_H ||
-      W > Host->GopW || H > Host->GopH) {
+      W > Host->GopW || H > Host->GopH ||
+      (Host->Gop != NULL && Host->Gop->Mode != NULL &&
+       DstBytes > (UINTN)Host->Gop->Mode->FrameBufferSize)) {
     if (G7PresentState.GpuOwnedDisplay) {
       DEBUG ((
         DEBUG_ERROR,
@@ -798,7 +1064,6 @@ G7PresentFrame (
 
   SrcBytes   = (UINTN)W * (UINTN)H * sizeof (UINT32);
   GuestBytes = (UINTN)Pitch * (UINTN)H * sizeof (UINT32);
-  DstBytes   = (UINTN)Host->GopH * (UINTN)Host->FbStride * sizeof (UINT32);
 
   // Pre-validate full-frame region geometry before mutating any state.
   if (!g7_present_region (
@@ -812,6 +1077,12 @@ G7PresentFrame (
       FullParams.dst_x > Host->GopW || FullParams.dst_width > Host->GopW - FullParams.dst_x ||
       FullParams.dst_y > Host->GopH || FullParams.dst_height > Host->GopH - FullParams.dst_y) {
     if (G7PresentState.GpuOwnedDisplay) {
+      DEBUG ((
+        DEBUG_ERROR,
+        "[G7GPU] fallback-cpu src=%ux%u(p=%u) gop=%ux%u(s=%u) b30=%u fit=%u\r\n",
+        W, H, Pitch, Host->GopW, Host->GopH, Host->FbStride,
+        Host->FbIs30Bit ? 1u : 0u, Host->FullHeightScale ? 1u : 0u
+        ));
       G7PresentResetForCpuFallback (Host, FALSE);
     } else {
       G7PresentState.Valid            = FALSE;
@@ -830,7 +1101,7 @@ G7PresentFrame (
     return FALSE;
   }
 
-  WarmRestart   = (G7PresentState.LastStartNs != 0ULL && Host->StartNs < G7PresentState.LastStartNs);
+  WarmRestart   = (G7PresentState.LastStartNs != 0ULL && Host->StartNs != G7PresentState.LastStartNs);
   CpuRanBetween = (G7PresentState.Valid &&
                    (Host->LastFrameValid || Host->PresentCount != G7PresentState.LastPresentCount));
   ModeChanged   = (!G7PresentState.Valid ||
@@ -847,122 +1118,222 @@ G7PresentFrame (
   NeedFull  = ModeChanged;
   NeedClear = ModeChanged;
 
-  // Snapshot guest rows with zero compare-then-copy races and compute dirty band.
-  FirstDirty   = H;
-  EndDirty     = 0u;
-  HasChangedPx = FALSE;
-  HasRgbChange = FALSE;
-  ChangedSrcX  = 0u;
-  ChangedSrcY  = 0u;
-
-  for (UINT32 Row = 0u; Row < H; Row++) {
-    UINT32        *SnapRow = G7PresentState.SnapBuf + (UINTN)Row * (UINTN)W;
-    CONST UINT32  *SrcRow  = (CONST UINT32 *)Pixels + (UINTN)Row * (UINTN)Pitch;
-    UINT32        RowChgX  = 0u;
-    BOOLEAN       RowRgb   = FALSE;
-
-    if (G7PresentSnapshotRow (SnapRow, SrcRow, W, NeedFull, &RowChgX, &RowRgb)) {
-      if (Row < FirstDirty) {
-        FirstDirty = Row;
-      }
-      EndDirty = Row + 1u;
-      if (!NeedFull && (!HasChangedPx || (!HasRgbChange && RowRgb))) {
-        ChangedSrcX  = RowChgX;
-        ChangedSrcY  = Row;
-        HasChangedPx = TRUE;
-        HasRgbChange = RowRgb;
-      }
-    }
-  }
-
-  if (!NeedFull && EndDirty == 0u) {
-    G7PresentState.SkippedFrames++;
-    return TRUE;
-  }
-
+  // Snapshot guest rows with zero compare-then-copy races and collect up to
+  // G7_PRESENT_MAX_BANDS disjoint vertical dirty bands (split across clean gaps
+  // >= G7_PRESENT_BAND_GAP_ROWS) plus per-band horizontal dirty extents.
+  BandCount = 0u;
   if (NeedFull) {
-    CopyMem (&Params, &FullParams, sizeof (Params));
+    for (UINT32 Row = 0u; Row < H; Row++) {
+      UINT32        *SnapRow = G7PresentState.SnapBuf + (UINTN)Row * (UINTN)W;
+      CONST UINT32  *SrcRow  = (CONST UINT32 *)Pixels + (UINTN)Row * (UINTN)Pitch;
+      UINT32        RowChgX  = 0u;
+      UINT32        RowMinX  = 0u;
+      UINT32        RowMaxX  = 0u;
+      BOOLEAN       RowRgb   = FALSE;
+      (VOID)G7PresentSnapshotRow (SnapRow, SrcRow, W, TRUE, FALSE,
+                                  &RowChgX, &RowRgb, &RowMinX, &RowMaxX);
+    }
+    Bands[0].FirstRow     = 0u;
+    Bands[0].EndRow       = H;
+    Bands[0].MinX         = 0u;
+    Bands[0].MaxX         = W;
+    Bands[0].ChangedSrcX  = 0u;
+    Bands[0].ChangedSrcY  = 0u;
+    Bands[0].HasChangedPx = FALSE;
+    Bands[0].HasRgbChange = FALSE;
+    BandCount             = 1u;
   } else {
-    if (!g7_present_region (
-           &Params,
-           W, H, W, SrcBytes,
-           Host->GopW, Host->GopH, Host->FbStride, DstBytes,
-           FirstDirty, EndDirty) ||
-        Params.src_width != W || Params.src_height != H || Params.src_pitch != W ||
-        Params.dst_width == 0u || Params.dst_height == 0u ||
-        Params.dst_pitch != Host->FbStride || Params.row_count == 0u ||
-        Params.first_row > Params.dst_height ||
-        Params.row_count > Params.dst_height - Params.first_row ||
-        Params.dst_x > Host->GopW || Params.dst_width > Host->GopW - Params.dst_x ||
-        Params.dst_y > Host->GopH || Params.dst_height > Host->GopH - Params.dst_y) {
-      G7PresentFailAbort (Host, "region-invalid", -10, FirstDirty, EndDirty, W, H);
-      return FALSE;
+    for (UINT32 Row = 0u; Row < H; Row++) {
+      UINT32        *SnapRow = G7PresentState.SnapBuf + (UINTN)Row * (UINTN)W;
+      CONST UINT32  *SrcRow  = (CONST UINT32 *)Pixels + (UINTN)Row * (UINTN)Pitch;
+      UINT32        RowChgX  = 0u;
+      UINT32        RowMinX  = W;
+      UINT32        RowMaxX  = 0u;
+      BOOLEAN       RowRgb   = FALSE;
+      BOOLEAN       StartsNewBand = (BandCount == 0u ||
+                                     (BandCount < G7_PRESENT_MAX_BANDS &&
+                                      Row >= Bands[BandCount - 1u].EndRow + G7_PRESENT_BAND_GAP_ROWS));
+      BOOLEAN       NeedRgbSample = (StartsNewBand || !Bands[BandCount - 1u].HasRgbChange);
+
+      if (G7PresentSnapshotRow (SnapRow, SrcRow, W, FALSE, NeedRgbSample,
+                                &RowChgX, &RowRgb, &RowMinX, &RowMaxX)) {
+        G7_PRESENT_BAND  *B;
+        if (StartsNewBand) {
+          B               = &Bands[BandCount++];
+          B->FirstRow     = Row;
+          B->EndRow       = Row + 1u;
+          B->MinX         = RowMinX;
+          B->MaxX         = RowMaxX;
+          B->ChangedSrcX  = RowChgX;
+          B->ChangedSrcY  = Row;
+          B->HasChangedPx = TRUE;
+          B->HasRgbChange = RowRgb;
+        } else {
+          B         = &Bands[BandCount - 1u];
+          B->EndRow = Row + 1u;
+          if (RowMinX < B->MinX) {
+            B->MinX = RowMinX;
+          }
+          if (RowMaxX > B->MaxX) {
+            B->MaxX = RowMaxX;
+          }
+          if (!B->HasChangedPx || (!B->HasRgbChange && RowRgb)) {
+            B->ChangedSrcX  = RowChgX;
+            B->ChangedSrcY  = Row;
+            B->HasChangedPx = TRUE;
+            B->HasRgbChange = RowRgb;
+          }
+        }
+      }
+    }
+
+    if (BandCount == 0u) {
+      G7PresentState.SkippedFrames++;
+      return TRUE;
     }
   }
 
-  // Submit frozen private snapshot (never guest VRAM) to AGX compute backend.
-  GpuResult = NULL;
-  UINT64 SubmitStart = G7PowerNowNs (Host);
-  MemoryFence ();
-  Rc = g7_present_submit (&Params, G7PresentState.SnapBuf, &GpuResult);
-  if (Rc != 0) {
-    G7PresentFailAbort (Host, "submit", Rc, W, H, Params.first_row, Params.row_count);
-    return FALSE;
+  // Pre-compute destination coverage to decide per-mode full verification.
+  TotalDstRows = 0u;
+  if (NeedFull) {
+    TotalDstRows = FullParams.dst_height;
+  } else {
+    for (UINT32 Bi = 0u; Bi < BandCount; Bi++) {
+      struct g7_present  CheckP;
+      if (!g7_present_region (
+             &CheckP,
+             W, H, W, SrcBytes,
+             Host->GopW, Host->GopH, Host->FbStride, DstBytes,
+             Bands[Bi].FirstRow, Bands[Bi].EndRow) ||
+          CheckP.src_width != W || CheckP.src_height != H || CheckP.src_pitch != W ||
+          CheckP.dst_width == 0u || CheckP.dst_height == 0u ||
+          CheckP.dst_pitch != Host->FbStride || CheckP.row_count == 0u ||
+          CheckP.first_row > CheckP.dst_height ||
+          CheckP.row_count > CheckP.dst_height - CheckP.first_row ||
+          CheckP.dst_x > Host->GopW || CheckP.dst_width > Host->GopW - CheckP.dst_x ||
+          CheckP.dst_y > Host->GopH || CheckP.dst_height > Host->GopH - CheckP.dst_y) {
+        G7PresentFailAbort (Host, "region-invalid", -10, Bands[Bi].FirstRow, Bands[Bi].EndRow, W, H);
+        return FALSE;
+      }
+      TotalDstRows += CheckP.row_count;
+    }
   }
 
-  // Guard GPU output pointer: non-NULL, aligned, and disjoint from GOP and source.
-  if (GpuResult == NULL || (((UINTN)GpuResult) & 3u) != 0u) {
-    G7PresentFailAbort (Host, "result-ptr", -11, (UINT32)(UINTN)GpuResult, 0u, W, H);
-    return FALSE;
-  }
-  if (G7PresentRangesOverlap ((UINTN)GpuResult, DstBytes, (UINTN)Host->FbBase, DstBytes)) {
-    G7PresentFailAbort (Host, "result-aliases-gop", -12, W, H, Host->GopW, Host->GopH);
-    return FALSE;
-  }
-  if (G7PresentRangesOverlap ((UINTN)GpuResult, DstBytes, (UINTN)G7PresentState.SnapBuf, G7_PRESENT_SNAP_BYTES) ||
-      G7PresentRangesOverlap ((UINTN)GpuResult, DstBytes, (UINTN)Pixels, GuestBytes)) {
-    G7PresentFailAbort (Host, "result-aliases-src", -13, W, H, Pitch, 0u);
-    return FALSE;
-  }
-  MemoryFence ();
-
-  // Verify output guards and independent CPU 30-bit reference before touching FbBase.
-  UINT64 VerifyStart = G7PowerNowNs (Host);
-  IsPartial  = (Params.row_count < Params.dst_height);
+  IsPartial  = (TotalDstRows < FullParams.dst_height);
   FullVerify = (G7PresentedFrames == 0u ||
                 ModeChanged ||
-                (IsPartial && G7PresentState.PartialFrames == 0u) ||
+                (IsPartial && G7PresentState.ModePartialFrames == 0u) ||
                 ((G7PresentedFrames + 1u) % G7_PRESENT_VERIFY_INTERVAL) == 0u);
-  SampleHash = G7_PRESENT_FNV_OFFSET;
-  if (!G7PresentVerifyOutput (
-         Host,
-         &Params,
-         G7PresentState.SnapBuf,
-         GpuResult,
-         ModeChanged,
-         FullVerify,
-         HasChangedPx,
-         ChangedSrcX,
-         ChangedSrcY,
-         &SampleHash)) {
-    return FALSE;
+  SampleHash        = G7_PRESENT_FNV_OFFSET;
+  FrameCopiedPixels = 0ULL;
+  CopyMem (&LogParams, &FullParams, sizeof (LogParams));
+
+  for (UINT32 Bi = 0u; Bi < BandCount; Bi++) {
+    CONST G7_PRESENT_BAND  *B = &Bands[Bi];
+    UINT32                 *GpuResult;
+    INT32                  Rc;
+    UINT64                 BandHash;
+    UINT32                 CopyX0;
+    UINT32                 CopyX1;
+
+    if (NeedFull) {
+      CopyMem (&Params, &FullParams, sizeof (Params));
+    } else {
+      (VOID)g7_present_region (
+              &Params,
+              W, H, W, SrcBytes,
+              Host->GopW, Host->GopH, Host->FbStride, DstBytes,
+              B->FirstRow, B->EndRow);
+    }
+
+    // Submit frozen private snapshot (never guest VRAM) to AGX compute backend.
+    GpuResult = NULL;
+    UINT64 SubmitStart = G7PowerNowNs (Host);
+    MemoryFence ();
+    Rc = g7_present_submit (&Params, G7PresentState.SnapBuf, &GpuResult);
+    if (Rc != 0) {
+      G7PresentFailAbort (Host, "submit", Rc, W, H, Params.first_row, Params.row_count);
+      return FALSE;
+    }
+
+    // Guard GPU output pointer: non-NULL, aligned, and disjoint from GOP and source.
+    if (GpuResult == NULL || (((UINTN)GpuResult) & 3u) != 0u) {
+      G7PresentFailAbort (Host, "result-ptr", -11, (UINT32)(UINTN)GpuResult, 0u, W, H);
+      return FALSE;
+    }
+    if (G7PresentRangesOverlap ((UINTN)GpuResult, DstBytes, (UINTN)Host->FbBase, DstBytes)) {
+      G7PresentFailAbort (Host, "result-aliases-gop", -12, W, H, Host->GopW, Host->GopH);
+      return FALSE;
+    }
+    if (G7PresentRangesOverlap ((UINTN)GpuResult, DstBytes, (UINTN)G7PresentState.SnapBuf, G7_PRESENT_SNAP_BYTES) ||
+        G7PresentRangesOverlap ((UINTN)GpuResult, DstBytes, (UINTN)Pixels, GuestBytes)) {
+      G7PresentFailAbort (Host, "result-aliases-src", -13, W, H, Pitch, 0u);
+      return FALSE;
+    }
+    MemoryFence ();
+
+    // Verify output guards and independent CPU 30-bit reference before touching FbBase.
+    UINT64 VerifyStart = G7PowerNowNs (Host);
+    BandHash = G7_PRESENT_FNV_OFFSET;
+    if (!G7PresentVerifyOutput (
+           Host,
+           &Params,
+           G7PresentState.SnapBuf,
+           GpuResult,
+           ModeChanged,
+           FullVerify,
+           B->HasChangedPx,
+           B->ChangedSrcX,
+           B->ChangedSrcY,
+           &BandHash)) {
+      return FALSE;
+    }
+    SampleHash = G7PresentFnvMixU32 (SampleHash, (UINT32)BandHash);
+    SampleHash = G7PresentFnvMixU32 (SampleHash, (UINT32)(BandHash >> 32));
+
+    if (NeedClear || B->MinX >= B->MaxX || B->MaxX > W) {
+      CopyX0 = 0u;
+      CopyX1 = Params.dst_width;
+    } else {
+      CopyX0 = (UINT32)(((UINT64)B->MinX * (UINT64)Params.dst_width + (UINT64)W - 1ULL) / (UINT64)W);
+      CopyX1 = (UINT32)(((UINT64)B->MaxX * (UINT64)Params.dst_width + (UINT64)W - 1ULL) / (UINT64)W);
+      if (CopyX1 > Params.dst_width) {
+        CopyX1 = Params.dst_width;
+      }
+      if (CopyX0 >= CopyX1) {
+        CopyX0 = 0u;
+        CopyX1 = Params.dst_width;
+      }
+    }
+
+    // Proven GPU success: CPU copy verified rows/columns to physical GOP scanout.
+    UINT64 CopyStart = G7PowerNowNs (Host);
+    G7PresentCopyToGop (Host, &Params, GpuResult, NeedClear, CopyX0, CopyX1);
+    G7SubmitNs += VerifyStart - SubmitStart;
+    G7VerifyNs += CopyStart - VerifyStart;
+    G7PanelNs  += G7PowerNowNs (Host) - CopyStart;
+
+    FrameCopiedPixels += (UINT64)(CopyX1 - CopyX0) * (UINT64)Params.row_count;
+    G7PresentState.SpotCursor++;
+    if (Bi == 0u) {
+      CopyMem (&LogParams, &Params, sizeof (LogParams));
+    } else {
+      LogParams.row_count = (Params.first_row + Params.row_count) - LogParams.first_row;
+    }
   }
 
-  // Proven GPU success: CPU copy verified rows to physical GOP scanout.
-  UINT64 CopyStart = G7PowerNowNs (Host);
-  G7PresentCopyToGop (Host, &Params, GpuResult, NeedClear);
-  G7SubmitNs += VerifyStart - SubmitStart;
-  G7VerifyNs += CopyStart - VerifyStart;
-  G7PanelNs  += G7PowerNowNs (Host) - CopyStart;
-
   G7PresentedFrames++;
+  if (ModeChanged) {
+    G7PresentState.ModePartialFrames = 0u;
+  }
   if (IsPartial) {
     G7PresentState.PartialFrames++;
+    G7PresentState.ModePartialFrames++;
   }
   if (FullVerify) {
     G7PresentState.VerifiedFrames++;
   }
-  G7PresentState.CopiedPixels    += (UINT64)Params.dst_width * (UINT64)Params.row_count;
+  G7PresentState.CopiedPixels    += FrameCopiedPixels;
   G7PresentState.LastW            = W;
   G7PresentState.LastH            = H;
   G7PresentState.LastGopW         = Host->GopW;
@@ -972,7 +1343,6 @@ G7PresentFrame (
   G7PresentState.Valid            = TRUE;
   G7PresentState.GpuOwnedDisplay  = TRUE;
   G7PresentState.LastStartNs      = Host->StartNs;
-  G7PresentState.SpotCursor++;
 
   Host->LastPresentW              = W;
   Host->LastPresentH              = H;
@@ -1001,16 +1371,16 @@ G7PresentFrame (
       G7PresentState.PartialFrames,
       G7PresentState.SkippedFrames,
       G7PresentState.VerifiedFrames,
-      Params.src_width,
-      Params.src_height,
+      LogParams.src_width,
+      LogParams.src_height,
       Pitch,
-      Params.dst_width,
-      Params.dst_height,
-      Params.dst_x,
-      Params.dst_y,
-      Params.dst_pitch,
-      Params.first_row,
-      Params.row_count,
+      LogParams.dst_width,
+      LogParams.dst_height,
+      LogParams.dst_x,
+      LogParams.dst_y,
+      LogParams.dst_pitch,
+      LogParams.first_row,
+      LogParams.row_count,
       G7PresentState.CopiedPixels,
       SampleHash
       ));

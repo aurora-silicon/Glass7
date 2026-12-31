@@ -279,10 +279,53 @@ static void copy_u64_aligned(void *dst, const void *src, uint64_t bytes)
         d[i] = s[i];
 }
 
-/* Volatile destination stores avoid freestanding byte-loop memcpy overhead and
- * prevent clang -O2 from emitting unaligned SIMD stur qN against Normal-NC DMA. */
+/* Strict-aligned 64-byte GPR bursts feed Normal-NC write-combining buffers
+ * without FP/SIMD registers or unaligned stur qN (which clang -O2 -mstrict-align
+ * audit rejects), while keeping volatile stores for unaligned head/tail words. */
 static void copy_u32_to_dma(uint32_t *dst, const uint32_t *src, uint32_t count)
 {
+#if defined(_M_ARM64) || defined(__aarch64__)
+    while (count > 0u && (((uintptr_t)dst & 15u) != 0u)) {
+        *(volatile uint32_t *)dst = *src;
+        dst++;
+        src++;
+        count--;
+    }
+    if (count >= 16u && (((uintptr_t)src & 7u) == 0u)) {
+        uint32_t rem = count >> 4;
+        __asm__ volatile (
+            "1:\n\t"
+            "ldp x9, x10, [%[s]]\n\t"
+            "ldp x11, x12, [%[s], #16]\n\t"
+            "ldp x13, x14, [%[s], #32]\n\t"
+            "ldp x15, x16, [%[s], #48]\n\t"
+            "add %[s], %[s], #64\n\t"
+            "stp x9, x10, [%[d]]\n\t"
+            "stp x11, x12, [%[d], #16]\n\t"
+            "stp x13, x14, [%[d], #32]\n\t"
+            "stp x15, x16, [%[d], #48]\n\t"
+            "add %[d], %[d], #64\n\t"
+            "subs %w[rem], %w[rem], #1\n\t"
+            "b.ne 1b\n\t"
+            : [s] "+&r"(src), [d] "+&r"(dst), [rem] "+&r"(rem)
+            :
+            : "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "cc", "memory"
+        );
+        count &= 15u;
+    }
+    while (count >= 2u && ((((uintptr_t)dst | (uintptr_t)src) & 7u) == 0u)) {
+        *(volatile uint64_t *)(void *)dst = *(const uint64_t *)(const void *)src;
+        dst += 2u;
+        src += 2u;
+        count -= 2u;
+    }
+    while (count > 0u) {
+        *(volatile uint32_t *)dst = *src;
+        dst++;
+        src++;
+        count--;
+    }
+#else
     uint32_t i = 0u;
 
     if ((((uintptr_t)dst | (uintptr_t)src) & 7u) == 0u) {
@@ -298,6 +341,7 @@ static void copy_u32_to_dma(uint32_t *dst, const uint32_t *src, uint32_t count)
         for (; i < count; ++i)
             d32[i] = src[i];
     }
+#endif
 }
 
 static uint64_t counter_hz(const struct agxw_g17_boot *boot)
@@ -1208,18 +1252,28 @@ int g7_present_open(struct agxw_g17_boot *boot,
     return G7P_SUBMIT_OK;
 }
 
-/* This surface has no CPU writers after clean_all_open_buffers. The range
- * is in complete rows, rounded out to cache lines within the private pages.
- * Do not clean stale CPU lines back over the newly completed GPU output. */
+/* This surface has no CPU writers after clean_all_open_buffers. Invalidate the
+ * rendered rows plus one adjacent guard row above and below (clamped strictly
+ * inside dst_mem) so top/bottom letterbox guards (e.g. 1280x800, 1920x1080) and
+ * partial-band boundary guards (e.g. 1728x1117 full-panel) observe live DRAM
+ * rather than stale CPU cache lines. Never clean stale CPU lines over GPU data. */
 static void acquire_rows(const struct g7_present *p)
 {
-#if defined(_M_ARM64) || defined(__aarch64__)
+#if (defined(_M_ARM64) || defined(__aarch64__)) && !defined(__APPLE__)
     uint64_t ctr;
     __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
     uintptr_t step = (uintptr_t)4 << ((ctr >> 16) & 15u);
     uintptr_t pitch = (uintptr_t)p->dst_pitch * sizeof(uint32_t);
-    uintptr_t start = (uintptr_t)g_psub.dst_mem.cpu + (p->dst_y + p->first_row) * pitch;
-    uintptr_t end = start + p->row_count * pitch;
+    uintptr_t base = (uintptr_t)g_psub.dst_mem.cpu;
+    uintptr_t limit = base + (uintptr_t)G7P_DST_SIZE;
+    uint32_t row_start = p->dst_y + p->first_row;
+    uint32_t row_end = row_start + p->row_count;
+    uintptr_t start = base + (uintptr_t)(row_start > 0u ? (row_start - 1u) : 0u) * pitch;
+    uintptr_t end = base + (uintptr_t)row_end * pitch;
+    if (pitch <= limit - end)
+        end += pitch;
+    if (end > limit)
+        end = limit;
     for (uintptr_t v = start & ~(step - 1u); v < end; v += step)
         __asm__ volatile("dc ivac, %0" :: "r"(v) : "memory");
     __asm__ volatile("dsb sy" ::: "memory");
@@ -1330,8 +1384,8 @@ int g7_present_submit(const struct g7_present *params,
     dirty_bytes = ((uint64_t)(src_y_last - src_y_first) * (uint64_t)params->src_pitch +
                    (uint64_t)params->src_width) * UINT64_C(4);
 
-    agxw_boot_clean_poc(boot, g_psub.params_mem.cpu, (size_t)G7P_PARAMS_SIZE);
-    agxw_boot_clean_poc(boot, g_psub.cdm_mem.cpu, (size_t)G7P_CDM_SIZE);
+    agxw_boot_clean_poc(boot, g_psub.params_mem.cpu, sizeof(g_psub.params_scratch));
+    agxw_boot_clean_poc(boot, g_psub.cdm_mem.cpu, G7P_CDM_DISPATCH_BYTES);
     agxw_boot_clean_poc(boot, g_psub.src_mem.cpu + (size_t)dirty_off, (size_t)dirty_bytes);
     agxw_boot_barrier(boot);
 
@@ -1446,7 +1500,10 @@ int g7_present_submit(const struct g7_present *params,
                                       AGXW_G17_JOB_ERR_TIMEOUT, AGXW_G17_JOB_ERR_TIMEOUT,
                                       tag, 1, elapsed_us, polls);
             }
-            agxw_g17_boot_sleep(boot, G7P_SUBMIT_POLL_STEP_US);
+            agxw_g17_boot_sleep(boot,
+                                polls <= G7P_SUBMIT_FAST_POLL_COUNT
+                                    ? G7P_SUBMIT_FAST_POLL_STEP_US
+                                    : G7P_SUBMIT_POLL_STEP_US);
             continue;
         }
 

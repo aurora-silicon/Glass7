@@ -4,6 +4,9 @@
 STATIC VOID G7PresentBench (UINT64 Bytes, UINT32 Count) {
   STATIC UINT32 Length;
   STATIC UINT32 Crc = ~0u;
+  if (Count > 8u) {
+    Count = 8u;
+  }
   for (UINT32 I = 0; I < Count; ++I, Bytes >>= 8) {
     if ((UINT8)Bytes != '\n') {
       if (Length < 256) {
