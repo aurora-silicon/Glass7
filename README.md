@@ -39,10 +39,10 @@ The default is one translated CPU. On a powered J516c, Windows 7 SP1 x64
 reached the desktop and verified work on all 16 M3 Max cores with the
 experimental [offline SMP translator](docs/j516c.md#processor-and-display-checks).
 The two-CPU translator reached the shell sooner on the same disk image.
-The experimental [Arm shadow paging profile](docs/hardware.md#windows-7-shadow-paging-on-16-cores-31-december-2026)
-reduced the average time to the shell report by about 26% across two
-16-core boots per profile. Both hardware runs needed the lab's backup
-exit timer. Software translation of guest addresses remains the default.
+The 16-core profile uses [Arm shadow paging](docs/hardware.md#windows-7-shadow-paging-on-16-cores-31-december-2026)
+by default. Use `--no-hw-mmu` for a software control. A firmware timer
+issue affected serial exit and cooling delays in the initial hardware MMU
+runs, so those timings cannot establish the speedup from shadow paging.
 
 ## Graphics on J516c
 

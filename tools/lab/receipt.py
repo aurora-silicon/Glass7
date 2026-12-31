@@ -213,7 +213,7 @@ def hw_mmu_result(s, count):
 
 def inspect(run, target, *, require_work=False, require_display=False,
             require_network=False, require_interpreter=False, require_smp_jit=False, cpus=None,
-            require_hw_mmu=False):
+            require_hw_mmu=False, require_serial_exit=False):
     def load(name):
         return json.loads((run / name).read_bytes())
 
@@ -320,6 +320,7 @@ def inspect(run, target, *, require_work=False, require_display=False,
     smp = not radio and "AuroraCsmCore.c" in profile_info
     count = 2 if smp else 1
     shadow = "AuroraCsmHwMmu.c" in profile_info
+    require(not require_serial_exit or shadow, "expected the 16-core shadow paging profile")
     if (run / "smp.json").exists() or cpus is not None or shadow or require_hw_mmu:
         require(smp and (run / "smp.json").is_file(), "missing physical SMP profile")
         config = load("smp.json")
@@ -328,6 +329,9 @@ def inspect(run, target, *, require_work=False, require_display=False,
                 "physical CPU count mismatch")
         require(config.get("hw_mmu", False) is shadow and (not require_hw_mmu or shadow)
                 and (not shadow or count == 16), "hardware MMU profile mismatch")
+        if "serial_exit" in config:
+            require(shadow and config["serial_exit"] is True, "serial exit profile mismatch")
+            require_serial_exit = True
         require_smp_jit = True
     if shadow:
         extra["hw_mmu"] = hw_mmu_result(s, count)
@@ -355,6 +359,16 @@ def inspect(run, target, *, require_work=False, require_display=False,
                       and s.rfind(b"[GXPSMP] cpu=") < s.find(b"[CSM-POWER] close ack=1")
                       and [int(i) for i, _ in counts] == list(range(count)) and instructions[0] > 0
                       and b"[GXPSMP] park failure" not in s)
+        if require_serial_exit:
+            # The old COM1 completion timer produced the same user-exit code.
+            # Require a live firmware timer and the actual ConIn handler.
+            timer = b"[G7] EFI cooling timer ready\n"
+            chord = b"[G7] ConIn exit chord\n"
+            extra["serial_exit"] = (shadow and workers_ok and extra["smp_jit"]["exit_reason"] == 3
+                                    and s.count(timer) == s.count(chord) == 1
+                                    and launch < s.find(timer) < s.find(chord) < parked[0].start()
+                                    and b"[G7] Lab complete, requesting firmware exit" not in s)
+            outcome = outcome and extra["serial_exit"]
         if count > 2:
             bsp = re.findall(rb"\[GXPCORE\] bsp=0x([0-9A-Fa-f]+) p=1 secondary=\d+", s)
             online = re.findall(rb"\[CSM\] SMP: vCPU(\d+) online on MPIDR=0x([0-9A-Fa-f]+) \(NT worker\)", s)
@@ -417,10 +431,13 @@ if __name__ == "__main__":
                         help="require this many distinct physical cores and verified guest CPUs")
     parser.add_argument("--require-hw-mmu", action="store_true",
                         help="require shadow page fills and restored EL1 state on every physical CPU")
+    parser.add_argument("--require-serial-exit", action="store_true",
+                        help="require firmware timer and Ctrl-] exit evidence on a shadow paging run")
     args = parser.parse_args()
     result = inspect(args.run, args.target, require_work=args.require_work,
                      require_display=args.require_display, require_network=args.require_network,
                      require_interpreter=args.require_interpreter, require_smp_jit=args.require_smp_jit,
-                     cpus=args.cpus, require_hw_mmu=args.require_hw_mmu)
+                     cpus=args.cpus, require_hw_mmu=args.require_hw_mmu,
+                     require_serial_exit=args.require_serial_exit)
     print(json.dumps(result, indent=2))
     raise SystemExit(0 if result["passed"] else 1)

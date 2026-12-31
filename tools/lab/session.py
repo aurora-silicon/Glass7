@@ -147,8 +147,8 @@ def stage(args):
             (tmp / f"{name}.json").write_text(json.dumps(data, indent=2) + "\n")
         if args.cpus:
             smp = {"physical_cpus": args.cpus}
-            if args.hw_mmu:
-                smp["hw_mmu"] = True
+            if "AuroraCsmHwMmu.c" in changes:
+                smp.update(hw_mmu=True, serial_exit=True)
             (tmp / "smp.json").write_text(json.dumps(smp) + "\n")
         tmp.rename(out)
 
@@ -167,5 +167,6 @@ if __name__ == "__main__":
     variant.add_argument("--smp-jit", action="store_true", help="match the offline SMP translator")
     parser.add_argument("--cpus", type=int, choices=PHYSICAL_CPUS,
                         help="match the physical core count passed to prepare.py with --smp-jit")
-    parser.add_argument("--hw-mmu", action="store_true", help="match the EL1 shadow paging build")
+    parser.add_argument("--hw-mmu", action=argparse.BooleanOptionalAction,
+                        help="match preparation (enabled by default with --smp-jit --cpus 16)")
     stage(parser.parse_args())

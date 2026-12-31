@@ -61,8 +61,10 @@ def export(mu, out, guest):
         tree.rename(out)
 
 
-def compose(source, out, interpreter=False, *, smp=False, smp_jit=False, cpus=None, hw_mmu=False):
+def compose(source, out, interpreter=False, *, smp=False, smp_jit=False, cpus=None, hw_mmu=None):
     """Apply NT6 changes to a private copy with Mu's own restart and cooling policy."""
+    if hw_mmu is None:
+        hw_mmu = smp_jit and cpus == 16
     if hw_mmu and (not smp_jit or cpus != 16 or smp or interpreter):
         raise ValueError("--hw-mmu requires --smp-jit --cpus 16")
     if cpus is not None and (not smp_jit or cpus not in PHYSICAL_CPUS):
@@ -138,8 +140,8 @@ if __name__ == "__main__":
                          help="experimental offline SMP translator for installed x64 disks (default 2 CPUs)")
     parser.add_argument("--cpus", type=int, choices=PHYSICAL_CPUS,
                         help="use one physical J516c core per vCPU with --smp-jit")
-    parser.add_argument("--hw-mmu", action="store_true",
-                        help="require experimental EL1 shadow paging on all 16 physical cores")
+    parser.add_argument("--hw-mmu", action=argparse.BooleanOptionalAction,
+                        help="EL1 shadow paging (default with --smp-jit --cpus 16 only)")
     args = parser.parse_args()
     output = args.out.resolve()
     if output.exists() or args.out.is_symlink() or output.is_relative_to(HERE.parent):

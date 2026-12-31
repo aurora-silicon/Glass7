@@ -1,52 +1,57 @@
 --- a/AuroraCsmUefiHost.c
 +++ b/AuroraCsmUefiHost.c
-@@ -183,4 +183,6 @@
-   UINT8                              PrevMouseBtns;
-   UINT8                              EscChordCount;
-+  UINTN                              LabEndMatch;
-+  UINT64                             LabEndNs;
+@@ -2221,4 +2221,5 @@
+     if (!H->PowerTimerReady && !EFI_ERROR (gBS->CheckEvent (H->PowerTimer))) {
+       H->PowerTimerReady = TRUE;
++      DEBUG ((DEBUG_ERROR, "[G7] EFI cooling timer ready\r\n"));
+     }
+     if (H->PowerTimerReady &&
+@@ -2386,5 +2387,5 @@
+ }
  
-   // Aura EL2 CSM/TSO state
-@@ -2392,4 +2394,11 @@
- 
-   PollLegacyPower (H, NowNs);
-+  // The host normally sends Ctrl-] twice after the lab script completes.
-+  // If ConIn misses it, request the same orderly shutdown from the BSP.
-+  if (H->LabEndNs && NowNs - H->LabEndNs >= 12000000000ULL && MaxEvents) {
-+    DEBUG ((DEBUG_ERROR, "[G7] Lab complete, requesting firmware exit\r\n"));
-+    Events[0].Kind = CSM_INPUT_EXIT_REQUEST;
-+    return 1;
-+  }
- 
-   if (H->StartNs == 0ULL) {
-@@ -2588,7 +2597,18 @@
- 
- STATIC void UefiSerialOut (void *Ctx, CSM_U8 Byte) {
--  (void)Ctx;
-+  UEFI_CSM_HOST_CTX *H = (UEFI_CSM_HOST_CTX *)Ctx;
-+  STATIC CONST CHAR8 End[] = "GLASS7_RUN_END RC=";
-   if (CsmGetVcpuId () != 0u) {
-     return;
-+  }
-+  if (!H->LabEndNs) {
-+    if (Byte == End[H->LabEndMatch]) {
-+      if (++H->LabEndMatch == sizeof (End) - 1) {
-+        H->LabEndNs = UefiNowNs (H);
-+        H->LabEndMatch = 0;
-+      }
-+    } else {
-+      H->LabEndMatch = (Byte == End[0]);
-+    }
+-STATIC CSM_U32 UefiPollInput (void *Ctx, CSM_INPUT_EVENT *Events, CSM_U32 MaxEvents) {
++STATIC CSM_U32 G7PollFirmwareInput (void *Ctx, CSM_INPUT_EVENT *Events, CSM_U32 MaxEvents) {
+   UEFI_CSM_HOST_CTX  *H = (UEFI_CSM_HOST_CTX *)Ctx;
+   CSM_U32            Count = 0;
+@@ -2554,4 +2555,5 @@
+         H->EscChordCount++;
+         if (H->EscChordCount >= 2u) {
++          DEBUG ((DEBUG_ERROR, "[G7] ConIn exit chord\r\n"));
+           Events[Count++].Kind = CSM_INPUT_EXIT_REQUEST;
+           break;
+@@ -2584,4 +2586,24 @@
    }
-   if (Byte == '\r' || Byte == '\n' || (Byte >= 0x20 && Byte <= 0x7E)) {
-@@ -3122,5 +3142,5 @@
+ 
++  return Count;
++}
++
++// Aura delivers Mu's firmware timer only with Mu's vector table active.
++// Both TerminalDxe and the cooling delay depend on that timer. Only the
++// BSP polls input, outside translated code. Leave TTBR0/TTBR1 untouched.
++STATIC CSM_U32 UefiPollInput (void *Ctx, CSM_INPUT_EVENT *Events, CSM_U32 MaxEvents) {
++  UEFI_CSM_HOST_CTX *H = (UEFI_CSM_HOST_CTX *)Ctx;
++  CSM_MACHINE *M = H->Machine;
++  if (M == NULL || !M->HwMmuEnabled) {
++    return G7PollFirmwareInput (Ctx, Events, MaxEvents);
++  }
++
++  UINT64 SavedVbar;
++  __asm__ volatile ("mrs %0, vbar_el1\n\tmsr vbar_el1, %1\n\tisb"
++                    : "=&r" (SavedVbar) : "r" (M->HwMmuOrigVbarEl1) : "memory");
++  // A read-only HVC lets Aura reflect an already pending timer on return.
++  (VOID)QueryAuraCsmCaps (NULL, NULL, NULL);
++  CSM_U32 Count = G7PollFirmwareInput (Ctx, Events, MaxEvents);
++  __asm__ volatile ("msr vbar_el1, %0\n\tisb" : : "r" (SavedVbar) : "memory");
+   return Count;
+ }
+@@ -3122,5 +3144,5 @@
    // This profile requires a separate trampoline slot for each worker.
    ReqVcpus = MIN (GXP_NCPU, EFI_PAGE_SIZE / sizeof (UEFI_AP_BOOT_BLOCK));
 -  WantHwMmu = FALSE;
 +  WantHwMmu = TRUE;
    H->CsmBootDeviceOrder = AURORA_CSM_BOOT_HDD_FIRST;
    H->CsmNicEnable = H->CsmPxeEnable = H->CsmAudioEnable = FALSE;
-@@ -3697,7 +3717,11 @@
+@@ -3697,7 +3719,11 @@
  
  #if defined(__aarch64__) || defined(_M_ARM64)
 -    // Launch one PSCI worker per secondary core.
@@ -60,7 +65,7 @@
 +    if (M->NumVcpus == GXP_NCPU && H->NumVcpus > 1 && H->TsoActive && ShadowReady &&
          M->JitEnabled && H->UseCntpct && H->NumVcpus == GXP_NCPU &&
          H->ApTrampolinePage != NULL && H->ApBootBlocks != NULL) {
-@@ -3754,10 +3778,10 @@
+@@ -3754,10 +3780,10 @@
            }
            if (Ap != NULL && __atomic_load_n (&Ap->HostOnline, __ATOMIC_ACQUIRE) != 0u &&
 -              Ap->Jit != NULL) {
@@ -73,7 +78,7 @@
 +            DEBUG ((DEBUG_ERROR, "[CSM] SMP: vCPU%u failed JIT/MMU startup (MPIDR=0x%lx)\r\n", v, H->ApMpidrs[v]));
              break;
            }
-@@ -3775,5 +3799,5 @@
+@@ -3775,5 +3801,5 @@
      if (H->UseCntpct && H->GxpBspP && H->GxpPCores == MIN (12u, GXP_NCPU) &&
          H->NumVcpus == GXP_NCPU && M->NumVcpus == GXP_NCPU &&
 -        H->LaunchedAps == M->GxpWorkers) {
