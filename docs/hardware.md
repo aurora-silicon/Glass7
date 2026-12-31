@@ -1264,11 +1264,47 @@ QEMU and Aurora CSM. The Metal host independently matched the pattern in
 scanout. This does not identify the cause of the J516c failure or verify
 every RenderKm operation. The opt-in 1728×1117 profile passed on QEMU
 only. One Aurora panel run failed readback and another stalled before the
-desktop. The revised probe has not run on the J516c.
+desktop. The next section covers the subsequent J516c run.
 
 ~~~text
 Signed miniport  8ffa06d847795f0a350615e564508e6c8849872f37911e5e4063d9c4e1d46dec
 G7GFX            5a76d0949d5cb5eb81e0cb964371457ec01ea79ef8cc1ae4e278125ee357be26
 Windows COM1     bc5f10451c1ce3eb943852b19c8633ade03a59dedc9b63e66f03f9672a0db430
 Aurora CSM JSON  5d96dd8cbf056b5de41bae180415fc78353fe70559721b1bddbaa743143d2640
+~~~
+
+## J516c WDDM 1.1 drawing retest, 2026-12-31
+
+**The 800×600×32 test passed on the M3 Max.** The RAM-only trial used
+`4fbbbc7` with the miniport and G7GFX hashes above. It packed 31,485
+changed pages into 1,968 slots. All 2,411 changed 64 KiB blocks matched
+the disposable image when reconstructed locally. Windows 7 SP1 x64
+started Explorer, returned WDDM 1105 twice and read back all five
+colors correctly. The USB guest log matched the QEMU and Aurora CSM
+logs byte for byte. Both the raster code and desktop timing changed
+between trials, so this result does not isolate the earlier failure.
+
+The last G15C sample had 600 frames and 10 verified conversions. The
+system D3D9 and 9Ex tests failed and DWM composition was off. This
+trial used the original user-mode DLL that declines OpenAdapter. It
+does not qualify 3D rendering, Aero or the 1728×1117 WDDM profile.
+
+All 3,717 writes remained in RAM. Windows restarted normally, all
+15 secondary CPUs parked and the GPU powered down. Arch returned after
+113 seconds. The sealed 24 GiB base, GPT, boot files, overlay map and
+35,607 live blocks matched before and after the trial. The temporary
+files were removed before launching the installed XDDM desktop. The
+paired USB console confirmed 16 CPUs, Explorer, 1728×1117×32 and a
+running display driver with no PnP error or pending restart. The last
+54 desktop samples included 272 more G15C frames and two checks.
+
+~~~text
+Trial image      d755c4f807daef269dfcadc56bc3c3615565c6066035f9d6c8e2c61e90d64145
+Trial Aura       5e9fc95ae5859b9f34bebaad669c5924e5fb8ca039c77beac2b82e48491b7841
+Trial Mu         8d907e3dddfd035fecc73317063067f33dd87922639241b69cfdded9fd2f4a81
+Windows COM1     bc5f10451c1ce3eb943852b19c8633ade03a59dedc9b63e66f03f9672a0db430
+Firmware record  8752717d0379dea4c06b835b4d4087515cb913d2d3bb33da9efa75099b15ac94
+Trial JSON       655a68c21a59c72861915401d262a65a14fc8c9e21f2e7905c7635d45078b666
+Restored monitor c76907239a2c540bfb73758c89b4c7a3b8d946112c6b031240362c496604b70b
+Restored USB     816bb13fceb64416c9bd2c2fe8f9a3be9263ce07a2ec03d0ff781059044ddbd5
 ~~~
