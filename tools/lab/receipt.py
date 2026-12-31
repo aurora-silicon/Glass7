@@ -85,7 +85,7 @@ def work_result(s, target, count):
                 pixels_verified=4096 if display else 0)
 
 
-def input_result(s, target):
+def input_result(s, target, *, require_scroll=False):
     # Pair a single foreground test with native reports in this boot. The
     # bridge's trackpad metadata alone says nothing about event delivery.
     minor, build = BUILDS[target]
@@ -99,10 +99,20 @@ def input_result(s, target):
     move = b"[G7INPUT] MOVE_OK"
     click = b"[G7INPUT] CLICK_OK button=LEFT"
     drag = b"[G7INPUT] DRAG_OK button=LEFT"
-    wheel = b"[G7INPUT] WHEEL_OK optional=1"
     ready = b"[G7INPUT] READY NT=6.%d build=%d arch=x64 timeout=150 move_px=32" % (minor, build)
-    end = rb"\[G7INPUT\] END pass=1 result=ok key=1 move=1 click=1 drag=1 wheel=%d ms=\d+" % (wheel in tags)
-    milestones = [key, move, click, drag] + ([wheel] if wheel in tags else [])
+    milestones = [key, move, click, drag]
+    up, down = b"[G7INPUT] SCROLL_UP_OK", b"[G7INPUT] SCROLL_DOWN_OK"
+    vertical = ready + b" scroll=vertical" in tags
+    if vertical:
+        ready += b" scroll=vertical"
+        milestones.extend([up, down])
+    # Old recordings accepted even a single horizontal wheel message.
+    # Preserve their basic input verdict without granting a scroll pass.
+    legacy = b"[G7INPUT] WHEEL_OK optional=1"
+    if not vertical and legacy in tags:
+        milestones.append(legacy)
+    wheel = (up in tags and down in tags) if vertical else legacy in tags
+    end = rb"\[G7INPUT\] END pass=1 result=ok key=1 move=1 click=1 drag=1 wheel=%d ms=\d+" % wheel
     messages = (s.count(start) == 1 and len(tags) == len(milestones) + 2
                 and tags[0] == ready and sorted(tags[1:-1]) == sorted(milestones)
                 and tags.index(click) < tags.index(drag)
@@ -121,8 +131,19 @@ def input_result(s, target):
     delta = [int(b) - int(a) for a, b in zip(initial[-1], sample)] if initial else []
     native = bool(delta and all(d >= minimum for d, minimum in zip(delta, (2, 2, 3, 3))))
     fw_ready = b"[AURORA MTP] TRACKPAD iface=1 bootstrap OK ready=1!" in before
-    return dict(passed=bool(messages and native), keyboard=key in tags, movement=move in tags,
-                click=click in tags, drag=drag in tags, wheel=wheel in tags, native_reports=native,
+    # Count only two-finger displacements in the negotiated wheel stream
+    # during the foreground check. Status reports and taps are insufficient.
+    active = window.partition(ready + b"\n")[2].partition(b"[G7INPUT] END ")[0]
+    lines = [int(v) for v in re.findall(
+        rb"^\[GESTURE\] tap=0 right=0 held=0 left=0 scroll=(-?[1-4]) mouse=3$", active, re.M)]
+    positive = sum(v for v in lines if v > 0)
+    negative = -sum(v for v in lines if v < 0)
+    scroll = bool(vertical and wheel and positive >= 2 and negative >= 2 and messages and native)
+    passed = scroll if vertical or require_scroll else bool(messages and native)
+    return dict(passed=passed, keyboard=key in tags, movement=move in tags,
+                click=click in tags, drag=drag in tags, wheel=wheel, native_reports=native,
+                vertical_scroll=scroll, wheel_up=up in tags, wheel_down=down in tags,
+                firmware_wheel_steps=dict(positive=positive, negative=negative),
                 trackpad_ready=fw_ready,
                 counter_deltas=dict(zip(("keyboard", "transitions", "trackpad", "moves"), delta)))
 
@@ -131,7 +152,11 @@ def display_result(s):
     # Restrict parsing to the bounded offline exercise. The serial log may
     # also contain unrelated firmware diagnostics and the final shell report.
     section = s.partition(b"[G7LAB] gfx_exit=0")[2].split(b"[G7LAB] NT=", 1)[0]
-    size = re.search(rb"LIVE_W=(\d+)\nLIVE_H=(\d+)\nLIVE_BPP=(\d+)\n", section)
+    # Firmware samples can land between individual COM1 lines even when
+    # the application writes a single display report. Keep the field order.
+    report = re.sub(rb"^\[(?:GXPCORE|INPUT|CSM-LIVE \d+s|CSM-POWER)\] [^\n]*\n",
+                    b"", section, flags=re.M)
+    size = re.search(rb"^LIVE_W=(\d+)\nLIVE_H=(\d+)\nLIVE_BPP=(\d+)\n", report, re.M)
     w, h, bpp = map(int, size.groups()) if size else (0, 0, 0)
     ok = (w >= 640 and h >= 480 and bpp >= 16 and
           all(tag in section.splitlines() for tag in (b"READBACK_POINTS_PASSED=5",
@@ -255,7 +280,10 @@ def hw_mmu_result(s, count):
 
 def inspect(run, target, *, require_work=False, require_display=False,
             require_network=False, require_interpreter=False, require_smp_jit=False, cpus=None,
-            require_hw_mmu=False, require_serial_exit=False, require_input=False):
+            require_hw_mmu=False, require_serial_exit=False, require_input=False, require_scroll=False,
+            require_nvme=False):
+    require_input = require_input or require_scroll
+
     def load(name):
         return json.loads((run / name).read_bytes())
 
@@ -272,10 +300,19 @@ def inspect(run, target, *, require_work=False, require_display=False,
                 (run / f"identity-{stage}.log").read_text().splitlines(), "identity mismatch")
     require([v for k, v in manifest["defines"].items() if "_ANS_" in k or k.endswith("_ANS")]
             == ["FALSE"] * 5 and not profile["xfer"]["inbox"], "storage policy")
-    image = "glass7.hdd" if "glass7.hdd" in inputs else "glass7.iso"
+    if require_nvme:
+        require(target == "win7" and require_smp_jit and cpus == 16 and require_hw_mmu
+                and require_serial_exit and set(inputs) == {"tpmtfw-j516c.bin"},
+                "expected only trackpad firmware on USB for a 16-core offline Windows 7 boot")
+        disk_info = load("disk.json")
+        require(set(disk_info) == {"glass7.hdd"} and
+                re.fullmatch("[a-f0-9]{64}", disk_info["glass7.hdd"]), "missing NVMe reference digest")
+    image = "glass7.hdd" if require_nvme or "glass7.hdd" in inputs else "glass7.iso"
     served = run / "serve"
     radio = "j516wifi.bin" in inputs
-    inventory = {image, "tpmtfw-j516c.bin"}
+    inventory = {"tpmtfw-j516c.bin"}
+    if not require_nvme:
+        inventory.add(image)
     if radio:
         inventory.update({"j516wifi.bin", "g9join.buf"})
         overlay = load("overlay.json")
@@ -352,6 +389,24 @@ def inspect(run, target, *, require_work=False, require_display=False,
             network["miniport_bound"] = b"[G7] G7NET lease verified build=%d\n" % BUILDS[target][1] in s
             outcome = outcome and network["miniport_bound"]
     extra = {}
+    if require_nvme:
+        # The final controller report is emitted after all workers join.
+        # A host disk read or fallback invalidates the local boot claim.
+        bound = b"G7NVME: GPT pair, seal and boot verified, 24 GiB read-only fence active"
+        opened = b"G7NVME: opened local image"
+        closed = re.findall(rb"G7NVME: closed reads=(\d+) high=([a-fA-F0-9]+)", c)
+        final = re.findall(rb"G7NVME: reads=(\d+) high=([a-fA-F0-9]+) writes=0 failed=0 shutdown=1", c)
+        require(c.count(bound) == c.count(opened) == 1 and len(closed) == 1
+                and closed == final and int(final[0][0]) > 0 and int(final[0][1], 16) < 24 << 30
+                and c.index(bound) < c.index(opened) < c.index(b"G7NVME: closed")
+                < c.index(b"G7NVME: reads=") < c.rfind(b"HV: All CPUs exited")
+                and b"[G7] volatile IDE, 24576 MiB" in s, "missing verified NVMe open, reads or shutdown")
+        calls = [json.loads(line) for line in (run / "boot/xfer-commands.jsonl").read_bytes().splitlines()]
+        require(any(row["cmd"] == "PREAD" and row["stream"] == "tpmtfw-j516c.bin" for row in calls)
+                and all(row.get("tag") != 2 and row.get("stream") != "glass7.hdd"
+                        and row["cmd"] != "PUT" for row in calls), "unexpected USB disk activity")
+        extra["nvme"] = dict(reads=int(final[0][0]), highest_offset=int(final[0][1], 16),
+                             read_only=True, usb_disk_commands=0, controller_closed=True)
     profile_info = load("overlay.json")
     if profile_info.get("schema") == "glass7.firmware.agx.v1":
         require(not radio and manifest["defines"].get(
@@ -437,7 +492,7 @@ def inspect(run, target, *, require_work=False, require_display=False,
         outcome = outcome and extra["display"]["passed"]
     if require_input or b"[G7LAB] step=input_start" in s or b"[G7INPUT] " in s:
         require(not radio and target in BUILDS and image == "glass7.hdd", "expected an offline desktop")
-        extra["input"] = input_result(s, target)
+        extra["input"] = input_result(s, target, require_scroll=require_scroll)
         outcome = outcome and extra["input"]["passed"]
     if require_network or b"[G7LAB] net_start " in s:
         require(radio and image == "glass7.hdd", "expected a radio desktop")
@@ -450,7 +505,7 @@ def inspect(run, target, *, require_work=False, require_display=False,
         outcome = outcome and network["guest_confirmed"]
     return dict(**extra, network=network, bridge_requested=bridge_requested or (image == "glass7.hdd" and target in BUILDS),
                 target=target, model="J516c", mu=manifest["source"]["commit"],
-                firmware_sha256=fw, image_sha256=inputs[image],
+                firmware_sha256=fw, image_sha256=(disk_info if require_nvme else inputs)[image],
                 serial_sha256=digest(serial), observed_x64_s=long_mode[:1],
                 aperture_guarded=b"[G7] J516c aperture guarded\n" in s,
                 sampled_high_half=kernel, winpe=pe, winpe_com1=com1, desktop=desktop, guest_bridge=bridge,
@@ -465,10 +520,14 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("run", type=Path)
     parser.add_argument("target", choices=[*BUILDS, "bootcheck"])
+    parser.add_argument("--require-nvme", action="store_true",
+                        help="require a local, fenced read-only image and no USB disk commands")
     parser.add_argument("--require-work", action="store_true", help="require CPU affinity and GDI readback")
     parser.add_argument("--require-display", action="store_true", help="also require a temporary mode round trip")
     parser.add_argument("--require-input", action="store_true",
                         help="require native reports and Windows Space, pointer travel and left-button drag")
+    parser.add_argument("--require-scroll", action="store_true",
+                        help="also require vertical wheel travel both ways in firmware and Windows")
     parser.add_argument("--require-network", action="store_true", help="also require Windows DHCP confirmation")
     engine = parser.add_mutually_exclusive_group()
     engine.add_argument("--require-interpreter", action="store_true",
@@ -486,6 +545,8 @@ if __name__ == "__main__":
                      require_display=args.require_display, require_network=args.require_network,
                      require_interpreter=args.require_interpreter, require_smp_jit=args.require_smp_jit,
                      cpus=args.cpus, require_hw_mmu=args.require_hw_mmu,
-                     require_serial_exit=args.require_serial_exit, require_input=args.require_input)
+                     require_serial_exit=args.require_serial_exit, require_input=args.require_input,
+                     require_scroll=args.require_scroll,
+                     require_nvme=args.require_nvme)
     print(json.dumps(result, indent=2))
     raise SystemExit(0 if result["passed"] else 1)

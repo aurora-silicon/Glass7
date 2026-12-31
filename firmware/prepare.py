@@ -128,6 +128,7 @@ def compose(source, out, interpreter=False, *, smp=False, smp_jit=False, cpus=No
     shutil.copyfile(source / CSM / "AuroraCsmBridgeDeps.c", out / "AuroraCsmBridgeDeps.c")
     shutil.copyfile(source / PKG / "Application/AuroraBios/AuroraMtpInput.c", out / "Glass7Mtp.inc")
     patch(HERE / "j516c-trackpad.patch")
+    patch(HERE / "ps2-wheel.patch")
 
 
 if __name__ == "__main__":

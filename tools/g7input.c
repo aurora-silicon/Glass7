@@ -7,7 +7,7 @@
  *   1. Space key press + release (WM_KEYDOWN non-repeat + WM_KEYUP, VK_SPACE)
  *   2. Pointer movement (WM_MOUSEMOVE after startup settle + anchor)
  *   3. Left-button drag and release inside the client area
- *   4. Optional scroll wheel / two-finger scroll (WM_MOUSEWHEEL / WM_MOUSEHWHEEL)
+ *   4. Two-finger vertical scrolling in both directions (WM_MOUSEWHEEL)
  *
  * Safety & privacy contract:
  * - No global input hooks, no Raw Input, no SetCapture, no GetAsyncKeyState.
@@ -22,9 +22,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
-#ifndef WM_MOUSEHWHEEL
-#define WM_MOUSEHWHEEL 0x020Eu
-#endif
+#define SCROLL_TARGET (2 * WHEEL_DELTA)
 
 __declspec(dllimport) LONG NTAPI RtlGetVersion(OSVERSIONINFOW *);
 
@@ -97,7 +95,7 @@ typedef struct {
     int dragged;
     int drag_passed;
 
-    int wheel_seen;
+    int wheel_up, wheel_down;
 } APP_STATE;
 
 static APP_STATE g;
@@ -283,6 +281,10 @@ static void draw_card(HDC dc, const RECT *card,
     }
 }
 
+static int scroll_passed(void) {
+    return g.wheel_up >= SCROLL_TARGET && g.wheel_down >= SCROLL_TARGET;
+}
+
 static void paint_scene(HDC dc, const RECT *rc) {
     char buf[128];
     RECT r, card;
@@ -358,7 +360,7 @@ static void paint_scene(HDC dc, const RECT *rc) {
     if (g.all_passed) {
         fill_solid(dc, &r, RGB(22, 138, 60));
         draw_text_box(dc, g.font_badge, RGB(255, 255, 255), &r,
-                      "ALL 3 REQUIRED INPUT CHECKS PASSED - CLOSING...",
+                      "ALL 4 INPUT CHECKS PASSED - CLOSING...",
                       DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     } else if (!g.has_focus) {
         fill_solid(dc, &r, RGB(235, 160, 0));
@@ -369,7 +371,7 @@ static void paint_scene(HDC dc, const RECT *rc) {
         fill_solid(dc, &r, RGB(24, 34, 48));
         frame_solid(dc, &r, RGB(54, 74, 102), 1);
         draw_text_box(dc, g.font_body, RGB(210, 226, 245), &r,
-                      "Complete the 3 required checks below in any order (wheel is optional).",
+                      "Complete all four checks in any order. Keep the pointer inside the window.",
                       DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     }
 
@@ -455,23 +457,25 @@ static void paint_scene(HDC dc, const RECT *rc) {
                   RGB(220, 228, 240), 0, 0u, 0u);
     }
 
-    /* Card 4: Optional Scroll Wheel */
+    /* Card 4: Count vertical wheel travel independently in each direction. */
     card.top = card.bottom + gap;
     card.bottom = card.top + card_h;
-    if (g.wheel_seen) {
+    if (scroll_passed()) {
         draw_card(dc, &card,
-                  RGB(16, 48, 48), RGB(40, 196, 180), 2,
-                  RGB(24, 150, 138), RGB(255, 255, 255), "DETECTED",
-                  "Optional: Two-finger scroll / mouse wheel",
-                  "Detected: scroll wheel message received (optional check).",
-                  RGB(155, 242, 232), 0, 0u, 0u);
+                  RGB(16, 48, 28), RGB(48, 200, 96), 2,
+                  RGB(24, 156, 68), RGB(255, 255, 255), "PASS",
+                  "4. Scroll with two fingers",
+                  "Windows received vertical scrolling in both directions.",
+                  RGB(160, 245, 185), 0, 0u, 0u);
     } else {
         draw_card(dc, &card,
-                  RGB(22, 28, 38), RGB(84, 104, 132), 1,
-                  RGB(62, 80, 106), RGB(240, 246, 255), "OPTIONAL",
-                  "Optional: Two-finger scroll / mouse wheel",
-                  "Not required to pass. Scroll with two fingers or wheel to test.",
-                  RGB(185, 198, 216), 0, 0u, 0u);
+                  RGB(26, 32, 44), RGB(230, 180, 40), 2,
+                  RGB(230, 175, 20), RGB(12, 16, 22), "TODO",
+                  "4. Scroll with two fingers",
+                  g.wheel_up >= SCROLL_TARGET || g.wheel_down >= SCROLL_TARGET
+                      ? "Now slide both fingers the other way."
+                      : "Slide two fingers up and down together without clicking.",
+                  RGB(220, 228, 240), 1, (DWORD)(g.wheel_up + g.wheel_down), 2 * SCROLL_TARGET);
     }
 
     /* Footer */
@@ -484,10 +488,10 @@ static void paint_scene(HDC dc, const RECT *rc) {
     r.bottom = r.top + 1;
     fill_solid(dc, &r, RGB(64, 78, 102));
 
-    req_done = g.key_passed + g.move_passed + g.drag_passed;
+    req_done = g.key_passed + g.move_passed + g.drag_passed + scroll_passed();
     if (g.all_passed) {
         rem_sec = 0u;
-        wsprintfA(buf, "Passed: 3 / 3 required checks");
+        wsprintfA(buf, "Passed: 4 / 4 required checks");
     } else {
         ULONGLONG now = GetTickCount64();
         if (g.ready_armed && g.deadline_tick > now)
@@ -496,7 +500,7 @@ static void paint_scene(HDC dc, const RECT *rc) {
             rem_sec = TIMEOUT_SEC;
         else
             rem_sec = 0u;
-        wsprintfA(buf, "Progress: %d / 3 required   |   Time left: %lu s",
+        wsprintfA(buf, "Progress: %d / 4 required   |   Time left: %lu s",
                   req_done, rem_sec);
     }
 
@@ -519,7 +523,7 @@ static void paint_scene(HDC dc, const RECT *rc) {
 static void check_all_passed(HWND hwnd) {
     ULONGLONG now;
     if (g.all_passed) return;
-    if (!g.key_passed || !g.move_passed || !g.drag_passed) return;
+    if (!g.key_passed || !g.move_passed || !g.drag_passed || !scroll_passed()) return;
 
     now = GetTickCount64();
     g.all_passed = 1;
@@ -717,15 +721,22 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
         }
         return 0;
 
-    case WM_MOUSEWHEEL:
-    case WM_MOUSEHWHEEL:
-        if (g.ready_armed && !g.closing && !g.wheel_seen &&
-            (short)HIWORD(wParam) != 0) {
-            g.wheel_seen = 1;
-            emit("[G7INPUT] WHEEL_OK optional=1\r\n");
+    case WM_MOUSEWHEEL: {
+        int delta = (short)HIWORD(wParam);
+        int *total = delta > 0 ? &g.wheel_up : &g.wheel_down;
+        if (g.ready_armed && g.has_focus && !g.closing && delta &&
+            !(wParam & (MK_LBUTTON | MK_RBUTTON | MK_MBUTTON | MK_SHIFT | MK_CONTROL)) &&
+            *total < SCROLL_TARGET) {
+            *total += delta > 0 ? delta : -delta;
+            if (*total >= SCROLL_TARGET) {
+                *total = SCROLL_TARGET;
+                emit(delta > 0 ? "[G7INPUT] SCROLL_UP_OK\r\n" : "[G7INPUT] SCROLL_DOWN_OK\r\n");
+            }
             InvalidateRect(hwnd, NULL, FALSE);
+            check_all_passed(hwnd);
         }
         return 0;
+    }
 
     case WM_TIMER:
         if (wParam == TIMER_TICK_ID && !g.closing) {
@@ -906,7 +917,7 @@ void entry(void) {
     g.last_shown_sec = TIMEOUT_SEC;
 
     wsprintfA(line,
-              "[G7INPUT] READY NT=6.%lu build=%lu arch=x64 timeout=%lu move_px=%lu\r\n",
+              "[G7INPUT] READY NT=6.%lu build=%lu arch=x64 timeout=%lu move_px=%lu scroll=vertical\r\n",
               os.dwMinorVersion, os.dwBuildNumber,
               TIMEOUT_SEC, MOVE_PX);
     emit(line);
@@ -952,7 +963,7 @@ done:
     wsprintfA(line,
               "[G7INPUT] END pass=%d result=%s key=%d move=%d click=%d drag=%d wheel=%d ms=%lu\r\n",
               pass, result_str, g.key_passed, g.move_passed,
-              g.click_passed, g.drag_passed, g.wheel_seen, elapsed_ms);
+              g.click_passed, g.drag_passed, scroll_passed(), elapsed_ms);
     emit(line);
 
     if (class_ok) UnregisterClassW(WND_CLASS_NAME, inst);

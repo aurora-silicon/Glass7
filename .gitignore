@@ -31,3 +31,5 @@ __pycache__/
 *.cat
 *.wim
 *.esd
+# Machine-specific NVMe disk binding
+g7_private.h

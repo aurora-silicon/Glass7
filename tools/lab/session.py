@@ -71,6 +71,9 @@ def stage(args):
         raise ValueError("only .raw and .iso inputs are supported")
     if (args.smp or args.smp_jit) and (args.radio is not None or media != "glass7.hdd"):
         raise ValueError("SMP requires an offline disk with no radio")
+    if args.nvme and (not args.smp_jit or args.cpus != 16 or args.hw_mmu is False
+                      or args.image.stat().st_size != 24 << 30):
+        raise ValueError("NVMe requires an offline 24 GiB image and the 16-core hardware MMU profile")
     out = args.out.resolve()
     if (out.exists() or args.out.is_symlink() or
             any(out.is_relative_to(p.resolve()) for p in (ROOT, args.source, args.build_tree))):
@@ -119,6 +122,13 @@ def stage(args):
         inputs = {}
         for name, src, expected in [(TRACKPAD, args.trackpad, TRACKPAD_SHA256),
                                     (media, args.image, args.image_sha256)]:
+            if args.nvme and name == media:
+                # Retain the expected digest without making the source
+                # available to the host transfer service, even as a fallback.
+                if digest(src) != expected:
+                    raise ValueError("NVMe reference digest mismatch")
+                (tmp / "disk.json").write_text(json.dumps({media: expected}) + "\n")
+                continue
             dst = served / name
             if sys.platform == "darwin":
                 subprocess.run(["cp", "-c", src.resolve(), dst], check=True)
@@ -159,6 +169,8 @@ if __name__ == "__main__":
     for key in ("manifest", "source", "build-tree", "image", "trackpad", "out"):
         parser.add_argument("--" + key, type=Path, required=True)
     parser.add_argument("--image-sha256", required=True)
+    parser.add_argument("--nvme", action="store_true",
+                        help="use a bound read-only Aura disk and serve only the trackpad firmware")
     variant = parser.add_mutually_exclusive_group()
     variant.add_argument("--radio", type=Path, help="restricted radio composition from firmware/radio/compose.py")
     variant.add_argument("--agx", type=Path, help="offline pre-guest GPU self-test from firmware/agx/compose.py")
