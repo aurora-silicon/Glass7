@@ -1374,7 +1374,6 @@ static void umd_write_pixel(const G7_RASTER_CTX *rc, const G7_PIPELINE_STATE *st
     umd_write_pixel_ex(rc, st, x, y, diffuse, u, v, fog, NULL);
 }
 
-#include "umd_triangle.inc"
 #endif
 
 static void umd_raster_point(const G7_RASTER_CTX *rc, const G7_PIPELINE_STATE *st,
@@ -1609,6 +1608,10 @@ static void umd_raster_triangle(const G7_RASTER_CTX *rc, const G7_PIPELINE_STATE
     }
 }
 
+#ifdef G7_LAB_PS20
+#include "umd_triangle.inc"
+#endif
+
 static HRESULT umd_draw_common(G7_DEVICE *dev, D3DPRIMITIVETYPE prim_type,
                                UINT prim_count, INT64 base_stream0_bytes,
                                BOOLEAN indexed, const VOID *idx_ptr, UINT idx_stride,
@@ -1715,6 +1718,9 @@ static HRESULT umd_draw_common(G7_DEVICE *dev, D3DPRIMITIVETYPE prim_type,
     }
 
     hr = S_OK;
+#ifdef G7_LAB_PS20
+    G7_RUNS *queue = NULL;
+#endif
     for (UINT p = 0u; p < prim_count; p++) {
         UINT local_idx[3] = { 0u, 0u, 0u };
         UINT n_emit = 0u;
@@ -1794,13 +1800,18 @@ static HRESULT umd_draw_common(G7_DEVICE *dev, D3DPRIMITIVETYPE prim_type,
             umd_raster_point(&rc, &dev->state, &v[0]);
         else if (n_emit == 2u)
             umd_raster_line(&rc, &dev->state, &v[0], &v[1]);
+        else {
 #ifdef G7_LAB_PS20
-        else if (umd_native_triangle(dev, &rc, v))
-            continue;
+            if (umd_queue_triangle(dev, &rc, &queue, v)) continue;
+            umd_finish_runs(dev, &rc, queue);
 #endif
-        else
             umd_raster_triangle(&rc, &dev->state, v[0], v[1], v[2]);
+        }
     }
+#ifdef G7_LAB_PS20
+    umd_finish_runs(dev, &rc, queue);
+    umd_free(queue);
+#endif
 
     umd_unmap_subres(dev, &tex_map);
     umd_unmap_subres(dev, &rt_map);

@@ -4,6 +4,9 @@
  */
 #include <ntddk.h>
 #include <dispmprt.h>
+#ifdef G7_LAB_TRIANGLE
+#include "triangle.h"
+#endif
 
 // GPU offsets in this interval are backed by VidMm-locked guest pages, never
 // by guest physical addresses supplied by a command stream. Increasing
@@ -21,6 +24,11 @@ typedef struct {
     UINT offset;
     BOOLEAN mode, visible, irq;
     volatile UINT completed;
+#ifdef G7_LAB_TRIANGLE
+    volatile LONG triLock;
+    HANDLE triOwner[G7_TRI_SLOTS];
+    UINT triFence[G7_TRI_SLOTS];
+#endif
     PUCHAR fb;
     PUCHAR aperture[APERTURE_PAGES];
 } ADAPTER;

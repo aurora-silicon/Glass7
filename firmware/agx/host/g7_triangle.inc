@@ -26,28 +26,31 @@ int g7_agx_triangle(G7_TRIANGLE *t)
     static uint32_t next = 1;
     struct g7_render_submit_status st;
     const uint32_t one = UINT32_C(0x3f800000);
-    struct g7_render_vertex vertices[3];
+    static struct g7_render_vertex vertices[3u * G7_TRI_BATCH];
+    if (!t || t->cmd.magic != G7_TRI_ID || !t->cmd.count || t->cmd.count > G7_TRI_BATCH)
+        return -1;
+    const uint32_t n = 3u * t->cmd.count;
     const struct g7_render_draw draw = {
-        .primitive = G7R_PRIM_TRIANGLES, .vertex_count = 3u, .instance_count = 1u
+        .primitive = G7R_PRIM_TRIANGLES, .vertex_count = n, .instance_count = 1u
     };
     const struct g7_render_frame f = {
         .width = 128u, .height = 128u, .stride_B = 512u,
         .pixel_format = G7R_FMT_BGRA8_UNORM,
-        .vertices = vertices, .vertex_count = 3u, .draws = &draw, .draw_count = 1u,
+        .vertices = vertices, .vertex_count = n, .draws = &draw, .draw_count = 1u,
         .no_vertex_clustering = 1u
     };
-    if (!triangle_out || !pool.active || pool.fault || !gpu.running || !t ||
-        t->sequence != next || next > G7_TRI_MAX_DRAWS || (t->color >> 24) != 255u)
+    if (!triangle_out || !pool.active || pool.fault || !gpu.running ||
+        t->cmd.sequence != next || next > G7_TRI_MAX_DRAWS || (t->cmd.color >> 24) != 255u)
         return -1;
-    for (unsigned i = 0; i < 3; i++) {
-        uint32_t xy = t->xy[i];
+    for (unsigned i = 0; i < n; i++) {
+        uint32_t xy = t->cmd.xy[i];
         if (!G7_TRI_XY_OK(xy)) return -1;
         vertices[i] = (struct g7_render_vertex){
             {triangle_ratio((int32_t)(xy & 65535u) - 1024, 1024),
              triangle_ratio((int32_t)(xy >> 16) - 1024, 1024), 0x3f000000u, one},
-            {triangle_ratio((t->color >> 16) & 255, 255),
-             triangle_ratio((t->color >> 8) & 255, 255),
-             triangle_ratio(t->color & 255, 255), one}
+            {triangle_ratio((t->cmd.color >> 16) & 255, 255),
+             triangle_ratio((t->cmd.color >> 8) & 255, 255),
+             triangle_ratio(t->cmd.color & 255, 255), one}
         };
     }
     /* The first two tags are reserved for the preflight draws. */
@@ -64,8 +67,8 @@ int g7_agx_triangle(G7_TRIANGLE *t)
         for (unsigned b = 0; b < 32u; b++) {
             uint32_t pix = triangle_out[i * 32u + b];
             if (pix == 0) continue;
-            if (pix != t->color) {
-                g7_agx_log("tri-color", i * 32u + b, pix, t->color);
+            if (pix != t->cmd.color) {
+                g7_agx_log("tri-color", i * 32u + b, pix, t->cmd.color);
                 return -3;
             }
             word |= 1u << b;
@@ -75,7 +78,7 @@ int g7_agx_triangle(G7_TRIANGLE *t)
         hash = (hash ^ word) * 16777619u;
     }
     g7_agx_log("tri-retired", next, st.retirements, st.last_elapsed_us);
-    g7_agx_log("tri-result", t->color, count, hash);
+    g7_agx_log("tri-result", t->cmd.color, count, hash);
     next++;
     return 0;
 }

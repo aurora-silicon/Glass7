@@ -12,7 +12,7 @@
    CSM_BOOL LfbTlbMapped;    // True once LFB (0xE0000000) is cached directly in TlbWrite
    CSM_U32  *RenderBuf;      // Width * Height XRGB8888 output for PresentFb
    CSM_U32  RenderCapPixels;
-+  G7_TRIANGLE G7Triangle;
++  G7_TRI_QUEUE G7Triangle;
 +  volatile CSM_U32 G7TriangleState;
    CSM_U32  WddmIrqPending;      // BAR2 +0x604: bit0=fence, bit1=vsync (W1C)
    CSM_U32  WddmIrqEnable;       // BAR2 +0x608: bit0=fence, bit1=vsync mask

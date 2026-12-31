@@ -11,7 +11,7 @@ def require(condition, detail):
         raise ValueError(detail)
 
 
-def triangle_evidence(lines, log, physical):
+def triangle_evidence(lines, log, physical, require_queue=False):
     """Match each D3DCHECK result to independently recorded host completions."""
     if physical:
         # Firmware writes the three g7_agx_log arguments in hex. The
@@ -42,7 +42,7 @@ def triangle_evidence(lines, log, physical):
             for x in range(0, 128, 32):
                 word = sum(1 << b for b in range(32)
                            if 0 <= x + b - left < size and 0 <= y - top < size
-                           and ((y - top > x + b - left) == lower))
+                           and (lower is None or (y - top > x + b - left) == lower))
                 count += word.bit_count()
                 digest = ((digest ^ word) * 16777619) & 0xffffffff
         return color, count, digest
@@ -56,7 +56,30 @@ def triangle_evidence(lines, log, physical):
         triangle(pink, 32, 32, 64), triangle(pink, 32, 32, 64, True),
         triangle(amber, 24, 24, 80),
     ]
-    require(len(events) == len(expected), f"expected ten native draws, received {len(events)}")
+    # V2 combines contiguous runs of identical opaque color. A quad
+    # produces a single solid mask, not two independent retirements.
+    marker = b"[G7AGX] tri-batch " if physical else b"[G7QUEUE] "
+    queue = None
+    if marker in log:
+        pattern = (rb"\[G7AGX\] tri-batch ([0-9A-F]+) ([0-9A-F]+) ([0-9A-F]+)\r*\n"
+                   if physical else rb"\[G7QUEUE\] fence=(\d+) primitives=(\d+) peak=(\d+)\n")
+        batches = [tuple(int(x, 16 if physical else 10) for x in row)
+                   for row in re.findall(pattern, log)]
+        counts = [1, 1, 2, 2, 1, 2, 1]
+        require(len(batches) == log.count(marker) == len(counts),
+                "missing, malformed or duplicated queue records")
+        peak = 0
+        for seq, (fence, count, depth) in enumerate(batches, 1):
+            require(fence == seq and count == counts[seq - 1] and
+                    max(1, peak) <= depth <= min(seq, 4), "unexpected queue progression")
+            peak = depth
+        queue = dict(primitives=sum(counts), submissions=len(batches),
+                     primitives_per_submission=counts, peak_outstanding=peak)
+        expected = [expected[0], expected[1], triangle(red, 16, 16, 40, None),
+                    triangle(green, 72, 72, 40, None), expected[6],
+                    triangle(pink, 32, 32, 64, None), expected[9]]
+    require(not require_queue or queue, "missing fenced queue submissions")
+    require(len(events) == len(expected), f"expected {len(expected)} native submissions, received {len(events)}")
     for seq, (actual, ref) in enumerate(zip(events, expected), 1):
         require(actual == (seq, *ref), f"GPU coverage mismatch on draw {seq}")
 
@@ -74,10 +97,10 @@ def triangle_evidence(lines, log, physical):
                 f"{api} coverage or host completion mismatch")
         results[api] = dict(sequence=int(s), color=c, pixels=int(n), mask=h)
     return dict(renderer="g15c-ta-fs" if physical else "host-metal",
-                verified_draws=len(events), draws=results)
+                verified_draws=len(events), draws=results, **({"queue": queue} if queue else {}))
 
 
-def check(guest, bench=None, board=None, previous=None, *, native=False):
+def check(guest, bench=None, board=None, previous=None, *, native=False, require_queue=False):
     raw = guest.read_bytes()
     lines = [line.strip() for line in raw.decode("ascii").splitlines()]
     def number(key):
@@ -238,7 +261,7 @@ def check(guest, bench=None, board=None, previous=None, *, native=False):
             result.update(frames=int(frames[-1][0]), verified=int(frames[-1][1]))
     if native:
         require(board or bench, "native results require a board or Metal log")
-        result["triangles"] = triangle_evidence(lines, data, bool(board))
+        result["triangles"] = triangle_evidence(lines, data, bool(board), require_queue)
         result["passed"] &= result.get("direct3d", {}).get("shader_verified", False)
     return result
 
@@ -260,11 +283,14 @@ if __name__ == "__main__":
                         help="also require shader creation, rendering, readback and presentation")
     parser.add_argument("--require-aero", action="store_true",
                         help="also require D3D, shader pixels, composition and visible glass")
+    parser.add_argument("--require-queue", action="store_true",
+                        help="require the V2 seven-fence, ten-triangle native run")
     args = parser.parse_args()
     if bool(args.previous) != bool(args.board):
         parser.error("--board and --previous must be supplied together")
     try:
-        result = check(args.guest, args.bench, args.board, args.previous, native=args.require_native)
+        result = check(args.guest, args.bench, args.board, args.previous, native=args.require_native or args.require_queue,
+                       require_queue=args.require_queue)
         if args.require_d3d or args.require_shader or args.require_aero:
             result["passed"] &= result.get("direct3d", {}).get("passed", False)
         if args.require_linear:
