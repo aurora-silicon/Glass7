@@ -164,7 +164,7 @@ the shared physical clock. The operator's photo shows Windows 7 Professional
 frozen at Welcome. Both runs lost the USB transport before a Windows shell,
 bridge or workload report. Neither capture includes a confirmed SMC
 close. The two-CPU run also lacks a worker park record. These are incomplete
-runs. Continue to use the single-CPU translator for hardware desktop testing.
+runs. See the powered two-CPU retest below for the later desktop results.
 
 In separate macOS arm64 tests, Mu's host emulator stalled when the second
 CPU accessed COM1 with no boot-CPU service callback. With direct locked
@@ -201,6 +201,43 @@ the default [offline profile](j516c.md#processor-and-display-checks) and
 SHA-256 was `af5a0b6ff82f5a801e892ac2909bfae6541c64b8bb6cd3d8966a0232030c744a`.
 The disk and firmware differed between the two profiles, so this comparison
 does not isolate CPU count as the cause of the earlier stops.
+
+### Windows 7 powered two-CPU retest, 31 December 2026
+
+Glass7 `52bf420e3bca` reached the Windows 7 Professional SP1 x64 desktop
+(build 7601) twice on the J516c with external power. Both runs used the same
+instrumented disk and two-CPU Mu image as the fan timeout runs. The diagnostic
+Aura build used `04149b730ff4`, the Glass7 SError patch and the fan change
+from `86311c2ad283`. The first pair of readings must still reach 1,000 RPM
+within 10 seconds. Only the next poll may confirm that pair up to two seconds
+later.
+
+| Run | First pair above threshold | Confirmed | Peak chip temperature |
+| --- | ---: | ---: | ---: |
+| First | 6.329 s | 7.387 s | 76.9 °C |
+| Repeat | 9.494 s | 10.551 s | 80.3 °C |
+
+Times start at the transition to automatic mode. On the repeat the fans
+reached 1,615 and 1,569 RPM. Aura accepted 1,510 and 1,635 RPM at the next
+poll, past the old cutoff. Both runs reported `shell=1`, a live SMC and the
+trackpad block. Windows verified both CPU affinities and 4,096 GDI pixels.
+It switched from 800×600 to 1280×1024 at 32 bpp, passed five readbacks and
+restored 800×600. The worker parked, the SMC acknowledged close and Aura
+verified fan release in both runs. This leaves the earlier USB disconnects
+unexplained.
+
+To repeat the check, use a fresh machine boot, the [offline two-CPU
+profile](j516c.md#processor-and-display-checks) with `--smp-jit` and a
+guest bundle with `--display-check`. Save a separate receipt for each run
+with `receipt.py "$RUN" win7 --require-smp-jit --require-display`.
+
+After the second run, a separate trial reloaded the same Aura image in
+RAM without resetting the Mac. In-place loading refused a memory overlap.
+With `--relocate`, the proxy returned on USB1 and both Windows session
+flags cleared. USB0 timed out during setup. Hypervisor initialization
+then failed to start any of the 15 secondary physical CPUs. Both fresh
+boots had started all 15. The reload trial never entered the Windows
+guest. The cause of the secondary CPU failures is still open.
 
 ### Offline AGX checks
 
