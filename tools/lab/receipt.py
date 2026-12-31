@@ -129,7 +129,11 @@ def agx_result(s, info):
                 pixels_verified=128 * 128 * count if success else 0)
 
 
-def engine_result(s, *, smp_jit=False):
+def worker_launch(count):
+    return b"[GXPSMP] threads=%d workers=%d online=%d\n" % (count, count - 1, count - 1)
+
+
+def engine_result(s, *, smp_jit=False, count=2):
     # Match the requested offline engine against a single firmware launch.
     s = s.replace(b"\r", b"")
     lines = s.splitlines()
@@ -164,12 +168,14 @@ def engine_result(s, *, smp_jit=False):
                                    b"[G7] Live SMC x64 build=", b"[G7] Trackpad block x64 build=")))
     consistent = ordered and b"[TEMP] Guest-only restart" not in s
     if smp_jit:
-        ap = b"[GXPSMP] AP=1 JIT=1 TSO=1 shared_clock=1\n"
-        launch = b"[GXPSMP] threads=2 workers=1 online=1\n"
-        consistent = (consistent and s.count(ap) == s.count(launch) == 1
-                      and start_pos < s.find(ap) < s.find(launch) < s.find(b"[GXPSMP] parked=1") < close
+        launch = worker_launch(count)
+        aps = [b"[GXPSMP] AP=%d JIT=1 TSO=1 shared_clock=1" % i for i in range(1, count)]
+        consistent = (consistent and s.count(launch) == s.count(b"[GXPSMP] threads=") == 1
+                      and [line for line in lines if line.startswith(b"[GXPSMP] AP=")] == aps
+                      and start_pos < s.find(aps[0]) <= s.find(aps[-1]) < s.find(launch)
+                      < s.find(b"[GXPSMP] parked=1\n") < close
                       and b"[G7] shared physical clock=1\n" in s)
-        ok = consistent and vcpus == 2 and jit is True and tso == 1
+        ok = consistent and vcpus == count and jit is True and tso == 1
     else:
         consistent = (consistent and b"[GXPSMP]" not in s and b"[CSM] SMP:" not in s
                       and re.search(rb"\[CSM-LIVE \d+s\][^\n]*CPUs=(?!1/1\b)", s) is None)
@@ -186,7 +192,7 @@ def engine_result(s, *, smp_jit=False):
 
 
 def inspect(run, target, *, require_work=False, require_display=False,
-            require_network=False, require_interpreter=False, require_smp_jit=False):
+            require_network=False, require_interpreter=False, require_smp_jit=False, cpus=None):
     def load(name):
         return json.loads((run / name).read_bytes())
 
@@ -290,34 +296,54 @@ def inspect(run, target, *, require_work=False, require_display=False,
             "GPU self-test requires an offline session with wireless handoff off")
         extra["agx"] = agx_result(s, profile_info)
         outcome = outcome and extra["agx"]["passed"]
-    dual = not radio and "AuroraCsmCore.c" in profile_info
+    smp = not radio and "AuroraCsmCore.c" in profile_info
+    count = 2 if smp else 1
+    if (run / "smp.json").exists() or cpus is not None:
+        require(smp and (run / "smp.json").is_file(), "missing physical SMP profile")
+        count = load("smp.json")["physical_cpus"]
+        require(type(count) is int and count in (4, 8, 12, 16) and cpus in (None, count),
+                "physical CPU count mismatch")
+        require_smp_jit = True
     if require_interpreter or require_smp_jit:
         key = "smp_jit" if require_smp_jit else "interpreter"
         require(not (require_interpreter and require_smp_jit) and not require_network
-                and not radio and dual == require_smp_jit and "schema" not in profile_info
+                and not radio and smp == require_smp_jit and "schema" not in profile_info
                 and target in BUILDS and image == "glass7.hdd" and b"[G7LAB] net_start " not in s,
                 "expected an offline desktop with the selected CPU configuration")
-        extra[key] = engine_result(s, smp_jit=require_smp_jit)
+        extra[key] = engine_result(s, smp_jit=require_smp_jit, count=count)
         outcome = outcome and extra[key]["passed"]
         require_work = True
-    if dual:
+    if smp:
         require(image == "glass7.hdd", "SMP requires an offline disk")
-        launch = s.find(b"[GXPSMP] threads=2 workers=1 online=1\n")
-        parked = s.find(b"[GXPSMP] parked=1\n")
+        launch = s.find(worker_launch(count))
+        parked = list(re.finditer(rb"\[GXPSMP\] parked=(\d+)\n", s))
         counts = re.findall(rb"\[GXPSMP\] cpu=(\d+) insns=(\d+)\n", s)
-        cpus = [int(n) for _, n in counts]
-        workers_ok = (0 <= launch < parked < s.find(b"[CSM-POWER] close ack=1")
-                      and [i for i, _ in counts] == [b"0", b"1"] and cpus[0] > 0
+        instructions = [int(n) for _, n in counts]
+        workers_ok = ([int(p[1]) for p in parked] == list(range(1, count))
+                      and 0 <= launch < parked[0].start()
+                      and parked[-1].start() < s.find(b"[GXPSMP] cpu=")
+                      and s.rfind(b"[GXPSMP] cpu=") < s.find(b"[CSM-POWER] close ack=1")
+                      and [int(i) for i, _ in counts] == list(range(count)) and instructions[0] > 0
                       and b"[GXPSMP] park failure" not in s)
+        if count > 2:
+            bsp = re.findall(rb"\[GXPCORE\] bsp=0x([0-9A-Fa-f]+) p=1 secondary=\d+", s)
+            online = re.findall(rb"\[CSM\] SMP: vCPU(\d+) online on MPIDR=0x([0-9A-Fa-f]+) \(NT worker\)", s)
+            physical = {int(mpidr, 16) for mpidr in bsp + [m for _, m in online]}
+            topology = b"[GXPCORE] physical=%d p=%d e=%d bsp_p=1\n" % (
+                count, min(12, count), max(0, count - 12))
+            workers_ok = (workers_ok and s.count(topology) == 1 and len(bsp) == 1
+                          and [int(i) for i, _ in online] == list(range(1, count))
+                          and len(physical) == count)
+            extra["physical_cores"] = len(physical)
         # The storage boot sector has no scheduler and never starts an AP.
-        outcome = outcome and workers_ok and (target == "bootcheck" or cpus[1] > 0)
-        extra["smp"] = dict(worker_started_and_parked=workers_ok, instructions=cpus,
+        outcome = outcome and workers_ok and (target == "bootcheck" or all(instructions))
+        extra["smp"] = dict(worker_started_and_parked=workers_ok, instructions=instructions,
                             physical_clock=b"[G7] shared physical clock=1" in s)
     if require_work or require_display or require_network or b"[G7WORK]" in s:
         require(target in BUILDS and image == "glass7.hdd", "expected a desktop workload")
-        extra["work"] = work_result(s, target, 2 if dual else 1)
+        extra["work"] = work_result(s, target, count)
         outcome = outcome and extra["work"]["passed"]
-        if dual:
+        if smp:
             outcome = outcome and extra["smp"]["physical_clock"]
     if require_display or b"[G7LAB] gfx_exit=" in s:
         require(not radio and image == "glass7.hdd", "expected an offline display exercise")
@@ -356,10 +382,13 @@ if __name__ == "__main__":
     engine.add_argument("--require-interpreter", action="store_true",
                         help="require an offline single-CPU interpreter desktop")
     engine.add_argument("--require-smp-jit", action="store_true",
-                        help="require both JITs, both CPUs and an offline desktop")
+                        help="require every JIT, CPU and an offline desktop")
+    parser.add_argument("--cpus", type=int, choices=(4, 8, 12, 16),
+                        help="require this many distinct physical cores and verified guest CPUs")
     args = parser.parse_args()
     result = inspect(args.run, args.target, require_work=args.require_work,
                      require_display=args.require_display, require_network=args.require_network,
-                     require_interpreter=args.require_interpreter, require_smp_jit=args.require_smp_jit)
+                     require_interpreter=args.require_interpreter, require_smp_jit=args.require_smp_jit,
+                     cpus=args.cpus)
     print(json.dumps(result, indent=2))
     raise SystemExit(0 if result["passed"] else 1)

@@ -103,8 +103,8 @@
 -    # Configure ATA geometry and (on AMD64) PIIX3 IDE subsystem.
 -    _transform_ide_in_memory(files, originals, overlay, source, amd64=amd64)
 +    # NT6 already preserves PIIX3 and uses a larger, LBA-addressed disk.
-+    if not amd64 or count != 2 or physical or stream:
-+        raise NtSmpError("expected a two-CPU offline NT6 desktop")
++    if not amd64 or (count != 2 and not physical) or stream:
++        raise NtSmpError("expected a dual or physical offline NT6 desktop")
  
      # Large NT guests bring many CPUs online between SMC samples. Limit
      # the burst before the first hot sample, retaining all higher delays.

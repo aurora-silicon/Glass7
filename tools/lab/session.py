@@ -11,7 +11,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "firmware"))
-from prepare import CSM, PIN, compose, verify
+from prepare import CSM, PHYSICAL_CPUS, PIN, compose, verify
 
 TRACKPAD = "tpmtfw-j516c.bin"
 TRACKPAD_SHA256 = "28bddb247d09e69134b733b8e54d77e079904f1d03c841e06f76d4d36339d60f"
@@ -70,7 +70,7 @@ def stage(args):
     else:
         raise ValueError("only .raw and .iso inputs are supported")
     if (args.smp or args.smp_jit) and (args.radio is not None or media != "glass7.hdd"):
-        raise ValueError("two CPUs require an offline disk with no radio")
+        raise ValueError("SMP requires an offline disk with no radio")
     out = args.out.resolve()
     if (out.exists() or args.out.is_symlink() or
             any(out.is_relative_to(p.resolve()) for p in (ROOT, args.source, args.build_tree))):
@@ -84,7 +84,7 @@ def stage(args):
         tmp = Path(work)
         overlay = tmp / "overlay"
         compose(args.source.resolve(), overlay, interpreter=args.interpreter,
-                smp=args.smp, smp_jit=args.smp_jit)
+                smp=args.smp, smp_jit=args.smp_jit, cpus=args.cpus)
         changes = {f.name: digest(f) for f in overlay.iterdir()}
         evidence = changes
         if args.agx is not None:
@@ -145,6 +145,8 @@ def stage(args):
         for name, data in [("profile", profile), ("inputs", inputs), ("manifest", manifest),
                            ("overlay", evidence)]:
             (tmp / f"{name}.json").write_text(json.dumps(data, indent=2) + "\n")
+        if args.cpus:
+            (tmp / "smp.json").write_text(json.dumps({"physical_cpus": args.cpus}) + "\n")
         tmp.rename(out)
 
 
@@ -159,5 +161,7 @@ if __name__ == "__main__":
     variant.add_argument("--agx", type=Path, help="offline pre-guest GPU self-test from firmware/agx/compose.py")
     variant.add_argument("--interpreter", action="store_true", help="match the offline single-CPU interpreter build")
     variant.add_argument("--smp", action="store_true", help="match the offline dual-CPU interpreter")
-    variant.add_argument("--smp-jit", action="store_true", help="match the offline dual-CPU translator")
+    variant.add_argument("--smp-jit", action="store_true", help="match the offline SMP translator")
+    parser.add_argument("--cpus", type=int, choices=PHYSICAL_CPUS,
+                        help="match the physical core count passed to prepare.py with --smp-jit")
     stage(parser.parse_args())

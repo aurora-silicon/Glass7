@@ -20,6 +20,7 @@ CSM = PKG / "Application/AuroraCsm"
 TOOLS = Path("Tools/LegacyCsm")
 INPUTS = (CSM, PKG / "Application/AuroraBios/AuroraMtpInput.c",
           PKG / "Library/DeviceBootManagerLib/DeviceBootManagerLib.c", TOOLS)
+PHYSICAL_CPUS = (4, 8, 12, 16)
 
 
 def verify(source, guest):
@@ -60,8 +61,10 @@ def export(mu, out, guest):
         tree.rename(out)
 
 
-def compose(source, out, interpreter=False, *, smp=False, smp_jit=False):
+def compose(source, out, interpreter=False, *, smp=False, smp_jit=False, cpus=None):
     """Apply NT6 changes to a private copy with Mu's own restart and cooling policy."""
+    if cpus is not None and (not smp_jit or cpus not in PHYSICAL_CPUS):
+        raise ValueError("--cpus requires --smp-jit and a physical J516c worker count")
     verify(source, "nt5")
     out.mkdir(mode=0o700)
     import shutil
@@ -69,8 +72,8 @@ def compose(source, out, interpreter=False, *, smp=False, smp_jit=False):
                  "AuroraCsmDevices.c"):
         shutil.copyfile(source / CSM / name, out / name)
     tools = source / TOOLS
-    def patch(path):
-        subprocess.run(["git", "apply", "--whitespace=nowarn", path], cwd=out, check=True)
+    def patch(path, *options):
+        subprocess.run(["git", "apply", "--whitespace=nowarn", *options, path], cwd=out, check=True)
     patch(HERE / "cooling-hooks.patch")
     patch(tools / "restart-power.patch")
     subprocess.run([sys.executable, "-B", tools / "patch_cooling.py",
@@ -88,14 +91,22 @@ def compose(source, out, interpreter=False, *, smp=False, smp_jit=False):
             adapter = Path(scratch) / "nt"
             shutil.copytree(tools / "nt", adapter)
             subprocess.run(["git", "apply", HERE / "nt6-smp.patch"], cwd=adapter, check=True)
+            if cpus:
+                subprocess.run(["git", "apply", HERE / "nt6-physical.patch"], cwd=adapter, check=True)
             subprocess.run([sys.executable, "-I", "-B", "-c",
                             "import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); "
-                            "import nt_smp; nt_smp.apply(Path(sys.argv[2]), 2, Path(sys.argv[3]), amd64=True)",
-                            adapter, out.resolve(), source.resolve()], check=True)
-        patch(HERE / "dual-host.patch")
+                            "import nt_smp; n=int(sys.argv[4]); "
+                            "nt_smp.apply(Path(sys.argv[2]), n, Path(sys.argv[3]), amd64=True, physical=n>2)",
+                            adapter, out.resolve(), source.resolve(), str(cpus or 2)], check=True)
+        if not cpus:
+            patch(HERE / "dual-host.patch")
         shutil.copyfile(source / CSM / "AuroraCsmMmu.c", out / "AuroraCsmMmu.c")
         patch(HERE / "smp-fetch.patch")
-        if smp_jit:
+        if cpus:
+            # Keep Mu's physical worker scheduling and thermal admission.
+            patch(HERE / "dual-jit.patch", "--exclude=AuroraCsmCore.c")
+            patch(HERE / "physical-jit.patch")
+        elif smp_jit:
             patch(HERE / "dual-jit.patch")
     elif not interpreter:
         host = out / "AuroraCsmUefiHost.c"
@@ -119,7 +130,9 @@ if __name__ == "__main__":
     variant.add_argument("--smp", action="store_true",
                          help="experimental offline two-CPU interpreter for installed x64 disks")
     variant.add_argument("--smp-jit", action="store_true",
-                         help="experimental offline two-CPU translator for installed x64 disks")
+                         help="experimental offline SMP translator for installed x64 disks (default 2 CPUs)")
+    parser.add_argument("--cpus", type=int, choices=PHYSICAL_CPUS,
+                        help="use one physical J516c core per vCPU with --smp-jit")
     args = parser.parse_args()
     output = args.out.resolve()
     if output.exists() or args.out.is_symlink() or output.is_relative_to(HERE.parent):
@@ -130,5 +143,5 @@ if __name__ == "__main__":
     source = args.source.resolve() if args.source else output / "mu"
     if args.mu:
         export(args.mu.resolve(), source, "nt5")
-    compose(source, output / "overlay", args.interpreter, smp=args.smp, smp_jit=args.smp_jit)
+    compose(source, output / "overlay", args.interpreter, smp=args.smp, smp_jit=args.smp_jit, cpus=args.cpus)
     print(output / "overlay")
