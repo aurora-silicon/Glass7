@@ -1443,3 +1443,39 @@ In separate disposable tests the updated WDDM adapter reported 128 MiB
 of shared memory and 16 MiB of VRAM. Windows returned all seven expected
 samples from the software-filtered texture. Restarting UxSms under Aurora
 CSM produced another DWM event 9007 and no visible transparency.
+
+### J516c combined triangle and texture run
+
+A second RAM boot on 31 December used the signed PS20 triangle package,
+the 128 MiB aperture and a 500 ms post-startup GPU wait limit from
+`350e236`. On the 800×600 WDDM desktop, firmware completed both
+reference renders and ten Windows submissions. The GPU retired the
+Windows requests in order, with matching colors, pixel counts and
+coverage hashes. The Direct3D 9 and 9Ex diagonal pair reproduced the
+two masks above. The measured submission interval was 312–340 µs
+(median 321.5 µs). These timings exclude guest and display overhead.
+
+Windows passed the shader test and all seven bilinear samples. Texture
+filtering used the CPU. The D3D10.1 BGRA request still returned
+`0x80004002`, composition stayed off and both color deltas were zero.
+The strict Aero check failed.
+
+The guest made 3,752 RAM writes. All 15 secondary CPUs parked and
+firmware acknowledged GPU shutdown and power close. Arch returned in
+115 seconds. The base image, both GPTs, boot files, overlay map and all
+46,511 live blocks matched preflight. The installed desktop returned
+with 16 CPUs, Explorer and 1728×1117×32 output. USB reported no device
+problem and no pending restart. The 52 samples in desktop mode captured
+318 further conversion frames and three checks. This installed driver
+does not include the experimental triangle path.
+
+SHA-256 digests
+
+~~~
+Trial Mu        3c688902ba506e00a030d8ab4fa23e6aed25ef0a1c92f2f83b424512ecf8a009
+Signed miniport 6cc8fb1e8c323da0affc0c536f9f6af5ebba985eb373f8fb16916da29254d5d0
+Signed UMD      fc932ff83da7fb32de197259bcf5b23c09b0f60ce21bbf25aef236485f27e130
+Guest serial    8e3069168243ea1ba4089f4188d0e3692fdb30702a08e100695a20d9705b442f
+Firmware record be50dbda61b266602d2468cb32ccf9a591f0dc25c72168d5bb5cf40f29a920ab
+Trial JSON      653833bd47304f2b1161f11e1d31516b8ec361e44784138a06098bf31ad7f1b1
+~~~
