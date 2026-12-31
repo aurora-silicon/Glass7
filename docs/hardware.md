@@ -1308,3 +1308,72 @@ Trial JSON       655a68c21a59c72861915401d262a65a14fc8c9e21f2e7905c7635d45078b66
 Restored monitor c76907239a2c540bfb73758c89b4c7a3b8d946112c6b031240362c496604b70b
 Restored USB     816bb13fceb64416c9bd2c2fe8f9a3be9263ce07a2ec03d0ff781059044ddbd5
 ~~~
+
+## J516c Direct3D 9, 9Ex and shader trials, 2026-12-31
+
+**Windowed Direct3D passed on both RAM boots. Aero remained off.**
+Each boot used 16 guest CPUs, Windows 7 SP1 x64, WDDM 1105 and
+800×600×32. The system runtime used the same adapter for D3D9Ex and
+KMT. Windows performed software vertex processing and Glass7 ran the
+rasterizer on the CPU. The M3 Max GPU converted the framebuffer for
+display. The [submission notes](../drivers/graphics/wddm/UMD_MINIPORT_INTERFACE.md#3-where-native-g15c-rendering-would-connect)
+describe the remaining work for GPU drawing.
+
+* The fixed-function build from `702caa4` passed the five-point GDI
+  readback and both four-point D3DCHECK draws. The independent G7D3D
+  program matched 5/5 fixed-function and 2/2 9Ex pixels. Shader creation
+  was unavailable. The last GPU report counted 600 frames, 10 checked.
+* The opt-in `PS20=1` build from `1b454a5` also passed those checks.
+  G7D3D created the declaration and both shaders. The shader draw,
+  readback and Present all returned S_OK and both expected pixels
+  matched. The last GPU report counted 720 frames, 11 checked.
+  This qualifies the exercised shader program only.
+
+The first Aurora CSM run of the shader image returned GDI exit 42 at
+the third background sample. It passed only two points and the host
+did not observe the full pattern. A fresh copy of the same image
+passed all five points and host scanout. The cause remains open.
+Both physical runs passed all five points. Earlier loaded host runs
+that timed out in D3DCHECK were also excluded.
+
+### Composition
+
+The J516c and Aurora CSM returned `0x80004002` for D3D10.1 hardware
+device creation at feature level 9_1 with BGRA. DwmEnableComposition
+returned S_OK, but both composition queries stayed false and the live
+background test showed no transparency. QEMU returned `0x8007000E`
+for the same device request. In disposable diagnostic runs, dropping
+BGRA or using the default adapter did not resolve either failure.
+Windows WARP created 10.0 and 10.1 devices in both emulators.
+
+With only D3DCHECK updated to `0911f82`, QEMU still passed the shader
+check on the signed driver and reported one texture, one blend stage,
+zero volume extent, maximum anisotropy one, and no depth comparison or
+stencil support. The Windows 7 10Level9 capability check includes
+multiple texture stages, volume textures, depth and stencil. These
+are concrete implementation gaps. The exact DWM startup failure is
+unresolved. No capability flags or Windows assessment settings were
+forced to turn on composition.
+
+### Reproduction
+
+Follow the [disposable package procedure](../drivers/graphics/wddm/README.md).
+Use `--require-d3d` for the fixed-function trial and `--require-shader`
+for the `--ps20` package. Add `--require-aero` to reproduce the failing
+qualification. Keep both the prior and fresh firmware records. All
+3,544 and 3,529 writes respectively stayed in RAM. Each run parked the
+15 secondary CPUs, powered down the GPU and returned normally to Arch.
+The base, overlay map, live block hashes, GPT and regular boot files
+matched their corresponding preflight checks. After each trial the
+installed driver returned at 1728×1117×32. The USB console confirmed
+Explorer running, 16 CPUs, a running display service, device problem
+code zero and no restart pending.
+
+SHA-256 for the signed user-mode drivers and hardware receipts
+
+~~~
+Fixed UMD       b844032d1ee618d0fad67152ac91ba38e6e85ea3be37dd4c25cb341c7b37fba5
+Fixed JSON      3bde16c8e390e845ef2a37c54a6b0bf01b763876553f016d6440109cea0b53f6
+PS20 UMD        3c5e362068c14b215b2d0fb3babed78a371e596283c69573573587cc94a9ea66
+PS20 JSON       9fca56304ff8f2f565713b5f5e9147f01d8a9f612f96274e3854f340fda622d6
+~~~
