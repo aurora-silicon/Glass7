@@ -441,6 +441,47 @@ to firmware. The peak chip reading during the patched boot was 75.3 °C.
 | G7INPUT.EXE | `20113a5310310665a157b2b0a7f78856618079479ce1ff736075c528e8a5a1fe` |
 | Guest serial | `cf4d1bafd3ef4279e5df4da3fc7a5e5918b6661ae7a4d50562b92c1d3b2f9c70` |
 
+### Windows 7 NVMe and two-finger scrolling on J516c, 31 December 2026
+
+Glass7 `ce1da2b` booted Windows 7 Professional SP1 x64 build 7601 twice
+from a [read-only image on the internal SSD](../firmware/nvme/). The
+monitor used the public Aura base and patches listed above, plus the
+NVMe patch and a private disk binding. Mu used the same pinned revision
+with all five ANS settings off. The host served only the trackpad firmware.
+Each run performed four USB transfer commands, including a miss for the
+optional ISO. There were no USB disk reads.
+
+| Check | Diagnostic boot | Updated mouse firmware |
+| --- | --- | --- |
+| 64 KiB reads from the local image | 15,322 | 13,894 |
+| Windows shell, bridge and work on all 16 cores | Passed | Passed |
+| PS/2 device ID after setup | 0 | 3 |
+| Space, pointer, left click and held drag | Passed | Passed |
+| Two-finger vertical scroll in Windows | Neither direction | Both directions |
+| Temporary 1280 × 1024 mode and restoration | Passed | Passed |
+
+In the diagnostic boot the physical trackpad produced signed scroll
+events, but the three-byte mouse stream could not carry them. Windows
+requested 20, 40 and 60 Hz followed by Get ID. The same disk in QEMU
+had used 200, 100 and 80 Hz. With both sequences supported, a person
+performed the [foreground input check](../tools/g7input.md)
+on the Mac. Firmware recorded 14 positive and 13 negative wheel steps.
+Windows reported both directions, and the complete interactive check
+finished in 19.047 seconds. This covers vertical scrolling only.
+
+Both runs used TSO and hardware shadow paging. All 15 workers parked,
+the SMC closed, the fans returned to automatic control and Aura closed
+the controller with zero writes. Independent full readbacks of the
+24 GiB image before and after both tests matched. Guest writes remain
+volatile. Both tests returned to Arch. Standalone boot is untested.
+
+| Passing boot artifact | SHA-256 |
+| --- | --- |
+| Bound Aura | `b650ab327bbe19246ae01822d67c5dbb1dfffb1a9c13989eb5ee197bc9653249` |
+| Mu | `43cf7f4641de07c7a00816c70b40bd8d5b174793f5ecabf4de2f4bf69deb7062` |
+| G7INPUT.EXE | `7fc7105ef496955447e312987192482f10bfeb25c4cb815370a55d058689f8c7` |
+| Guest serial | `b2dd12f0b32f4fe0a6e57114392709eec56369bd1a0e5c210757a4d436d9d5bb` |
+
 ### Offline AGX checks
 
 The first render build stopped in UEFI PrePi before CSM, GPU or disk startup.
