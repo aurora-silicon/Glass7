@@ -277,6 +277,7 @@ class D3D9ShaderProgram:
     def_const_mask: int
     runtime_const_mask: int
     temp_mask: int
+    sampler_mask: int = 0
     vs_vreg_semantic: dict[int, str] = field(default_factory=dict)
     comments_skipped: int = 0
 
@@ -413,6 +414,7 @@ def decode_d3d9_tokens(
     insns: list[D3D9Insn] = []
     vs_vreg_semantic: dict[int, str] = {}
 
+    samplers = sampled = coords_xy = 0
     input_mask = 0
     output_mask = 0
     opos_wmask = 0
@@ -541,6 +543,8 @@ def decode_d3d9_tokens(
                     f"{word_count - idx} trailing token(s) after D3DSIO_END",
                     idx,
                 )
+            if samplers != sampled:
+                raise D3D9ShaderError("ERR_UNSUPPORTED_OP", "unused 2D sampler", op_idx)
             if is_ps:
                 if oc0_wmask != 0xF:
                     raise D3D9ShaderError("ERR_OUTPUT", "ps_2_0 shader must write oC0.xyzw", op_idx)
@@ -569,6 +573,7 @@ def decode_d3d9_tokens(
                 def_const_mask=def_const_mask,
                 runtime_const_mask=runtime_const_mask,
                 temp_mask=temp_mask,
+                sampler_mask=sampled,
                 vs_vreg_semantic=vs_vreg_semantic,
                 comments_skipped=comments_skipped,
             )
@@ -624,14 +629,22 @@ def decode_d3d9_tokens(
                 raise D3D9ShaderError("ERR_SYNTAX", "dcl semantic token missing bit 31", op_idx + 1)
 
             if is_ps:
+                if dcl_tok == 0x90000000 and dst_tok in (0xa00f0800, 0xa00f0801):
+                    bit = 1 << (dst_tok & 1)
+                    if samplers & bit:
+                        raise D3D9ShaderError("ERR_SYNTAX", "duplicate sampler", op_idx)
+                    samplers |= bit
+                    continue
                 if dcl_tok != PARAM_BIT:
                     raise D3D9ShaderError(
                         "ERR_UNSUPPORTED_OP",
-                        f"sampler/texture dcl 0x{dcl_tok:08X} unsupported on texture-free G15C pipeline",
+                        f"sampler/texture dcl 0x{dcl_tok:08X} outside the 2D sampler profile",
                         op_idx + 1,
                     )
                 dst = _check_dst_bits(dst_tok, DSTMOD_PP | DSTMOD_CENTROID, op_idx + 2)
                 centroid = bool(dst_tok & DSTMOD_CENTROID)
+                if dst.reg_type == RT_TEXTURE and dst.reg_num < 2 and dst.write_mask & 3 == 3 and not centroid:
+                    coords_xy |= 1 << dst.reg_num
                 if dst.reg_type == RT_INPUT and dst.reg_num == 0:
                     if input_mask & PS_IN_COLOR0:
                         raise D3D9ShaderError("ERR_SYNTAX", "duplicate dcl v0", op_idx)
@@ -771,11 +784,18 @@ def decode_d3d9_tokens(
             insns.append(D3D9Insn(op, OP_NAMES[op], dst, (s0, s1, s2), op_idx))
             idx += 4
         elif op == OP_TEX:
-            raise D3D9ShaderError(
-                "ERR_UNSUPPORTED_OP",
-                "texld/texture sampling unsupported on texture-free G15C pipeline",
-                op_idx,
-            )
+            if not is_ps or inst_len != 3:
+                raise D3D9ShaderError("ERR_UNSUPPORTED_OP", "expected ps_2_0 texld rN,tN,sN", op_idx)
+            dest, coord, sampler = words[idx:idx + 3]
+            if (not 0x800f0000 <= dest < 0x800f0000 + MAX_TEMPS
+                    or coord not in (0xb0e40000, 0xb0e40001) or not (coords_xy & (1 << (coord & 1)))
+                    or sampler not in (0xa0e40800, 0xa0e40801) or not (samplers & (1 << (sampler & 1)))):
+                raise D3D9ShaderError("ERR_UNSUPPORTED_OP", "unsupported texld operands", op_idx)
+            sampled |= 1 << (sampler & 1)
+            dst = validate_alu_dst(op, dest, idx)
+            srcs = (validate_alu_src(coord, idx + 1), _check_src_bits(sampler, idx + 2))
+            insns.append(D3D9Insn(op, "texld", dst, srcs, op_idx))
+            idx += 3
         elif op == OP_TEXKILL:
             raise D3D9ShaderError(
                 "ERR_UNSUPPORTED_OP",
@@ -799,6 +819,8 @@ def _fmt_reg(stage: str, rt: int, rn: int) -> str:
         return f"c{rn}"
     if rt == RT_INPUT:
         return f"v{rn}"
+    if rt == RT_SAMPLER:
+        return f"s{rn}"
     if rt == RT_TEXTURE:
         return f"t{rn}" if stage == "ps" else f"a{rn}"
     if rt == RT_RASTOUT:
@@ -843,6 +865,7 @@ def _fmt_src(stage: str, src: SrcOperand) -> str:
 def disassemble_d3d9(prog: D3D9ShaderProgram) -> str:
     """Return canonical human-readable D3D9 SM 2.0 assembly for a validated shader."""
     lines: list[str] = [f"{prog.stage}_2_0"]
+    lines.extend(f"dcl_2d s{i}" for i in range(2) if prog.sampler_mask & (1 << i))
     for d in prog.decls:
         if prog.stage == "vs":
             sem = d.semantic.lower()
@@ -968,6 +991,7 @@ def evaluate_d3d9_program(
     *,
     inputs: dict[str, tuple[float, float, float, float]],
     consts: dict[int, tuple[float, float, float, float]] | None = None,
+    images: dict[int, tuple[int, int, Sequence[int]]] | None = None,
 ) -> dict[str, tuple[float, float, float, float]]:
     """Reference D3D9 SM 2.0 evaluator matching exact D3D9 operand semantics."""
     consts = consts or {}
@@ -1038,7 +1062,19 @@ def evaluate_d3d9_program(
 
     for ins in prog.insns:
         op = ins.opcode
-        if op == OP_MOV:
+        if op == OP_TEX:
+            slot = ins.srcs[1].reg_num
+            if not images or slot not in images:
+                raise D3D9ShaderError("ERR_SAMPLER_STATE", "missing point image")
+            width, height, pixels = images[slot]
+            if width not in (1, 2, 4, 8, 16) or height not in (1, 2, 4, 8, 16) or len(pixels) != width * height:
+                raise D3D9ShaderError("ERR_SAMPLER_STATE", "invalid point image")
+            u, v = read_src(ins.srcs[0])[:2]
+            x = min(int(_eval_sat(u) * width), width - 1)
+            y = min(int(_eval_sat(v) * height), height - 1)
+            argb = pixels[y * width + x]
+            res = [_f32(((argb >> shift) & 255) / 255.0) for shift in (16, 8, 0, 24)]
+        elif op == OP_MOV:
             res = read_src(ins.srcs[0])
         elif op == OP_ADD:
             a, b = read_src(ins.srcs[0]), read_src(ins.srcs[1])

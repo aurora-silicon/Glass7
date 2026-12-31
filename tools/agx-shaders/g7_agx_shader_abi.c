@@ -239,6 +239,7 @@ void g7s_sha256(const uint8_t *data, size_t len, uint8_t out[32])
 #define D3D_OP_M3x3             0x0017u
 #define D3D_OP_M3x2             0x0018u
 #define D3D_OP_DCL              0x001Fu
+#define D3D_OP_TEX              0x0042u
 #define D3D_OP_POW              0x0020u
 #define D3D_OP_CRS              0x0021u
 #define D3D_OP_ABS              0x0023u
@@ -478,6 +479,7 @@ int g7s_d3d9_validate_tokens(const uint32_t *words, size_t word_count,
     size_t idx = 1u;
     uint32_t insns = 0u;
     uint32_t in_body = 0u;
+    uint32_t samplers = 0, sampled = 0, coords_xy = 0;
     uint32_t runtime_consts;
 
     if (words == NULL || out == NULL)
@@ -501,6 +503,8 @@ int g7s_d3d9_validate_tokens(const uint32_t *words, size_t word_count,
         if (tok == G7S_D3D9_END_TOKEN) {
             if (idx != word_count)
                 return G7S_ERR_SYNTAX;
+            if (samplers != sampled)
+                return G7S_ERR_UNSUPPORTED_OP;
             if (st.is_ps) {
                 if (st.oc0_wmask != 0xFu)
                     return G7S_ERR_OUTPUT;
@@ -523,6 +527,7 @@ int g7s_d3d9_validate_tokens(const uint32_t *words, size_t word_count,
             out->def_const_mask = st.def_const_mask;
             out->runtime_const_mask = runtime_consts;
             out->temp_mask = st.temp_mask;
+            out->sampler_mask = sampled;
             return G7S_OK;
         }
 
@@ -574,8 +579,17 @@ int g7s_d3d9_validate_tokens(const uint32_t *words, size_t word_count,
             rn = d3d_reg_num(dst_tok);
 
             if (st.is_ps) {
+                if (dcl_tok == 0x90000000u && (dst_tok & ~1u) == 0xa00f0800u) {
+                    if (samplers & (1u << rn))
+                        return G7S_ERR_SYNTAX;
+                    samplers |= 1u << rn;
+                    continue;
+                }
                 if (dcl_tok != D3D_PARAM_BIT)
-                    return G7S_ERR_UNSUPPORTED_OP; /* rejects samplers D3DSTT_* */
+                    return G7S_ERR_UNSUPPORTED_OP;
+                if (rt == D3D_RT_TEXTURE && rn < 2 &&
+                    (dst_tok & (D3D_DSTMOD_CENTROID | 0x30000u)) == 0x30000u)
+                    coords_xy |= 1u << rn;
                 rc = d3d_check_dst_bits(dst_tok, D3D_DSTMOD_PP | D3D_DSTMOD_CENTROID);
                 if (rc != G7S_OK)
                     return rc;
@@ -653,6 +667,22 @@ int g7s_d3d9_validate_tokens(const uint32_t *words, size_t word_count,
         in_body = 1u;
 
         switch (op) {
+        case D3D_OP_TEX: {
+            uint32_t dst, uv, sampler;
+            if (!st.is_ps || inst_len != 3u)
+                return G7S_ERR_UNSUPPORTED_OP;
+            dst = words[idx];
+            uv = words[idx + 1u];
+            sampler = words[idx + 2u];
+            if (dst < 0x800f0000u || dst >= 0x800f0000u + G7S_D3D9_MAX_TEMPS ||
+                (uv & ~1u) != 0xb0e40000u || !(coords_xy & (1u << (uv & 1u))) ||
+                (sampler & ~1u) != 0xa0e40800u || !(samplers & (1u << (sampler & 1u))))
+                return G7S_ERR_UNSUPPORTED_OP;
+            st.temp_mask |= 1u << d3d_reg_num(dst);
+            sampled |= 1u << (sampler & 1u);
+            idx += 3u;
+            break;
+        }
         case D3D_OP_MOV:
         case D3D_OP_RCP:
         case D3D_OP_RSQ:
@@ -936,6 +966,9 @@ static int validate_abi_struct(const struct g7s_d3d9_shader_abi *a, uint32_t hdr
         a->vs_const_gpu_va != G7S_VS_CONST_GPU_VA ||
         a->ps_const_gpu_va != G7S_PS_CONST_GPU_VA)
         return 0;
+    if ((a->flags & G7S_POINT_MASK) &&
+        !(a->ps_input_mask & (G7S_PS_IN_TEX0 | G7S_PS_IN_TEX1)))
+        return 0;
     if ((a->flags & ~G7S_ABI_FLAGS_MASK) != 0u || a->flags != hdr_flags ||
         a->reserved != 0u)
         return 0;
@@ -1085,6 +1118,30 @@ static int stage_const_slot(void *data_cpu, uint32_t base_off, uint32_t reg_idx,
     dst = (uint8_t *)data_cpu + base_off + reg_idx * G7S_CONST_SLOT_BYTES;
     for (c = 0u; c < 4u; ++c)
         st_le32(dst + c * 4u, xyzw_bits[c]);
+    return G7S_OK;
+}
+
+int g7s_stage_point_image(const struct g7s_d3d9_shader_abi *abi, void *data_cpu,
+                          uint32_t bank, uint32_t w, uint32_t h,
+                          const uint32_t *pixels, size_t count)
+{
+    uint8_t *tile;
+    if (!abi || !data_cpu || !pixels || bank >= 2u ||
+        !(abi->flags & (1u << (G7S_POINT_SHIFT + bank))) ||
+        !w || w > 16u || (w & (w - 1u)) || !h || h > 16u || (h & (h - 1u)) ||
+        count != w * h)
+        return G7S_ERR_ARGUMENT;
+    if (!validate_abi_struct(abi, abi->flags))
+        return G7S_ERR_BUNDLE_META;
+    const uintptr_t base = (uintptr_t)data_cpu, src = (uintptr_t)pixels;
+    if ((src >= base && src - base < G7R_DATA_SIZE) ||
+        (base > src && base - src < count * sizeof(*pixels)))
+        return G7S_ERR_ARGUMENT;
+    tile = (uint8_t *)data_cpu + G7S_TILE_OFFSET + bank * G7S_TILE_BYTES;
+    /* Replication preserves point samples exactly for power-of-two sizes. */
+    for (uint32_t y = 0; y < 16; ++y)
+        for (uint32_t x = 0; x < 16; ++x)
+            st_le32(tile + 4u * (y * 16u + x), pixels[(y * h >> 4) * w + (x * w >> 4)]);
     return G7S_OK;
 }
 

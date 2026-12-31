@@ -79,7 +79,14 @@ _Static_assert((G7S_VS_CONST_OFF & 63u) == 0u && (G7S_PS_CONST_OFF & 63u) == 0u,
 /* Translation ABI flags. */
 #define G7S_ABI_FLAG_Y_FLIP            (UINT32_C(1) << 0)
 #define G7S_ABI_FLAG_HALF_PIXEL_OFFSET (UINT32_C(1) << 1)
-#define G7S_ABI_FLAGS_MASK             (G7S_ABI_FLAG_Y_FLIP | G7S_ABI_FLAG_HALF_PIXEL_OFFSET)
+#define G7S_POINT_SHIFT                2u
+#define G7S_POINT_MASK                 (3u << G7S_POINT_SHIFT)
+#define G7S_ABI_FLAGS_MASK             (G7S_ABI_FLAG_Y_FLIP | G7S_ABI_FLAG_HALF_PIXEL_OFFSET | G7S_POINT_MASK)
+#define G7S_TILE_OFFSET                0x0800u
+#define G7S_TILE_BYTES                 1024u
+_Static_assert(G7S_PS_CONST_OFF + G7S_PS_CONST_SIZE <= G7S_TILE_OFFSET &&
+               G7S_TILE_OFFSET + 2u * G7S_TILE_BYTES <= G7R_VERTEX_BUF_OFF,
+               "resident point images overlap constants or vertices");
 
 /* Physical-compatible binary shader bundle (.g7sb) wire format constants. */
 #define G7S_BUNDLE_MAGIC        UINT32_C(0x42533747) /* "G7SB" */
@@ -131,6 +138,7 @@ struct g7s_d3d9_token_summary {
     uint32_t def_const_mask;
     uint32_t runtime_const_mask;
     uint32_t temp_mask;
+    uint32_t sampler_mask;
 };
 
 /* Concrete D3D9 <-> G15C AGX shader ABI descriptor paired with a bundle. */
@@ -171,7 +179,7 @@ struct g7s_bundle_view {
 void g7s_sha256(const uint8_t *data, size_t len, uint8_t out[32]);
 
 /* Freestanding D3D9 SM 2.0 (vs_2_0 / ps_2_0) token stream validator & inspector.
- * Rejects unsupported versions, opcodes, flags, relative addressing, samplers,
+ * Rejects unsupported versions, opcodes, flags, relative addressing, unsupported sampler types,
  * MRT/oDepth, OOB registers, and incomplete mandatory outputs fail-closed. */
 int g7s_d3d9_validate_tokens(const uint32_t *words, size_t word_count,
                              struct g7s_d3d9_token_summary *out);
@@ -187,6 +195,12 @@ int g7s_validate_binary_bundle(const uint8_t *blob, size_t blob_len,
                                const uint8_t expected_sha256[32],
                                uint32_t verify_flags,
                                struct g7s_bundle_view *out);
+
+/* For an idle, installed program only. The source contains exactly w*h
+ * native 0xAARRGGBB words and must not alias the GPU data arena. */
+int g7s_stage_point_image(const struct g7s_d3d9_shader_abi *abi, void *data_cpu,
+                          uint32_t bank, uint32_t w, uint32_t h,
+                          const uint32_t *pixels, size_t count);
 
 /* Stage IEEE-754 binary32 constant registers into G7R_DATA_VA CPU backing
  * (data_cpu, 64 KiB). Rejects non-finite bits (NaN/Inf) and OOB indices. */

@@ -211,6 +211,7 @@ struct sim_env {
     uint32_t expected_vertices[6][16];
     uint32_t expected_stride;
     uint32_t vertices_checked;
+    uint32_t sampled_banks;
     uint32_t expect_vs_c0_mask;
     uint32_t expect_vs_c0_bits[4];
 
@@ -481,6 +482,19 @@ static int sim_validate_render(struct sim_env *s, const uint8_t *fs_work)
         ++s->vertices_checked;
     }
 
+    if (s->sampled_banks) {
+        for (unsigned bank = 0; bank < 2; ++bank) {
+            uint8_t raw[1024];
+            if (!uat_mesa_read(&uctx, G7R_DATA_VA + 0x800 + bank * 1024, raw, sizeof(raw)))
+                return -1;
+            for (unsigned i = 0; i < 256; ++i) {
+                uint32_t expected = bank ? ((i & 8) ? 0xff202040 : 0xff404010)
+                                         : ((i & 8) ? 0xff104010 : 0xff102040);
+                if (rd32(raw + i * 4) != expected)
+                    return -1;
+            }
+        }
+    }
     /* Verify staged D3D9 constants are visible at exact GPU VAs through live UAT! */
     if (s->expect_ps_c0_mask & 1u) {
         uint8_t raw[16];
@@ -1058,6 +1072,18 @@ static int test_bundle_e2e(const char *label, const char *g7sb_path,
     frame.draws = &draw;
     frame.draw_count = 1u;
 
+    if (!strcmp(label, "windows_multi_ps")) {
+        const uint32_t colors[] = {0xff102040, 0xff104010, 0xff404010, 0xff202040};
+        sim->sampled_banks = (view.abi.flags >> G7S_POINT_SHIFT) & 3u;
+        REQUIRE(sim->sampled_banks == 3, "missing sampler profile");
+        for (unsigned bank = 0; bank < 2; ++bank)
+            REQUIRE(g7s_stage_point_image(&view.abi, bufs.data_cpu, bank, 2, 1, colors + 2 * bank, 2)
+                    == G7S_OK, "texture staging failed");
+        REQUIRE(g7s_stage_point_image(&view.abi, bufs.data_cpu, 0, 2, 1, colors + 2, 1) != G7S_OK &&
+                g7s_stage_point_image(&view.abi, bufs.data_cpu, 1, 3, 1, colors, 3) != G7S_OK &&
+                g7s_stage_point_image(&view.abi, bufs.data_cpu, 2, 2, 1, colors, 2) != G7S_OK,
+                "invalid image accepted");
+    }
     int src = g7_render_submit_frame(&frame, 1u);
     if (src != G7R_SUBMIT_OK || sim->mesa_validated_frames != 1u ||
         sim->mesa_validation_failures != 0u || sim->last_draws_seen != 1u || sim->vertices_checked != 6u) {
@@ -1071,6 +1097,11 @@ static int test_bundle_e2e(const char *label, const char *g7sb_path,
         return 1;
     }
 
+    if (sim->sampled_banks) {
+        REQUIRE(g7_render_submit_frame(&frame, 2u) == G7R_SUBMIT_OK &&
+                sim->vertices_checked == 12u && sim->mesa_validated_frames == 2u &&
+                !sim->mesa_validation_failures, "resident image did not survive second draw");
+    }
     *mesa_frames_out = sim->mesa_validated_frames;
     *uat_consts_out = sim->uat_const_checks_passed;
     *draws_seen_out = sim->last_draws_seen;
@@ -1082,6 +1113,8 @@ static int test_bundle_e2e(const char *label, const char *g7sb_path,
     free(blob);
     return 0;
 }
+
+#include "windows_multi.h"
 
 /* ---- Negative C-layer tamper, unsafe-load, and token rejection checks ---- */
 
@@ -1111,6 +1144,8 @@ static int test_negative_c_checks(const char *d3dprobe_g7sb_path,
     free(vs_raw);
     free(ps_raw);
 
+    REQUIRE(g7s_d3d9_validate_tokens(windows_multi, sizeof(windows_multi)/4, &ps_sum) == G7S_OK &&
+            ps_sum.sampler_mask == 3, "C validator rejected Win7 dual texture program");
     /* 2. Negative C token validator checks. */
     {
         struct g7s_d3d9_token_summary tmp;
@@ -1249,8 +1284,8 @@ int main(int argc, char **argv)
         if (test_bundle_e2e(label, g7sb, sha, &mesa_frames, &uat_consts, &draws_seen, &stride) != 0)
             return 1;
         printf("    {\"label\": \"%s\", \"mesa_validated_frames\": %u, "
-               "\"uat_const_checks_passed\": %u, \"draws_validated\": %u, \"vertex_stride\": %u, \"vertices_checked\": 6}%s\n",
-               label, mesa_frames, uat_consts, draws_seen, stride,
+               "\"uat_const_checks_passed\": %u, \"draws_validated\": %u, \"vertex_stride\": %u, \"vertices_checked\": %u}%s\n",
+               label, mesa_frames, uat_consts, draws_seen, stride, 6 * mesa_frames,
                (i + 1 < bundle_count) ? "," : "");
     }
 

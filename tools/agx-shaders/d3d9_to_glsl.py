@@ -48,6 +48,7 @@ from .d3d9_bc import (
     OP_SINCOS,
     OP_SLT,
     OP_SUB,
+    OP_TEX,
     PS_IN_COLOR0,
     PS_IN_TEX0,
     PS_IN_TEX1,
@@ -74,6 +75,8 @@ G7R_DATA_VA = 0x40_0000_0000
 G7S_VS_CONST_OFF = 0x0400
 G7S_PS_CONST_OFF = 0x0600
 G7S_CONST_SLOT_BYTES = 16
+G7S_TILE_OFFSET = 0x0800
+G7S_TILE_BYTES = 1024
 
 
 @dataclass(frozen=True)
@@ -220,7 +223,11 @@ def _glsl_dst_name(prog: D3D9ShaderProgram, rt: int, rn: int) -> str:
 
 def _emit_insn_lines(prog: D3D9ShaderProgram, ins: D3D9Insn) -> list[str]:
     op = ins.opcode
-    if op == OP_MOV:
+    if op == OP_TEX:
+        uv, sampler = ins.srcs
+        offset = G7S_TILE_OFFSET + sampler.reg_num * G7S_TILE_BYTES
+        rhs = f"g7_point(t{uv.reg_num}.xy, {offset}u)"
+    elif op == OP_MOV:
         rhs = _glsl_src_expr(prog, ins.srcs[0])
     elif op == OP_ADD:
         rhs = f"({_glsl_src_expr(prog, ins.srcs[0])} + {_glsl_src_expr(prog, ins.srcs[1])})"
@@ -376,8 +383,11 @@ def translate_d3d9_shader(
     *,
     y_flip: bool = True,
     linked_ps_input_mask: int | None = None,
+    point_clamp: bool = False,
 ) -> D3D9GlslTranslation:
     """Translate a validated D3D9 SM 2.0 VS or PS program into Vulkan 1.2 GLSL 450."""
+    if prog.sampler_mask and not point_clamp:
+        raise D3D9ShaderError("ERR_SAMPLER_STATE", "texld requires explicit point/clamp images")
     const_regs = _runtime_const_regs(prog)
     lines: list[str] = [
         "#version 450",
@@ -486,8 +496,20 @@ def translate_d3d9_shader(
     ranges, reserved_halfs = _build_const_ranges(
         const_regs, base_half=0, data_base_off=G7S_PS_CONST_OFF
     )
-    if const_regs:
+    if const_regs or prog.sampler_mask:
         lines.append("#extension GL_EXT_scalar_block_layout : require")
+    if prog.sampler_mask:
+        lines.extend([
+            "#extension GL_EXT_buffer_reference : require",
+            "#extension GL_EXT_buffer_reference_uvec2 : require",
+            "layout(buffer_reference, scalar, buffer_reference_align=16) readonly buffer Tile { uint bgra[256]; };",
+            "vec4 g7_point(vec2 uv, uint offset) {",
+            "    uv = mix(uv, vec2(0.0), isnan(uv));",
+            "    uvec2 p = min(uvec2(clamp(uv, 0.0, 1.0) * 16.0), uvec2(15));",
+            f"    Tile t = Tile(uvec2(offset, {G7R_DATA_VA >> 32}u));",
+            "    return unpackUnorm4x8(t.bgra[p.y * 16u + p.x]).bgra;",
+            "}",
+        ])
     lines.append("")
     lines.append(f"/* Translated from D3D9 ps_2_0 (sha256={prog.sha256_hex[:16]}). */")
     if const_regs:
@@ -541,6 +563,7 @@ def translate_d3d9_pair(
     ps: D3D9ShaderProgram,
     *,
     y_flip: bool = True,
+    point_clamp: bool = False,
 ) -> D3D9LinkResult:
     """Validate cross-stage VS <-> PS linkage and translate both shaders to GLSL 450."""
     if vs.stage != "vs":
@@ -560,7 +583,7 @@ def translate_d3d9_pair(
         raise D3D9ShaderError("ERR_LINKAGE", "PS reads t1 (TEXCOORD1) but VS never writes oT1")
 
     vs_tr = translate_d3d9_shader(vs, y_flip=y_flip, linked_ps_input_mask=ps.input_mask)
-    ps_tr = translate_d3d9_shader(ps, y_flip=y_flip)
+    ps_tr = translate_d3d9_shader(ps, y_flip=y_flip, point_clamp=point_clamp)
     return D3D9LinkResult(
         vs=vs_tr,
         ps=ps_tr,

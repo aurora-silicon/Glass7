@@ -59,6 +59,7 @@ G7S_ABI_WIRE_BYTES = 136
 G7R_USC_HELPER_SIZE = 0x4000
 G7R_USC_CODE_SIZE = 0x10000
 G7S_ABI_FLAG_Y_FLIP = 1 << 0
+G7S_POINT_SHIFT = 2
 
 EXCLUDED_LIBAGX_COMPILER_FILES = frozenset({
     "agx_nir_lower_texture.c",
@@ -416,7 +417,7 @@ def verify_g7sb_bundle(
         raise ValueError(f"unsupported target chip=0x{chip_id:X} isa=0x{isa_enc:X}")
     if hdr_bytes != G7SB_HEADER_BYTES or total_bytes != len(blob) or rsvd0 != 0:
         raise ValueError("invalid .g7sb header dimensions")
-    if (flags & ~G7S_ABI_FLAG_Y_FLIP) != 0 or any(blob[112:128]):
+    if (flags & ~(G7S_ABI_FLAG_Y_FLIP | (3 << G7S_POINT_SHIFT))) != 0 or any(blob[112:128]):
         raise ValueError("nonzero reserved flags/bytes in .g7sb header")
 
     full_sha = sha256_bytes(blob)
@@ -457,6 +458,7 @@ def verify_g7sb_bundle(
 @dataclass(frozen=True)
 class CompileOptions:
     y_flip: bool = True
+    point_clamp: bool = False
 
 
 @dataclass(frozen=True)
@@ -894,6 +896,7 @@ class G15CShaderCompiler:
             "vs_bytecode_sha256": vs.sha256_hex,
             "ps_bytecode_sha256": ps.sha256_hex,
             "y_flip": bool(options.y_flip),
+            "point_clamp": bool(options.point_clamp),
         }
         return sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
 
@@ -906,11 +909,15 @@ class G15CShaderCompiler:
     ) -> CompiledShaderProgram:
         """Dynamically translate, compile, cache, and pack a D3D9 VS+PS pair."""
         opts = options or CompileOptions()
-        vs = vs_input if isinstance(vs_input, D3D9ShaderProgram) else decode_d3d9_tokens(vs_input, expected_stage="vs")
-        ps = ps_input if isinstance(ps_input, D3D9ShaderProgram) else decode_d3d9_tokens(ps_input, expected_stage="ps")
+        # Keep the cache identity, sampler declarations and emitted code
+        # tied to the same bytes even for an object supplied by a caller.
+        vs = decode_d3d9_tokens(vs_input.words if isinstance(vs_input, D3D9ShaderProgram) else vs_input,
+                                expected_stage="vs")
+        ps = decode_d3d9_tokens(ps_input.words if isinstance(ps_input, D3D9ShaderProgram) else ps_input,
+                                expected_stage="ps")
 
         # Validate linkage & translate to GLSL BEFORE touching cache or Mesa!
-        linked = translate_d3d9_pair(vs, ps, y_flip=opts.y_flip)
+        linked = translate_d3d9_pair(vs, ps, y_flip=opts.y_flip, point_clamp=opts.point_clamp)
 
         key = self.compute_cache_key(vs, ps, opts)
         cached = self.cache.lookup(key, expected_mesa_commit=self.mesa_commit)
@@ -958,6 +965,7 @@ class G15CShaderCompiler:
                     raise D3D9ShaderError("ERR_TARGET", f"invalid compiled stage {st_key}: {st}")
 
             flags = G7S_ABI_FLAG_Y_FLIP if opts.y_flip else 0
+            flags |= ps.sampler_mask << G7S_POINT_SHIFT
             g7sb_bytes = pack_g7sb_bundle(
                 meta=shader_info["meta"],
                 vs=vs,
@@ -984,6 +992,8 @@ class G15CShaderCompiler:
                 "translator_sha256": self.translator_sha,
                 "options": {
                     "y_flip": bool(opts.y_flip),
+                    "point_clamp": bool(opts.point_clamp),
+                    "resident_sampler_mask": ps.sampler_mask,
                 },
                 "d3d9": {
                     "vs": {

@@ -41,7 +41,7 @@ def _cmd_translate(pkg, args: argparse.Namespace) -> int:
         ps = pkg.decode_d3d9_tokens(Path(args.ps).read_bytes(), expected_stage="ps")
         source_info = {}
 
-    linked = pkg.translate_d3d9_pair(vs, ps, y_flip=not args.no_y_flip)
+    linked = pkg.translate_d3d9_pair(vs, ps, y_flip=not args.no_y_flip, point_clamp=args.point_clamp)
     out = {
         "schema": "glass7.agx.d3d9-translate.v1",
         **source_info,
@@ -72,7 +72,7 @@ def _cmd_compile(pkg, args: argparse.Namespace) -> int:
         shader_cache=Path(args.shader_cache),
     )
     compiled = compiler.compile_pair(
-        vs, ps, options=pkg.CompileOptions(y_flip=not args.no_y_flip)
+        vs, ps, options=pkg.CompileOptions(y_flip=not args.no_y_flip, point_clamp=args.point_clamp)
     )
     if args.export:
         compiled.export_to(Path(args.export), force=args.force)
@@ -127,6 +127,9 @@ def main(argv: list[str] | None = None) -> int:
     p_cc.add_argument("--export", help="Optional private export directory outside repos")
     p_cc.add_argument("--force", action="store_true")
     p_cc.add_argument("--no-y-flip", action="store_true")
+    for command in (p_tr, p_cc):
+        command.add_argument("--point-clamp", action="store_true",
+                             help="Bind texld to fixed, resident BGRA8 point/clamp image banks")
 
     p_vb = sub.add_parser("verify-bundle", help="Verify a .g7sb physical-compatible bundle")
     p_vb.add_argument("bundle", help="Path to .g7sb bundle")

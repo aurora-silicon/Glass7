@@ -63,7 +63,7 @@ D3D9 SM 2.0 token stream (tools/d3dprobe/g7d3d_abi.h or raw .dx9 DWORDs)
 ## Physical-Compatible `G7R_DATA_VA` Constant ABI & Concrete APIs
 
 All runtime D3D9 float4 constants reside inside the previously unused
-`0x0400..0x0FFF` gap of `firmware/agx/render/g7_render.h`'s 64 KiB `G7R_DATA_VA`
+`0x0400..0x07FF` gap of `firmware/agx/render/g7_render.h`'s 64 KiB `G7R_DATA_VA`
 (`0x40_0000_0000`) arena (already mapped in 42/42 UAT and PoC-cleaned per frame
 by `g7_render_submit_frame()`):
 
@@ -71,6 +71,29 @@ by `g7_render_submit_frame()`):
 | --- | --- | --- | --- | --- |
 | VS constants (`c0..c31`) | `0x0400` | `0x40_0000_0400` | 512 B | D3D9 VS runtime float4 constants |
 | PS constants (`c0..c31`) | `0x0600` | `0x40_0000_0600` | 512 B | D3D9 PS runtime float4 constants |
+
+### Resident point images
+
+The offline compiler accepts the two-sampler pixel shader in
+[the Windows workload](../../drivers/graphics/wddm/draw_verify.inc) with
+`--point-clamp` or `CompileOptions(point_clamp=True)`. Plain `texld rN,tN,sN`
+uses t0/t1 and declared 2D s0/s1 inputs. The compiler emits bounded AGX
+device loads, with no sampler heap. Bits 2 and 3 of the authenticated ABI
+flags indicate which source images the program requires.
+
+After installing the program and before submitting any frame, call
+`g7s_stage_point_image` for every active bank. Supply tightly packed
+0xAARRGGBB words in a separate buffer. Width and height must each be
+1, 2, 4, 8 or 16. The uploader replicates the texels into a 16×16
+BGRA8 tile at data offset 0x800 or 0xc00. Clamp and nearest sampling
+on that tile preserve the original samples. Both banks survive subsequent
+frame encodes. Only update an idle context. Re-upload after replacing the
+installed program, which clears the data arena.
+
+The offline run compiles the exact Windows pixel shader, checks its reference
+colors and verifies two submissions through the GPU page tables with one
+upload. Windows still uses the software texture path. This check does not
+execute the compiled shader on the M3 Max.
 
 ### Concrete C API (`g7_agx_shader_abi.h` / `g7_agx_shader_abi.c`)
 
@@ -126,9 +149,8 @@ python3 -B tools/agx-shaders/e2e_verify.py \
 ## Documented Limitations & Honest Qualification Boundary
 
 * **Rejected / Unsupported D3D9 features (all fail closed)**:
-  * Texture sampling (`texld`, `texldb`, `texldp`, `texldl`, `dcl_2d/cube/volume sN`):
-    requires `libagx` texture lowering and AGX3B sampler/texture heap binding,
-    which is absent from the LLVM-free texture-free G15C pipeline.
+  * Texture filtering beyond point/clamp, mipmapping, cube and volume
+    textures, projected or biased samples, and hardware sampler heaps.
   * Fragment discard (`texkill`): sets `tag_write_disable` / `writes_sample_mask`,
     incompatible with `AGX_PASS_TYPE_OPAQUE` in `g7_render_encode.c`.
   * Dynamic flow control (`if`/`ifc`/`rep`/`loop`/`call`/`break`/`ret`),

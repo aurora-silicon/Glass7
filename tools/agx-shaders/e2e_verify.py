@@ -122,6 +122,13 @@ def _resolve_tool(env_name: str, candidates: tuple[str, ...]) -> str:
     raise RuntimeError(f"missing required tool for {env_name}: {candidates}")
 
 
+def _windows_texld():
+    source = (GLASS7_ROOT / "drivers/graphics/wddm/draw_verify.inc").read_text()
+    body = source.split("static const DWORD program[] = {", 1)[1].split("};", 1)[0]
+    body = re.sub(r"/\*.*?\*/", "", body, flags=re.S)
+    return tuple(int(word, 0) for word in body.split(",") if word.strip())
+
+
 def _build_extended_shader_pairs(bc) -> dict[str, tuple[tuple[int, ...], tuple[int, ...]]]:
     """Build real SM 2.0 VS+PS pairs exercising the full validated subset."""
     # Pair 2: VS does m4x4 oPos, v0, c0; mul oD0, v1, c4; sge/slt test into r0;
@@ -237,7 +244,18 @@ def _build_extended_shader_pairs(bc) -> dict[str, tuple[tuple[int, ...], tuple[i
         *bc.enc_dcl_vs(bc.USAGE_TEXCOORD, 1, 1),
         *vs_pass[-7:],
     ]
+    dual = (
+        bc.D3DVS_2_0,
+        *bc.enc_dcl_vs(bc.USAGE_POSITION, 0, 0),
+        *bc.enc_dcl_vs(bc.USAGE_TEXCOORD, 0, 1),
+        *bc.enc_dcl_vs(bc.USAGE_TEXCOORD, 1, 2),
+        bc.enc_op(bc.OP_MOV, 2), bc.enc_dst(bc.RT_RASTOUT, 0), bc.enc_src(bc.RT_INPUT, 0),
+        bc.enc_op(bc.OP_MOV, 2), bc.enc_dst(bc.RT_TEXCRDOUT, 0), bc.enc_src(bc.RT_INPUT, 1),
+        bc.enc_op(bc.OP_MOV, 2), bc.enc_dst(bc.RT_TEXCRDOUT, 1), bc.enc_src(bc.RT_INPUT, 2),
+        bc.D3D_END_TOKEN,
+    )
     return {
+        "windows_multi_ps": (dual, _windows_texld()),
         "texcoord1_as_color": (tuple(vs_tex1), tuple(ps_pass)),
         "vs_mvp_ps_alu": (tuple(vs_mvp), tuple(ps_alu)),
         "passthrough_zero_const": (tuple(vs_pass), tuple(ps_pass)),
@@ -583,6 +601,8 @@ def _step_host_mesa_stream_e2e(
         agx_sub = mesa_src / "src/asahi"
     cc = _resolve_tool("CC", ("cc", "clang"))
     bin_path = work / "e2e_host_harness"
+    tokens = ", ".join(hex(word) for word in _windows_texld())
+    (work / "windows_multi.h").write_text("static const uint32_t windows_multi[] = {" + tokens + "};\n")
 
     shared_job_c = AGX_DIR / "src/g7_agx_shared_job.c"
     extra_agx_srcs = [str(shared_job_c)] if shared_job_c.is_file() else []
@@ -591,7 +611,7 @@ def _step_host_mesa_stream_e2e(
         cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
         "-Wno-unused-function", "-Wno-unused-parameter", "-Wno-sign-compare",
         "-DHAVE_PTHREAD", "-DHAVE_STRUCT_TIMESPEC", "-DMESA_DEBUG=0",
-        "-DG7R_HOST_TEST_RESET=1",
+        "-DG7R_HOST_TEST_RESET=1", "-I", str(work),
         "-I", str(AGX_DIR / "include"),
         "-I", str(RENDER_DIR),
         "-I", str(HERE),
@@ -749,7 +769,26 @@ def run_e2e(
     ]
 
     for name, (vs_w, ps_w) in extended_pairs.items():
-        c_prog = compiler_a.compile_pair(vs_w, ps_w, options=pkg.CompileOptions(y_flip=True))
+        textured = name == "windows_multi_ps"
+        if textured:
+            try:
+                compiler_a.compile_pair(vs_w, ps_w)
+            except bc.D3D9ShaderError as err:
+                if err.code != "ERR_SAMPLER_STATE":
+                    raise
+            else:
+                raise RuntimeError("texture profile enabled implicitly")
+            ps = bc.decode_d3d9_tokens(ps_w)
+            images = {0: (2, 1, (0xff102040, 0xff104010)), 1: (2, 1, (0xff404010, 0xff202040))}
+            for x in range(128):
+                u = (x + 0.5) / 128.0
+                color = bc.evaluate_d3d9_program(
+                    ps, inputs={"TEXCOORD0": (u, .5, 0, 1), "TEXCOORD1": (1-u, .5, 0, 1)},
+                    images=images)["oC0"]
+                rgb = sum(round(color[i] * 255) << (16 - 8 * i) for i in range(3))
+                if rgb != (0x304080 if x < 64 else 0x508020):
+                    raise RuntimeError("unexpected Win7 texture result")
+        c_prog = compiler_a.compile_pair(vs_w, ps_w, options=pkg.CompileOptions(point_clamp=textured))
         exp = c_prog.export_to(exports_root / name, force=True)
         compiled_summary[name] = {
             "cache_key": c_prog.cache_key,

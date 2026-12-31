@@ -5,6 +5,23 @@ Every failure class below must fail closed before writing cache entries,
 before emitting physical-compatible exports, or before advertising an offline
 verification pass.
 
+## Resident point-sampled inputs
+
+* Reject implicit sampler state, cube or volume declarations, undeclared
+  coordinates, missing XY, duplicate or unreferenced samplers, modified
+  fetch operands and any index outside s0/s1 or t0/t1. Check both parsers.
+* A wrong bank, byte order, stride or UV clamp can return the wrong color
+  or access unrelated GPU memory. Restrict the profile to tightly packed
+  BGRA8 images with power-of-two dimensions through 16, point filtering
+  and clamp on both axes. Clamp the final integer index independently.
+* Reject incomplete image data and invalid slots before the first write.
+  Keep both banks clear of constants, metadata and vertices. Check bytes
+  through the translated GPU address at submission and again after a
+  second frame without a new upload. Never update while work is in flight.
+* Separate the sampler profile in the cache key and pinned bundle.
+  Translation, stream validation and UAT visibility alone cannot prove
+  texture rendering on a physical device.
+
 ## 1. D3D9 Bytecode Ingestion & Structural Parsing Failures
 
 1. **Malformed, truncated, unaligned, or oversized token streams**:
@@ -43,13 +60,13 @@ verification pass.
      bits (bits 31/29), non-zero opcode-specific control bits (bits 16..23),
      relative addressing (`a0.x`, parameter bit 13), legacy `ps_1_x` destination
      shift (bits 24..27), reserved parameter bits (bit 31 clear or bits 14..15
-     set), texture ops (`texld`/`texldb`/`texldp`/`texldl`/`texldd`, sampler
-     `dcl sN`), fragment discard (`texkill`), dynamic flow control
+     set), texture ops outside the point profile (`texldb`/`texldp`/`texldl`/`texldd`),
+     fragment discard (`texkill`), dynamic flow control
      (`if`/`ifc`/`rep`/`loop`/`call`/`break`/`ret`), derivatives (`dsx`/`dsy`),
      predication (`setp`), or unknown opcodes.
    - *Consequence*: Emitting wrong GPU instructions, activating unsupported
      AGX3B sampler-heap / `tag_write_disable` / loop / scratch hardware paths
-     that fault on the texture-free opaque G15C pipeline.
+     that are unsupported by the opaque G15C pipeline.
    - *Mitigation*: Strict whitelist of supported SM 2.0 opcodes, exact
      `inst_len` per opcode, and explicit rejection of every unsupported bit,
      opcode, and register bank with structured error codes.
