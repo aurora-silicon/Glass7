@@ -2747,6 +2747,28 @@ RunVersionCommand(const AppConfig *cfg)
     return (int)G7GFX_EXIT_PASS;
 }
 
+#ifdef _WIN32
+/* Explorer can start behind Winlogon. Wait for this thread's desktop to
+ * become visible. A busy tray window is independent of display readiness. */
+static int
+LocalDesktopReady(void)
+{
+    char active[128], current[128];
+    DWORD needed;
+    HDESK input;
+    int ready;
+    input = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
+    if (!input)
+        return 0;
+    ready = GetUserObjectInformationA(input, UOI_NAME, active, sizeof(active), &needed) &&
+            GetUserObjectInformationA(GetThreadDesktop(GetCurrentThreadId()), UOI_NAME,
+                                      current, sizeof(current), &needed) &&
+            StrEqIgnoreCaseA(active, current);
+    CloseDesktop(input);
+    return ready;
+}
+#endif
+
 /* Fixed-mode adapters can draw even when ChangeDisplaySettings rejects a mode test. */
 static int
 RunSurfaceCommand(const AppConfig *cfg)
@@ -2755,14 +2777,29 @@ RunSurfaceCommand(const AppConfig *cfg)
     int w = 0, h = 0, bpp = 0, cx = 0, cy = 0;
     DWORD points = 0;
     DWORD rc;
-    if (GetSystemMetrics(SM_CLEANBOOT) || GetSystemMetrics(SM_REMOTESESSION))
+    if (GetSystemMetrics(SM_CLEANBOOT))
         return (int)G7GFX_EXIT_UNSUPPORTED_OS;
+#ifdef _WIN32
+    if (GetSystemMetrics(SM_REMOTESESSION))
+        return (int)G7GFX_EXIT_UNSUPPORTED_OS;
+    ULONGLONG start = GetTickCount64();
+    while (!LocalDesktopReady()) {
+        if (GetTickCount64() - start >= 30000u)
+            break;
+        Sleep(250u);
+    }
+#endif
     if (!ReadLiveGdiGeometry(&w, &h, &bpp, &cx, &cy))
-        return (int)G7GFX_EX_LIVE_GDI_QUERY;
-    if (w != cx || h != cy || w < 64 || h < 64 || (DWORD)w > G7GFX_MAX_WIDTH ||
-        (DWORD)h > G7GFX_MAX_HEIGHT || !g7gfx_bpp_rank((DWORD)bpp))
-        return (int)G7GFX_EX_LIVE_GDI_MISMATCH;
-    rc = RunProbeWindowReadback(w, h, bpp, &points, cfg->hold_ms);
+        rc = G7GFX_EX_LIVE_GDI_QUERY;
+    else if (w != cx || h != cy || w < 64 || h < 64 || (DWORD)w > G7GFX_MAX_WIDTH ||
+             (DWORD)h > G7GFX_MAX_HEIGHT || !g7gfx_bpp_rank((DWORD)bpp))
+        rc = G7GFX_EX_LIVE_GDI_MISMATCH;
+#ifdef _WIN32
+    else if (!LocalDesktopReady())
+        rc = G7GFX_EX_PROBE_WND_FAIL;
+#endif
+    else
+        rc = RunProbeWindowReadback(w, h, bpp, &points, cfg->hold_ms);
     BufInit(&sb, g_report_buf, (DWORD)sizeof(g_report_buf));
     BufPutKVU32(&sb, "LIVE_W", (DWORD)w);
     BufPutKVU32(&sb, "LIVE_H", (DWORD)h);

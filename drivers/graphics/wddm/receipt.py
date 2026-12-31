@@ -11,16 +11,29 @@ def require(condition, detail):
         raise ValueError(detail)
 
 
-def check(guest, bench=None, board=None):
+def check(guest, bench=None, board=None, previous=None):
     raw = guest.read_bytes()
     lines = [line.strip() for line in raw.decode("ascii").splitlines()]
+    def number(key):
+        fields = [x.split("=", 1)[1] for x in lines if x.startswith(key + "=")]
+        require(len(fields) == 1 and fields[0].isdecimal(), f"invalid {key}")
+        return int(fields[0])
+
+    width, height = number("disp_w"), number("disp_h")
+    require((width, height) in ((800, 600), (1728, 1117)), "unexpected mode")
+    mode = f"{width}x{height}".encode()
+    points, code = number("READBACK_POINTS_PASSED"), number("READBACK_EXIT")
+    require(points <= 5, "invalid readback count")
+    drawing = points == 5 and code == 0
+    outcome = "RESULT=PASS" if drawing else "RESULT=FAIL"
+    require(sum(x.startswith("RESULT=") for x in lines) == 1, "ambiguous surface result")
     expected = [
         "GLASS7_RUN_BEGIN", "G7W11 begin", "os_maj=6", "os_min=1", "os_bld=7601",
-        "rdp=0", "safe=0", "disp_ok=1", "disp_w=800", "disp_h=600", "disp_bpp=32",
+        "rdp=0", "safe=0", "disp_ok=1", f"disp_w={width}", f"disp_h={height}", "disp_bpp=32",
         "open_ok=1", "ver_nt=0x00000000", "wddm_11=1", "pci_bdf=0x00000200",
-        "vram_mb=16", "wddm_done=1", "G7W11 shell=1", "LIVE_W=800", "LIVE_H=600",
-        "LIVE_BPP=32", "READBACK_POINTS_PASSED=5", "READBACK_POINTS_TOTAL=5",
-        "READBACK_EXIT=0", "RESULT=PASS", "wddm_detected=1", "probe_complete=1",
+        "vram_mb=16", "wddm_done=1", "G7W11 shell=1", f"LIVE_W={width}", f"LIVE_H={height}",
+        "LIVE_BPP=32", f"READBACK_POINTS_PASSED={points}", "READBACK_POINTS_TOTAL=5",
+        f"READBACK_EXIT={code}", outcome, "wddm_detected=1", "probe_complete=1",
         "G7W11 end kmt_exit=0", "GLASS7_RUN_END RC=0",
     ]
     cursor = -1
@@ -32,7 +45,7 @@ def check(guest, bench=None, board=None):
             "G7W11 service did not start")
     versions = [i for i, x in enumerate(lines) if x.startswith("wddm_ver=")]
     require(len(versions) == 2 and all(lines[i] == "wddm_ver=1105" for i in versions)
-            and versions[0] < lines.index("wddm_11=1") < lines.index("RESULT=PASS") < versions[1],
+            and versions[0] < lines.index("wddm_11=1") < lines.index(outcome) < versions[1],
             "both the active KMT adapter and D3D probe must identify WDDM 1.1")
 
     def flag(name):
@@ -43,22 +56,26 @@ def check(guest, bench=None, board=None):
     glass = [x for x in lines if x.startswith("G7GLASS ")]
     require(len(glass) == 1 and re.search(r" verified=[01]$", glass[0]), "missing glass probe")
     result = dict(schema="glass7.wddm11.v1", backend="guest-only", os_build=7601,
-                  wddm_version=1105, mode=[800, 600, 32], shell=True, readback_points=5,
+                  wddm_version=1105, mode=[width, height, 32], shell=True, readback_points=points,
+                  readback_exit=code, passed=drawing,
                   d3d9_hal=flag("d3d9_hal_ok"), d3d9ex=flag("d3d9ex_ok"),
                   glass_verified=glass[0].endswith("verified=1"),
                   guest_sha256=hashlib.sha256(raw).hexdigest())
     if bench:
         data = bench.read_bytes()
-        require(b"[G7GPU] verified GDI pattern 800x600" in data, "missing host pattern")
+        result["scanout_pattern"] = b"[G7GPU] verified GDI pattern " + mode + b"\n" in data
+        result["passed"] = drawing and result["scanout_pattern"]
         require(re.search(rb"ExitReason=2 .*vCPUs=16\)", data), "expected 16-vCPU guest restart")
         result.update(backend="aurora-csm", bench_sha256=hashlib.sha256(data).hexdigest())
     if board:
         data = board.read_bytes()
-        require(data.startswith(b"G7RAM1 final=1 failed=0 "), "incomplete RAM trial")
+        require(previous and data != previous.read_bytes(), "missing or stale board receipt")
+        require(len(data) == 131072 and data.startswith(b"G7RAM1 final=1 failed=0 opened=0 "),
+                "incomplete RAM trial")
         require(all(x in data for x in (b"[GXPSMP] parked=15", b"[CSM-POWER] close ack=1",
                                        b"[CSM] Guest exited: Reason=2")), "missing clean board exit")
-        frames = re.findall(rb"\[G7GPU\] \w+ frames=(\d+) .*?verified=(\d+) src=800x600\(", data)
-        require(frames and int(frames[-1][1]) > 0, "no checked 800x600 presentation")
+        frames = re.findall(rb"\[G7GPU\] \w+ frames=(\d+) .*?verified=(\d+) src=" + mode + rb"\(", data)
+        require(frames and int(frames[-1][1]) > 0, "no checked presentation in the guest mode")
         result.update(backend="j516c-ram", board_sha256=hashlib.sha256(data).hexdigest(),
                       frames=int(frames[-1][0]), verified=int(frames[-1][1]))
     return result
@@ -70,8 +87,14 @@ if __name__ == "__main__":
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--bench", type=Path, help="Aurora Metal bench log")
     group.add_argument("--board", type=Path, help="paired J516c RAM receipt including UART")
+    parser.add_argument("--previous", type=Path, help="prior firmware record for freshness check")
     args = parser.parse_args()
+    if bool(args.previous) != bool(args.board):
+        parser.error("--board and --previous must be supplied together")
     try:
-        print(json.dumps(check(args.guest, args.bench, args.board), indent=2))
+        result = check(args.guest, args.bench, args.board, args.previous)
+        print(json.dumps(result, indent=2))
+        if not result["passed"]:
+            raise SystemExit(1)
     except (OSError, ValueError) as error:
         parser.error(str(error))

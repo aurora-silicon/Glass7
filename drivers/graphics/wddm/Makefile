@@ -8,7 +8,7 @@ LIB = $(WDK)/Lib/$(KIT_VERSION)/km/x64
 CLANG ?= clang
 LINKER ?= lld-link
 WINDRES ?= x86_64-w64-mingw32-windres
-OUT ?= ../../../build/x64/wddm
+OUT ?= ../../../build/x64/wddm$(if $(filter 1,$(PANEL)),-panel)
 TARGET = --target=x86_64-pc-windows-msvc -std=c11 -fms-compatibility-version=19.40 \
          -ffreestanding -fms-extensions -fno-builtin -O2 -Wall -Werror
 # Win7 requires ExAllocatePoolWithTag. ExAllocatePool2 needs Windows 10.
@@ -20,6 +20,9 @@ KFLAGS = $(TARGET) -mno-red-zone -mno-sse -mno-mmx -mno-avx -funwind-tables \
          -DDXGKDDI_INTERFACE_VERSION=DXGKDDI_INTERFACE_VERSION_WIN7 \
          -isystem "$(KM)" -isystem "$(WDK)/Include/$(KIT_VERSION)/shared" \
          -isystem "$(SHARED)/shared" -isystem "$(KM)/crt" -isystem "$(SHARED)/um"
+ifeq ($(PANEL),1)
+KFLAGS += -DG7_PANEL
+endif
 ifeq ($(QEMU_TRACE),1)
 KFLAGS += -DG7_QEMU_TRACE
 OBJECT := trace.obj
@@ -35,7 +38,7 @@ check-kit:
 	  { echo 'Set KITS or WDK and SDK to matching kit roots. See README.md.' >&2; exit 1; }
 	mkdir -p "$(OUT)"
 
-$(OUT)/$(OBJECT): miniport.c modes.inc memory.inc present.inc dispatch.inc Makefile | check-kit
+$(OUT)/$(OBJECT): miniport.c modes.inc memory.inc present.inc raster.inc dispatch.inc Makefile | check-kit
 	$(CLANG) $(KFLAGS) -c "$<" -o "$@"
 
 $(OUT)/driver.res: driver.rc Makefile | check-kit

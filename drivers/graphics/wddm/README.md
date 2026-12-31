@@ -5,9 +5,11 @@ This experimental x64 miniport targets a disposable Windows 7 SP1 guest
 desktop on its existing driver. The PCI ID is shared with other virtual VGA
 devices and alone does not identify the interrupt extension.
 
-The adapter drives one 800×600, 32-bit display at a nominal 60 Hz. It uses a
+The adapter drives one fixed 32-bit display at a nominal 60 Hz. The
+default build uses 800×600. The optional J516c profile uses 1728×1117. It uses a
 16 MiB linear VRAM BAR, a 32 MiB aperture backed by locked guest pages,
-synchronous software paging, and a CPU blitter. The guest programs DISPI.
+synchronous software paging, and a CPU blitter. The [GDI raster operations](RASTER_FAILURE_MODES.md)
+cover one-to-one blits, fills, color keys and alpha blending. The guest programs DISPI.
 With the G15C presentation profile, the Mac GPU converts and scales the
 resulting framebuffer. The Windows 3D entry point returns D3DERR_NOTAVAILABLE.
 There is no D3D9 HAL, D3D9Ex device, DWM composition or Aero Glass yet.
@@ -44,6 +46,10 @@ python3.12 -B tools/console/build_host.py --source "$MU_EXPORT" \
     --out "$LAB/bench" --wddm-irq
 ```
 
+For the second profile add `PANEL=1` to make and `--panel` to package.py.
+The driver and default INF geometry must match. Each profile needs its own
+disposable image and media directory.
+
 1. Use the pinned Mu NT5 export from [prepare.py](../../../firmware/prepare.py).
    The opt-in IRQ patch exposes PCI INTA on GSI 10. BAR2 offsets 0x600,
    0x604, 0x608 and 0x60c hold the signature, write-one-to-clear status,
@@ -72,13 +78,20 @@ python3.12 -B tools/console/build_host.py --source "$MU_EXPORT" \
    --adaptive-cooling --worker-wake --ide-only --agx-present GLASS SHADERS
    --wddm-irq` for the paired build. Keep the existing boot files intact.
    [bench_seed.py](../../../firmware/nvme/bench_seed.py) accepts `--chunks
-   DIR --gzip` to fit the preinstalled clone delta on a small ESP. The RAM
-   loader verifies each gzip chunk before decoding and hashes the full
-   decoded delta. This variant reserves 160 MiB for guest writes.
-6. Validate each run, retaining the source logs with its JSON receipt.
+   DIR --sparse` to store only changed 4 KiB pages. The RAM loader verifies
+   the packed hash and combines sparse reads with the immutable base.
+   A first write allocates a full 64 KiB RAM line. At least 128 MiB of
+   the 256 MiB allocation stays available for guest writes.
+6. Save a copy of the most recent 128 KiB firmware receipt before the trial.
+   A boot that ends before Windows starts can leave that old receipt in place.
+   Supply the old and new records when checking the cold boot capture. Keep
+   the source logs with each JSON file. A completed trial with a drawing
+   failure emits `passed=false` and exits with status 1. A missing, repeated
+   or malformed record exits with status 2.
 
 ```sh
 python3.12 -B drivers/graphics/wddm/receipt.py "$QEMU_COM" > "$LAB/qemu.json"
 python3.12 -B drivers/graphics/wddm/receipt.py "$CSM_COM" --bench "$CSM_LOG" > "$LAB/csm.json"
-python3.12 -B drivers/graphics/wddm/receipt.py "$USB_COM" --board "$RAM_RECEIPT" > "$LAB/board.json"
+python3.12 -B drivers/graphics/wddm/receipt.py "$USB_COM" --board "$RAM_RECEIPT" \
+    --previous "$PREVIOUS_RECEIPT" > "$LAB/board.json"
 ```

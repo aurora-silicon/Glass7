@@ -37,15 +37,30 @@ static NTSTATUS G7IsSupportedVidPn(IN_CONST_HANDLE device, INOUT_PDXGKARG_ISSUPP
     return STATUS_SUCCESS;
 }
 
+// Both profiles use one fixed virtual timing. The panel profile scales
+// exactly 2x to the J516c framebuffer. Neither timing programs a physical CRTC.
+#ifdef G7_PANEL
+#define WIDTH 1728u
+#define HEIGHT 1117u
+#define TOTAL_WIDTH 1888u
+#define TOTAL_HEIGHT 1150u
+#define PIXEL_RATE (TOTAL_WIDTH * TOTAL_HEIGHT * 60u)
+#define STANDARD D3DKMDT_VSS_OTHER
+#else
 #define WIDTH 800u
 #define HEIGHT 600u
+#define TOTAL_WIDTH 1056u
+#define TOTAL_HEIGHT 628u
+#define PIXEL_RATE 40000000u
+#define STANDARD D3DKMDT_VSS_VESA_DMT
+#endif
 static void timing(D3DKMDT_VIDEO_SIGNAL_INFO *signal) {
-    signal->VideoStandard = D3DKMDT_VSS_VESA_DMT;
-    signal->TotalSize = (D3DKMDT_2DREGION){1056, 628};
+    signal->VideoStandard = STANDARD;
+    signal->TotalSize = (D3DKMDT_2DREGION){TOTAL_WIDTH, TOTAL_HEIGHT};
     signal->ActiveSize = (D3DKMDT_2DREGION){WIDTH, HEIGHT};
-    signal->VSyncFreq = (D3DDDI_RATIONAL){40000000, 1056 * 628};
-    signal->HSyncFreq = (D3DDDI_RATIONAL){40000000, 1056};
-    signal->PixelRate = 40000000;
+    signal->VSyncFreq = (D3DDDI_RATIONAL){PIXEL_RATE, TOTAL_WIDTH * TOTAL_HEIGHT};
+    signal->HSyncFreq = (D3DDDI_RATIONAL){PIXEL_RATE, TOTAL_WIDTH};
+    signal->PixelRate = PIXEL_RATE;
     signal->ScanLineOrdering = D3DDDI_VSSLO_PROGRESSIVE;
 }
 static NTSTATUS G7RecommendMonitorModes(IN_CONST_HANDLE ctx,

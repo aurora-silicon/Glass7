@@ -44,6 +44,8 @@ static NTSTATUS G7ControlInterrupt(IN_CONST_HANDLE ctx, IN_CONST_DXGK_INTERRUPT_
     return STATUS_SUCCESS;
 }
 
+#include "raster.inc"
+
 /* Command records are kernel private. No user pointers survive submission. */
 typedef struct {
     UINT dst, src, dst_pitch, src_pitch, width, height, color;
@@ -51,8 +53,12 @@ typedef struct {
 } BLIT;
 typedef struct {
     UINT count, src_base, dst_base, src_index, dst_index;
+    // Empty for ordinary Present and fast copy/fill. Only retain scalar raster
+    // parameters, never the original command buffer or its subrectangle array.
+    DXGK_RENDERKM_COMMAND raster;
     BLIT rects[256];
 } BATCH;
+C_ASSERT(sizeof(BATCH) <= 12288);
 static BOOLEAN inside(RECT r, UINT width, UINT height) {
     return r.left >= 0 && r.top >= 0 && r.right > r.left && r.bottom > r.top &&
            (UINT)r.right <= width && (UINT)r.bottom <= height;
@@ -93,38 +99,87 @@ static NTSTATUS G7RenderKm(IN_CONST_HANDLE ctx, INOUT_PDXGKARG_RENDER q) {
     UINT src = MAXULONG, dst = MAXULONG, count = 0, color = 0;
     RECT dr = {0}, sr = {0};
     const RECT *clips = NULL;
-    if (cmd->OpCode == DXGK_GDIOP_BITBLT) {
-        if (cmd->CommandSize < 8 + sizeof(DXGK_GDIARG_BITBLT))
-            return STATUS_INVALID_USER_BUFFER;
+    BATCH *batch = q->pDmaBufferPrivateData;
+    DXGK_RENDERKM_COMMAND *raster = &batch->raster;
+    RtlZeroMemory(raster, sizeof(*raster));
+    raster->OpCode = cmd->OpCode;
+    switch (cmd->OpCode) {
+    case DXGK_GDIOP_BITBLT: {
         const DXGK_GDIARG_BITBLT *b = &cmd->Command.BitBlt;
-        if (b->Rop != DXGK_GDIROP_SRCCOPY)
-            return STATUS_INVALID_PARAMETER;
+        if (cmd->CommandSize < FIELD_OFFSET(DXGK_RENDERKM_COMMAND, Command) + sizeof(*b))
+            return STATUS_INVALID_USER_BUFFER;
         src = b->SrcAllocationIndex;
         dst = b->DstAllocationIndex;
         sr = b->SrcRect;
         dr = b->DstRect;
         count = b->NumSubRects;
         clips = b->pSubRects;
-    } else if (cmd->OpCode == DXGK_GDIOP_COLORFILL) {
-        if (cmd->CommandSize < 8 + sizeof(DXGK_GDIARG_COLORFILL))
-            return STATUS_INVALID_USER_BUFFER;
+        raster->Command.BitBlt.Rop = b->Rop;
+        raster->Command.BitBlt.Rop3 = b->Rop3;
+        if (b->Rop == DXGK_GDIROP_SRCCOPY)
+            raster->OpCode = 0;
+        break;
+    }
+    case DXGK_GDIOP_COLORFILL: {
         const DXGK_GDIARG_COLORFILL *f = &cmd->Command.ColorFill;
-        if (f->Rop != DXGK_GDIROPCF_PATCOPY)
-            return STATUS_INVALID_PARAMETER;
+        if (cmd->CommandSize < FIELD_OFFSET(DXGK_RENDERKM_COMMAND, Command) + sizeof(*f))
+            return STATUS_INVALID_USER_BUFFER;
         dst = f->DstAllocationIndex;
         dr = f->DstRect;
         count = f->NumSubRects;
         clips = f->pSubRects;
-        color = f->Color;
-    } else
-        return STATUS_INVALID_PARAMETER;
-    if (dst >= q->AllocationListSize || (src != MAXULONG && src >= q->AllocationListSize))
+        raster->Command.ColorFill.Color = color = f->Color;
+        raster->Command.ColorFill.Rop = f->Rop;
+        raster->Command.ColorFill.Rop3 = f->Rop3;
+        if (f->Rop == DXGK_GDIROPCF_PATCOPY)
+            raster->OpCode = 0;
+        break;
+    }
+    case DXGK_GDIOP_ALPHABLEND: {
+        const DXGK_GDIARG_ALPHABLEND *b = &cmd->Command.AlphaBlend;
+        if (cmd->CommandSize < FIELD_OFFSET(DXGK_RENDERKM_COMMAND, Command) + sizeof(*b))
+            return STATUS_INVALID_USER_BUFFER;
+        src = b->SrcAllocationIndex;
+        dst = b->DstAllocationIndex;
+        sr = b->SrcRect;
+        dr = b->DstRect;
+        count = b->NumSubRects;
+        clips = b->pSubRects;
+        raster->Command.AlphaBlend.SourceHasAlpha = b->SourceHasAlpha;
+        raster->Command.AlphaBlend.SourceConstantAlpha = b->SourceConstantAlpha;
+        break;
+    }
+    case DXGK_GDIOP_TRANSPARENTBLT: {
+        const DXGK_GDIARG_TRANSPARENTBLT *b = &cmd->Command.TransparentBlt;
+        if (cmd->CommandSize < FIELD_OFFSET(DXGK_RENDERKM_COMMAND, Command) + sizeof(*b))
+            return STATUS_INVALID_USER_BUFFER;
+        src = b->SrcAllocationIndex;
+        dst = b->DstAllocationIndex;
+        sr = b->SrcRect;
+        dr = b->DstRect;
+        count = b->NumSubRects;
+        clips = b->pSubRects;
+        raster->Command.TransparentBlt.Flags = b->Flags;
+        raster->Command.TransparentBlt.Color = b->Color;
+        break;
+    }
+    default:
+        return STATUS_NOT_SUPPORTED;
+    }
+    if (!g7_raster_supported(cmd))
+        return STATUS_NOT_SUPPORTED;
+    if (dst >= q->AllocationListSize ||
+        (cmd->OpCode != DXGK_GDIOP_COLORFILL && src >= q->AllocationListSize))
         return STATUS_INVALID_HANDLE;
     const SURFACE *d = q->pAllocationList[dst].hDeviceSpecificAllocation;
     const SURFACE *s = src == MAXULONG ? NULL : q->pAllocationList[src].hDeviceSpecificAllocation;
     if (!d || (src != MAXULONG && !s))
         return STATUS_INVALID_HANDLE;
-    BATCH *batch = q->pDmaBufferPrivateData;
+    // The copy loop handles only a one-to-one pixel mapping. Decline scaling
+    // rather than sampling the wrong pixels or spanning the source rectangle.
+    if (s && ((INT64)sr.right - sr.left != (INT64)dr.right - dr.left ||
+              (INT64)sr.bottom - sr.top != (INT64)dr.bottom - dr.top))
+        return STATUS_NOT_SUPPORTED;
     if (count > RTL_NUMBER_OF(batch->rects))
         return STATUS_INVALID_PARAMETER;
     if (count) {
@@ -138,7 +193,8 @@ static NTSTATUS G7RenderKm(IN_CONST_HANDLE ctx, INOUT_PDXGKARG_RENDER q) {
     batch->count = count;
     for (UINT i = 0; i < count; i++) {
         const RECT *r = clips + i;
-        if (!inside(*r, d->width, d->height))
+        if (!inside(*r, d->width, d->height) || r->left < dr.left || r->top < dr.top ||
+            r->right > dr.right || r->bottom > dr.bottom)
             return STATUS_INVALID_PARAMETER;
         BLIT *b = batch->rects + i;
         b->dst = r->top * d->pitch + r->left * 4;
@@ -185,6 +241,7 @@ static NTSTATUS G7Present(IN_CONST_HANDLE ctx, INOUT_PDXGKARG_PRESENT p) {
     UINT total = p->SubRectCnt ? p->SubRectCnt : 1;
     if (p->MultipassOffset >= total || (p->SubRectCnt && !p->pDstSubRects))
         return STATUS_INVALID_PARAMETER;
+    batch->raster.OpCode = 0;
     batch->count = 0;
     UINT i = p->MultipassOffset;
     for (; i < total && batch->count < RTL_NUMBER_OF(batch->rects); i++) {
@@ -276,7 +333,18 @@ static NTSTATUS blit(ADAPTER *a, const BATCH *batch) {
             PUCHAR d = row_address(a, dst + (UINT64)y * b->dst_pitch, row);
             if (!d)
                 return STATUS_INVALID_PARAMETER;
-            if (b->fill) {
+            if (batch->raster.OpCode) {
+                ULONG *out = (ULONG *)d;
+                const ULONG *in =
+                    b->fill ? NULL
+                            : (const ULONG *)row_address(a, src + (UINT64)y * b->src_pitch, row);
+                if (!b->fill && !in)
+                    return STATUS_INVALID_PARAMETER;
+                for (UINT pixel = 0; pixel < b->width; ++pixel) {
+                    UINT x = in && dst > src ? b->width - 1 - pixel : pixel;
+                    out[x] = g7_raster_pixel(&batch->raster, in ? in[x] : 0, out[x]);
+                }
+            } else if (b->fill) {
                 for (UINT x = 0; x < b->width; x++)
                     ((ULONG *)d)[x] = b->color;
             } else {

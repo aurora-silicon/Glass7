@@ -95,6 +95,11 @@ a VMware SVGA 3D adapter for hardware-backed Direct3D 9Ex and Aero Glass.
 Build the guest checks with `make aero-x64`. Neither configuration changes
 the installed Glass7 display package.
 
+The separate [WDDM 1.1 trial](drivers/graphics/wddm/) runs a Glass7
+software display miniport on Aurora's virtual VGA adapter. It requires
+the opt-in IRQ profile and a disposable Windows 7 SP1 x64 image. Use
+`make wddm-x64` with the WDK and SDK to build the package and probes.
+
 ## Build
 
 Use GNU Make, Python 3.12 and MinGW-w64. The desktop target needs the x86-64 cross compiler. The inventory target also uses the i686 compiler.

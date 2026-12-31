@@ -1210,3 +1210,65 @@ Restored monitor 93322b3c63979fab0de875735250b9e3e0edb3a334085dc28c994e104b18fc3
 Restored USB     fc85bf3575e5e1edf038a7b542950950abe114eb5466a640009a5670b301d53f
 Windowed JSON    f727caa85833021404ebe12077bb7921337eabbd6b31080d840513e1b51f567b
 ~~~
+
+## J516c WDDM 1.1 RAM trial, 2026-12-31
+
+**Driver loaded. The drawing check failed.** The [private lab procedure](../drivers/graphics/wddm/)
+used Windows 7 Professional SP1 x64 build 7601 on the M3 Max, 16 vCPUs,
+Mu `f7f88f02b73211e4451894990981be99b3d84dab`, the driver from
+`f88e833` and the sparse RAM loader from `2c8a90f`. The optional VGA IRQ
+profile was enabled. No WDDM package was installed on the persistent disk.
+
+The same image first passed both the QEMU TCG PCI interrupt lab and the
+16-vCPU Aurora CSM host. Both saw Explorer, WDDM 1105 twice and five
+correct pixel values. The Metal host also matched the markers in scanout.
+An initial larger RAM loader returned to Arch with a stale receipt. It did
+not establish a Windows result. The retry used the original 256 MiB RAM
+allocation with 31,356 changed 4 KiB pages packed into 1,960 slots. The
+host reconstructed all 2,394 changed lines against the sealed base and
+matched the tested image before booting.
+
+The new USB capture reported a running G7W11 service, a local 800×600×32
+primary at 00:02.0 with 16 MiB of VRAM, KMT success and WDDM 1105 in
+both probes. Explorer was running. G7GFX failed the background check
+before the first color marker (exit 42, 0/5). The firmware reported 600
+frames and 10 verification passes in the last 800×600 sample. Those
+checks compare the G15C conversion with its input. They cannot establish
+that the Windows application drew the right input. D3D9 HAL, D3D9Ex and
+Aero composition were unavailable. Keep the miniport experimental.
+
+The fresh RAM record reported 3,301 guest writes, no storage failure, a
+normal reboot, 15 parked secondary processors and power release. The
+24 GiB base, GPT, installed boot files, overlay map and all 35,319 mapped
+blocks matched before and after the run. The trial files were removed.
+The restored USB session reported 16 CPUs, Explorer and the installed
+1728×1117×32 XDDM driver with zero PnP errors and no pending restart.
+
+~~~text
+Trial image      2649ca5c1d04cb7f38360a6ef6d0dd8147202def3c2412c86abd3e7d36f6a9a1
+Signed miniport  9c98e5927c1d7a281530cdf4856517ae35f073f4ed1c22eb6e4c2d45d457abdd
+Trial Aura       c2f1091eb276b69d9930098adccd3b9dd007499ab030986e5b434df0a19595eb
+Trial Mu         8d907e3dddfd035fecc73317063067f33dd87922639241b69cfdded9fd2f4a81
+Windows COM1     e3453ce69d71d1c344598e9fe743d4e36cbb2c33bbf7ebe3cbd396b8270c8bd5
+Firmware record  97906aee05533792d50e3cf54a78b2149b803e2f71ee7f9cf964f318cf1a72b8
+Trial JSON       d11b149c85d428c92d081468f87beba2b26ca7b13877ddefbc1d2d7a6c20f161
+Restored monitor 00459fe9c041368c02a0585e674bc1e512155208108553218c81b19861cf3a68
+Restored USB     5b1061c15f585b3c8faa164e1966612cfef8610148b2d14428768fe8005e11e7
+~~~
+
+**Emulator follow-up.** Aurora's 16-vCPU CSM host also reproduced exit 42.
+G7GFX now waits up to 30 seconds for its desktop to become the active input
+desktop before drawing. The five pixel comparisons are unchanged. With the
+updated CPU raster code, the 800×600 test passed all five points on both
+QEMU and Aurora CSM. The Metal host independently matched the pattern in
+scanout. This does not identify the cause of the J516c failure or verify
+every RenderKm operation. The opt-in 1728×1117 profile passed on QEMU
+only. One Aurora panel run failed readback and another stalled before the
+desktop. The revised probe has not run on the J516c.
+
+~~~text
+Signed miniport  8ffa06d847795f0a350615e564508e6c8849872f37911e5e4063d9c4e1d46dec
+G7GFX            5a76d0949d5cb5eb81e0cb964371457ec01ea79ef8cc1ae4e278125ee357be26
+Windows COM1     bc5f10451c1ce3eb943852b19c8633ade03a59dedc9b63e66f03f9672a0db430
+Aurora CSM JSON  5d96dd8cbf056b5de41bae180415fc78353fe70559721b1bddbaa743143d2640
+~~~
