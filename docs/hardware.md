@@ -619,8 +619,18 @@ also matched after the series.
 The standalone Aura build at `177da67` enables T6031 frequency setup
 before guest entry. It requests P5 on the efficiency cluster and checks
 that both performance cluster commands read back P14 with the busy bit
-clear. Two earlier USB-hosted NVMe sessions logged P5, P14 and P14 at
-boot. The regular standalone build does not capture runtime states.
+clear. Four earlier standalone Aura console snapshots (runs 2–5) each
+recorded P5, P14 and P14 immediately after the standalone Mu launch
+message. The same values appeared in two USB-hosted NVMe sessions.
+Aura printed the command registers at offset `0x20`. These snapshots
+establish boot requests only. They do not show the current states at
+offset `0x50` or establish that Windows reached the desktop.
+
+The later Explorer runs (9–11) retained the tail of guest serial output
+without the Aura boot console. They contain no runtime frequency samples.
+The guest instruction counts measure translated x86 work. The
+`PSTATE.DIT` message describes an Arm processor flag unrelated to clock
+speed.
 
 All eight five-second samples inside the revised first Explorer launch
 reported 16 CPUs online. The EFI timer reported ready and all 90 power
@@ -641,6 +651,10 @@ rejected them. No diagnostic boot or measured clock rate is claimed.
 
 | Private artifact | SHA-256 |
 | --- | --- |
+| Standalone console 2 | `3bdd31a3403121a4d8aff37c4d8a6a862a07a1a78ead2dbcdb0d8c2ff29177d0` |
+| Standalone console 3 | `6a28a7925f2de21b7de52fd1d73df8e9cde0f7f1eb1a2642e744c6951dbca5ca` |
+| Standalone console 4 | `59c3c17c6582d808fceb93ce43bc59aefe32702670edd774e347135358137565` |
+| Standalone console 5 | `53fd2a728e49cd098b8a5a56ef1c985e81a5c021f3e6991e36ce171e42c80926` |
 | USB console 28 | `b396813910a7228ddc9008489d6ed1466464d64bd5892d28206695cbe0759e79` |
 | USB console 29 | `851c87960ed1d1f02b1aa8b2a4ca0594be9a410046f2da5a96843bdb71af19a6` |
 | Initial timing Mu | `56225e1abb98d6a55b6eefcb68961bef18260434c4a1c83359a2b893f3161afb` |
