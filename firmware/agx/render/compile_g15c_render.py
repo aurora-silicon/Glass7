@@ -600,14 +600,22 @@ def build(
     fs = shader_info["fs"]
     if fs["uses_txf"] or fs["uses_sampler_heap"]:
         raise RuntimeError("unexpected texture or sampler heap usage in self-test FS")
+    for stage_key in ("vs", "fs", "bg_clear", "eot_store"):
+        st = shader_info[stage_key]
+        if st["main_bytes"] <= 0 or st["agx3b_instrs"] <= 0 or st["ioto_bytes"] <= 0:
+            raise RuntimeError(f"invalid compiled stage {stage_key}: {st}")
 
     receipt = {
         "schema": "glass7.agx.render-shaders.v1",
         "chip": "G15C",
+        "isa_encoding": "AGX3B",
         "executed_on_device": False,
         "mesa_commit": mesa_commit,
+        "glass7_commit": git_rev_parse(GLASS7_ROOT),
         "vs_source_sha256": digest(VS_SRC),
         "fs_source_sha256": digest(FS_SRC),
+        "compiler_source_sha256": digest(HERE / "g7_render_compiler.c"),
+        "header_source_sha256": digest(HERE / "g7_render.h"),
         "shaders": shader_info,
         "outputs": {name: digest(out / name) for name in outputs},
     }

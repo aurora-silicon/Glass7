@@ -236,6 +236,11 @@ enum g7_render_encode_result {
 
 uint32_t g7r_u32_half_to_f32_bits(uint32_t twice_val);
 uint32_t g7r_isp_merge_upper_bits(uint32_t dim);
+int g7r_f32_bits_is_finite(uint32_t bits);
+uint32_t g7r_u8_unorm_to_f32_bits(uint8_t value);
+uint32_t g7r_px_to_ndc_f32_bits(int32_t coord_px, uint32_t dim_px);
+uint32_t g7r_fixed16_to_ndc_f32_bits(int32_t coord_16, uint32_t dim_px);
+void g7r_argb8888_to_rgba_f32_bits(uint32_t argb, uint32_t out_rgba_bits[4]);
 
 int g7_render_validate_bundle(const struct g7_render_program_bundle *bundle);
 int g7_render_install_program(const struct g7_render_program_bundle *bundle,

@@ -88,6 +88,130 @@ uint32_t g7r_u32_half_to_f32_bits(uint32_t twice_val)
     return (exp << 23) | frac;
 }
 
+static uint32_t msb_u64(uint64_t v)
+{
+    uint32_t bit = 0u;
+    while (v > 1u) {
+        v >>= 1;
+        bit++;
+    }
+    return bit;
+}
+
+/* Exact round-to-nearest-even IEEE-754 binary32 for (-1)^neg * (num / den),
+ * strictly integer-only (zero FP instructions, zero _fltused).
+ * Requires num <= 0x7fffffff and 1 <= den <= 0x7fffffff. */
+static uint32_t ratio_to_f32_bits(uint64_t num, uint64_t den, uint32_t negative)
+{
+    int32_t exp_unbiased;
+    uint64_t a;
+    uint64_t b;
+    uint64_t scaled;
+    uint64_t q;
+    uint64_t r;
+    uint64_t two_r;
+
+    if (num == 0u || den == 0u ||
+        num > UINT64_C(0x7fffffff) || den > UINT64_C(0x7fffffff))
+        return 0u;
+
+    exp_unbiased = (int32_t)msb_u64(num) - (int32_t)msb_u64(den);
+    if (exp_unbiased >= 0) {
+        if (num < (den << (uint32_t)exp_unbiased))
+            exp_unbiased--;
+    } else {
+        if ((num << (uint32_t)(-exp_unbiased)) < den)
+            exp_unbiased--;
+    }
+
+    if (exp_unbiased >= 0) {
+        a = num;
+        b = den << (uint32_t)exp_unbiased;
+    } else {
+        a = num << (uint32_t)(-exp_unbiased);
+        b = den;
+    }
+
+    scaled = a << 23;
+    q = scaled / b;
+    r = scaled % b;
+    two_r = r << 1;
+
+    if (two_r > b || (two_r == b && (q & 1u) != 0u)) {
+        q++;
+        if (q == (UINT64_C(1) << 24)) {
+            q >>= 1;
+            exp_unbiased++;
+        }
+    }
+
+    return ((negative ? UINT32_C(1) : UINT32_C(0)) << 31) |
+           ((uint32_t)(127 + exp_unbiased) << 23) |
+           ((uint32_t)q & UINT32_C(0x7fffff));
+}
+
+int g7r_f32_bits_is_finite(uint32_t bits)
+{
+    return (bits & UINT32_C(0x7fffffff)) < UINT32_C(0x7f800000);
+}
+
+uint32_t g7r_u8_unorm_to_f32_bits(uint8_t value)
+{
+    if (value == 0u)
+        return UINT32_C(0x00000000);
+    if (value == 255u)
+        return UINT32_C(0x3f800000);
+    return ratio_to_f32_bits((uint64_t)value, UINT64_C(255), 0u);
+}
+
+uint32_t g7r_px_to_ndc_f32_bits(int32_t coord_px, uint32_t dim_px)
+{
+    int64_t diff;
+    uint32_t negative;
+    uint64_t mag;
+
+    if (dim_px == 0u || dim_px > 16384u)
+        return 0u;
+    diff = (int64_t)coord_px * 2 - (int64_t)dim_px;
+    if (diff == 0)
+        return UINT32_C(0x00000000);
+    negative = (diff < 0) ? 1u : 0u;
+    mag = negative ? (uint64_t)(-diff) : (uint64_t)diff;
+    if (mag > UINT64_C(0x7fffffff))
+        return 0u;
+    return ratio_to_f32_bits(mag, (uint64_t)dim_px, negative);
+}
+
+uint32_t g7r_fixed16_to_ndc_f32_bits(int32_t coord_16, uint32_t dim_px)
+{
+    uint64_t dim_16;
+    int64_t diff;
+    uint32_t negative;
+    uint64_t mag;
+
+    if (dim_px == 0u || dim_px > 16384u)
+        return 0u;
+    dim_16 = (uint64_t)dim_px * UINT64_C(16);
+    diff = (int64_t)coord_16 * 2 - (int64_t)dim_16;
+    if (diff == 0)
+        return UINT32_C(0x00000000);
+    negative = (diff < 0) ? 1u : 0u;
+    mag = negative ? (uint64_t)(-diff) : (uint64_t)diff;
+    if (mag > UINT64_C(0x7fffffff))
+        return 0u;
+    return ratio_to_f32_bits(mag, dim_16, negative);
+}
+
+void g7r_argb8888_to_rgba_f32_bits(uint32_t argb, uint32_t out_rgba_bits[4])
+{
+    if (out_rgba_bits == NULL)
+        return;
+    out_rgba_bits[0] = g7r_u8_unorm_to_f32_bits((uint8_t)((argb >> 16) & 0xffu));
+    out_rgba_bits[1] = g7r_u8_unorm_to_f32_bits((uint8_t)((argb >> 8) & 0xffu));
+    out_rgba_bits[2] = g7r_u8_unorm_to_f32_bits((uint8_t)(argb & 0xffu));
+    out_rgba_bits[3] = g7r_u8_unorm_to_f32_bits((uint8_t)((argb >> 24) & 0xffu));
+}
+
 uint32_t g7r_isp_merge_upper_bits(uint32_t dim)
 {
     const uint64_t mant_num = UINT64_C(0xddb3d9); /* 1.732051f exact significand */
@@ -456,6 +580,20 @@ int g7_render_encode_frame(const struct g7_render_program_meta *meta,
                               frame->pixel_format, G7R_COLOR_VA, pbe_desc))
         return G7R_ENCODE_ERR_STRIDE;
 
+    if (frame->no_vertex_clustering > 1u)
+        return G7R_ENCODE_ERR_ARGUMENT;
+    for (i = 0u; i < 4u; ++i) {
+        if (!g7r_f32_bits_is_finite(frame->clear_rgba_bits[i]))
+            return G7R_ENCODE_ERR_ARGUMENT;
+    }
+
+    if (frame->depth.enable > 1u || frame->depth.load_enable > 1u ||
+        frame->depth.store_enable > 1u)
+        return G7R_ENCODE_ERR_DEPTH;
+    if (!frame->depth.enable &&
+        (frame->depth.load_enable != 0u || frame->depth.store_enable != 0u))
+        return G7R_ENCODE_ERR_DEPTH;
+
     if (!g7r_depth_pack_frame_zls(frame->width, frame->height,
                                   G7R_DEPTH_VA, G7R_DEPTH_SIZE,
                                   &frame->depth, &zls_pkt))
@@ -468,6 +606,15 @@ int g7_render_encode_frame(const struct g7_render_program_meta *meta,
     if (frame->draw_count > 0u && frame->draws == NULL)
         return G7R_ENCODE_ERR_ARGUMENT;
 
+    for (i = 0u; i < frame->vertex_count; ++i) {
+        uint32_t c;
+        for (c = 0u; c < 4u; ++c) {
+            if (!g7r_f32_bits_is_finite(frame->vertices[i].pos_bits[c]) ||
+                !g7r_f32_bits_is_finite(frame->vertices[i].color_bits[c]))
+                return G7R_ENCODE_ERR_DRAW;
+        }
+    }
+
     for (i = 0u; i < frame->draw_count; ++i) {
         const struct g7_render_draw *d = &frame->draws[i];
         if (!primitive_to_object_type(d->primitive, &obj_types[i]))
@@ -476,13 +623,16 @@ int g7_render_encode_frame(const struct g7_render_program_meta *meta,
             d->vertex_start > frame->vertex_count ||
             d->vertex_count > frame->vertex_count - d->vertex_start)
             return G7R_ENCODE_ERR_DRAW;
-        if (d->cull_mode > G7R_CULL_BACK)
+        if (d->cull_mode > G7R_CULL_BACK || d->front_face_ccw > 1u ||
+            d->scissor_enable > 1u)
             return G7R_ENCODE_ERR_DRAW;
         if (d->viewport_w != 0u || d->viewport_h != 0u) {
             if (d->viewport_w == 0u || d->viewport_h == 0u ||
                 (uint32_t)d->viewport_x + (uint32_t)d->viewport_w > frame->width ||
                 (uint32_t)d->viewport_y + (uint32_t)d->viewport_h > frame->height)
                 return G7R_ENCODE_ERR_VIEWPORT;
+        } else if (d->viewport_x != 0u || d->viewport_y != 0u) {
+            return G7R_ENCODE_ERR_VIEWPORT;
         }
         if (d->scissor_enable) {
             if (d->scissor_max_x < d->scissor_min_x ||
@@ -491,7 +641,8 @@ int g7_render_encode_frame(const struct g7_render_program_meta *meta,
                 d->scissor_max_y > frame->height)
                 return G7R_ENCODE_ERR_SCISSOR;
         }
-        if (d->depth.compare > G7R_DEPTH_CMP_ALWAYS)
+        if (d->depth.test_enable > 1u || d->depth.write_enable > 1u ||
+            d->depth.compare > G7R_DEPTH_CMP_ALWAYS)
             return G7R_ENCODE_ERR_DEPTH;
         if (!frame->depth.enable &&
             (d->depth.test_enable || d->depth.write_enable))
