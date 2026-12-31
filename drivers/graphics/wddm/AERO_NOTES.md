@@ -75,20 +75,24 @@ flags (0x99). It tries every candidate from 10_1 down to 9_1 until one
 succeeds. This probes the API independently of DWM's driver policy.
 The compositor itself can skip levels based on that policy.
 
-Both QEMU and Aurora CSM reported ordinary display flags 0x00000005
-and alternate flags 0x00900005 on the same primary adapter. Bit 23
-was present. The expanded diagnostic ran in emulator snapshots only.
+QEMU, Aurora CSM and the J516c [combined RAM trial](../../../firmware/agx/TRIANGLE.md#combined-ram-profile)
+reported alternate flags 0x00900005 on the matching primary adapter.
+Bit 23 was present. These are the hardware device creation results
+from the disposable Windows 7 SP1 x64 guest.
 
-| Feature level | QEMU | Aurora CSM |
-| --- | --- | --- |
-| 10_1 and 10_0 | 0x887A0004 | 0x887A0004 |
-| 9_3, 9_2 and 9_1 | 0x8007000E | 0x80004002 |
+| Feature level | QEMU | Aurora CSM | J516c |
+| --- | --- | --- | --- |
+| 10_1 and 10_0 | 0x887A0004 | 0x887A0004 | 0x887A0004 |
+| 9_3, 9_2 and 9_1 | 0x8007000E | 0x80004002 | 0x80004002 |
 
-Neither emulator could create a hardware device at any of the five
-levels. This rules out changing just the BGRA request flags as a fix
-on these builds. The results do not prove which call failed inside the
-live DWM process. On J516c the original BGRA request and live glass
-checks failed. Its capture predates this expanded diagnostic.
+On J516c the original BGRA request also returned 0x80004002 at 9_1.
+Changing the flags alone was insufficient. The same boot retired 135
+G15C submissions for 2,058 opaque triangles and verified converted
+desktop frames. D3D9 and 9Ex both returned 0x8876086C when asked for
+hardware vertex processing. Both could draw with software vertex
+processing. The Aero theme was active but composition stayed off after
+Present and both glass deltas were zero. The probe cannot identify
+the first failing call inside DWM.
 
 Track `direct3d.dwm_device` in the JSON receipt as hardware vertex processing
 and additional texture formats become available.
