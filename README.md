@@ -69,11 +69,11 @@ startup. Two color passes and three depth passes matched the expected
 Windows used its inbox display driver in that test. Direct3D and OpenGL
 in Windows cannot submit work through it.
 
-The [Windows 7 display driver](drivers/graphics/vbe/qualification.md)
-pairs a VideoPort miniport with a GDI display DLL. Build the opt-in
-package with `make vbe-x64` and test it on a disposable x64 SP1 desktop.
-It uses the virtual VGA adapter and CPU drawing. Display mode changes and
-the host's Metal output can be checked independently of the AGX trial.
+The [Windows 7 driver](drivers/graphics/vbe/qualification.md) passed a
+[16-CPU J516c test](docs/hardware.md#windows-7-xddm-display-on-j516c-31-december-2026)
+at 1280×800, 1728×1117 and 1920×1080. It pairs a VideoPort miniport
+with a GDI display DLL for CPU drawing on the virtual VGA adapter.
+Build it with `make vbe-x64` for a disposable x64 SP1 desktop.
 The normal desktop bundle keeps the inbox driver.
 
 The separate [Windows 7 desktop trial](firmware/agx/present/) runs

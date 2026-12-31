@@ -899,3 +899,57 @@ SHA-256 of each accepted 128 KiB trial record follows.
 21  d17421d907fa6edbd0de13513d1f9867d9dbc879ebe575e86dd929c755e4b285
 22  6dca36db5b2b08ee6ee0a6ec03d0fb64c4f368c5f7b89c0e34c1a9ebcceadd1b
 ~~~
+
+## Windows 7 XDDM display on J516c, 31 December 2026
+
+Glass7 `f3370a12e2a12fbbfb7dcd87ff5d67ae898fdde4` ran a disposable
+Windows 7 Professional SP1 x64 desktop (7601) on the M3 Max. The USB
+boot enabled all 16 CPUs, JIT, TSO and the hardware shadow MMU. The
+guest saw a 24 GiB IDE disk with volatile writes and no physical storage.
+The served image had the same SHA-256 after the run.
+
+The Windows service reported G7VBE running. The primary display key
+reported G7DISP and the PCI device used G7VBE. The first three read-only
+mode checks failed during login. The fourth succeeded. All three live
+changes succeeded on the first attempt.
+
+| Live mode | Firmware sample after guest start | GDI points | Overlapping copies | Restored |
+| --- | ---: | ---: | ---: | --- |
+| 1280×800×32 | 293 s | 5/5 | 4/4 | 1024×768×32 |
+| 1728×1117×32 | 298 s | 5/5 | 4/4 | 1024×768×32 |
+| 1920×1080×32 | 308 s | 5/5 | 4/4 | 1024×768×32 |
+
+The registry mode remained unchanged. Windows reported a successful
+test exit. The supervisor requested the CSM exit chord on completion.
+All 15 secondary CPUs parked and the hypervisor verified fan release.
+There was no camera or pixel capture of the physical panel.
+
+Separately, the same image passed under QEMU standard VGA (two CPUs)
+and AuroraCsm on macOS (two and 16 CPUs). The Mac matched the guest
+color markers and checked the full scaled Metal output on 64 and 156
+frames respectively. These checks cover CPU-rendered Windows GDI and
+host presentation. Guest Direct3D, Aero, sleep and hibernation remain
+outside this result.
+
+Follow the [display package steps](../drivers/graphics/vbe/qualification.md)
+through both preparation reboots. Use that powered-off, read-only image
+with the [supervised USB recipe](j516c.md), adding
+`--smp-jit --cpus 16 --hw-mmu` to preparation and session creation.
+Keep power supervision active. Use the display markers in place of the
+bridge report. After `[G7VBE] result=PASS` and `GLASS7_RUN_END RC=0`,
+request the guard's `finish` stop. Check the guest serial log with
+`display_result` in [qualify.py](../tools/console/qualify.py) and compare
+the firmware VBE samples before returning to the normal boot volume.
+
+The pinned Mu revision was `f7f88f02b73211e4451894990981be99b3d84dab`.
+SHA-256 digests for the unsigned MinGW-w64 GCC 16.2.0 builds and lab inputs follow.
+
+~~~text
+G7VBE.SYS    45eafcbd3f8b0f4141178b620dfb64363e728ccf59badbe98a603ae58b2db01f
+G7DISP.DLL   9de173716e2d188092b6f61000bbddaafbe0703198af25d7d56959df9262a6b5
+G7GFX.EXE    641b37c9f5e5f5f2d2fde113661226a09700cb4a181056d3adb71ad34a4442c7
+Aura         1000ad3aa4fa04a9f80b2a28802f001d84dcd5eeb8741a7a086260e8ea530e5e
+Mu           986958f0c02cea03098c7c6a1fddb2c8fcb1afea1b7e0208fb7fb12aa192b3cb
+Guest disk   124eb6213b637724170a7942379ff4e52c5795b92c875364447e073b40c00e58
+Serial log   8e108ef24b27d4e535e6e078cb4d963415f44588651ed682ed5e7028e84ba47f
+~~~
