@@ -1,0 +1,86 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_scalar_block_layout : require
+
+/* SPDX-License-Identifier: MIT
+ * Native G15C (T6031 / AGX3B / HAL200) desktop conversion compute shader.
+ *
+ * Fixed GPU virtual address ABI (42-bit user VA space):
+ *   0x4000000000 : params (10 uint32_t, matching struct g7_present)
+ *   0x5000000000 : source framebuffer base (XRGB8888 uint32_t[])
+ *   0x6000000000 : destination framebuffer base (30-bit packed uint32_t[])
+ *
+ * Local size: 8x8x1.
+ * All 10 parameter uints are read unconditionally from 0x4000000000 before a
+ * single combined bounds check so Mesa's AGX3 load-flattening / guard-chain
+ * passes never redirect speculative loads to Vulkan's AGX_ZERO_PAGE_ADDRESS
+ * (0x100000000), which freestanding firmware VMs do not map.
+ *
+ * Maps gid (x, y) to destination (x + dstX, y + firstDstRow + dstY) within
+ * the scaled image rectangle using integer floor nearest-neighbor coordinates
+ * (x * srcWidth / dstWidth, (y + firstDstRow) * srcHeight / dstHeight) and
+ * UefiPresentFb XRGB8888 -> 30-bit packing. Out-of-bounds workitems return
+ * without reading source or writing destination buffers.
+ */
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer PresentParams {
+    uvec4 p0; /* [0]=srcWidth, [1]=srcHeight, [2]=srcPitchPixels, [3]=dstWidth */
+    uvec4 p1; /* [4]=dstHeight, [5]=dstPitchPixels, [6]=dstX, [7]=dstY */
+    uvec2 p2; /* [8]=firstDstRow, [9]=rowCount */
+};
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer PixelReadBuffer {
+    uint pixels[];
+};
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) writeonly buffer PixelWriteBuffer {
+    uint pixels[];
+};
+
+const uint64_t G7P_PARAMS_VA = 0x4000000000UL;
+const uint64_t G7P_SRC_VA    = 0x5000000000UL;
+const uint64_t G7P_DST_VA    = 0x6000000000UL;
+
+void main() {
+    PresentParams p = PresentParams(G7P_PARAMS_VA);
+    uvec4 v0 = p.p0;
+    uvec4 v1 = p.p1;
+    uvec2 v2 = p.p2;
+
+    uint srcWidth       = v0.x;
+    uint srcHeight      = v0.y;
+    uint srcPitchPixels = v0.z;
+    uint dstWidth       = v0.w;
+    uint dstHeight      = v1.x;
+    uint dstPitchPixels = v1.y;
+    uint dstX           = v1.z;
+    uint dstY           = v1.w;
+    uint firstDstRow    = v2.x;
+    uint rowCount       = v2.y;
+
+    uint x  = gl_GlobalInvocationID.x;
+    uint gy = gl_GlobalInvocationID.y;
+    uint y  = gy + firstDstRow;
+
+    if (x >= dstWidth || gy >= rowCount || y >= dstHeight || y < firstDstRow ||
+        srcWidth == 0u || srcHeight == 0u) {
+        return;
+    }
+
+    uint srcX = (x * srcWidth) / dstWidth;
+    uint srcY = (y * srcHeight) / dstHeight;
+
+    PixelReadBuffer src = PixelReadBuffer(G7P_SRC_VA);
+    PixelWriteBuffer dst = PixelWriteBuffer(G7P_DST_VA);
+
+    uint xrgb = src.pixels[srcY * srcPitchPixels + srcX];
+    uint packed = 0xC0000000u |
+                  ((xrgb & 0x00FF0000u) << 6u) |
+                  ((xrgb & 0x0000FF00u) << 4u) |
+                  ((xrgb & 0x000000FFu) << 2u);
+
+    dst.pixels[(dstY + y) * dstPitchPixels + (dstX + x)] = packed;
+}
