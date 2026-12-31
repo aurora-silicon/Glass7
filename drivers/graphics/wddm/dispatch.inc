@@ -52,10 +52,14 @@ static NTSTATUS G7RestartFromTimeout(IN_CONST_HANDLE hAdapter) {
     trace("!RestartFromTimeout", 0);
     return STATUS_NOT_SUPPORTED;
 }
+#ifdef G7_LAB_TRIANGLE
+#include "triangle_escape.inc"
+#else
 static NTSTATUS G7Escape(IN_CONST_HANDLE hAdapter, IN_CONST_PDXGKARG_ESCAPE pEscape) {
     trace("!Escape", 0);
     return STATUS_NOT_SUPPORTED;
 }
+#endif
 static NTSTATUS G7CollectDbgInfo(IN_CONST_HANDLE hAdapter,
                                  IN_CONST_PDXGKARG_COLLECTDBGINFO pCollectDbgInfo) {
     trace("!CollectDbgInfo", 0);

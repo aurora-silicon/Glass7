@@ -2049,6 +2049,23 @@ static void run_render_pass(IDirect3DDevice9 *dev, int is_ex,
              r->pres_hr == (uint32_t)S_OK) ? 1u : 0u;
 
     emit_render_px(px_tag, r);
+    if (g_ctx.request_composition) {
+        HMODULE mod = GetModuleHandleW(L"g7umd.dll");
+        typedef void (WINAPI *ReadTriangle)(UINT *);
+        ReadTriangle read_triangle = NULL;
+        if (mod) load_proc(mod, "G7ReadTriangle", &read_triangle);
+        if (read_triangle) {
+            UINT info[5] = { CHK_UNATTEMPTED, 0, 0, 0, 0 };
+            read_triangle(info);
+            lb_reset(is_ex ? "d3d9ex_native" : "d3d9_native");
+            lb_kv_hex("hr", info[0]);
+            lb_kv_u32("seq", info[1]);
+            lb_kv_hex("color", info[2]);
+            lb_kv_u32("pixels", info[3]);
+            lb_kv_hex("mask", info[4]);
+            lb_emit();
+        }
+    }
 }
 
 /* ---- Step 5 & 6: Direct3D 9 HAL & Direct3D 9Ex HAL ---- */

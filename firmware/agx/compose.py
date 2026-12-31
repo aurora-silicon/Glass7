@@ -540,7 +540,7 @@ def run_efi_closed_link_probe(
         "g7_agx_j516c_validate_resources",
         "g7_agx_j516c_init_boot_config",
     ]
-    if mode in ("render", "depth"):
+    if mode in ("render", "depth", "triangle"):
         required.extend([
             "agxw_g15_job_open",
             "agxw_g15_job_submit",
@@ -595,7 +595,7 @@ def build_agx_library(
     dep_dir.mkdir(mode=0o700, parents=True)
     inc_work.mkdir(mode=0o700, parents=True)
 
-    if mode in ("render", "depth"):
+    if mode in ("render", "depth", "triangle"):
         if shader_dir is None:
             fail(f"mode {mode!r} requires compiled G15C render shaders")
         shutil.copyfile(shader_dir / "g7_render_bundle.h", inc_work / "g7_render_bundle.h")
@@ -645,7 +645,7 @@ def build_agx_library(
     for rel in ("src/g7_agx_g15c_compat.c", "src/g7_agx_j516c_contract.c"):
         compile_one(HERE / rel)
 
-    if mode in ("render", "depth"):
+    if mode in ("render", "depth", "triangle"):
         for rel in (
             "render/g7_depth.c",
             "render/g7_render_encode.c",
@@ -659,7 +659,7 @@ def build_agx_library(
 
     # Desktop composition has its own RAM-only admission and cannot be
     # selected through the single-CPU pre-guest self-test interface.
-    mode_id = 4 if mode == "present" else MODE_IDS[mode]
+    mode_id = 5 if mode == "triangle" else 4 if mode == "present" else MODE_IDS[mode]
     compile_one(
         HERE / "host/g7_agx_platform.c",
         ("-march=armv8.5-a", f"-DG7_AGX_MODE={mode_id}"),

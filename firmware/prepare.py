@@ -198,10 +198,11 @@ if __name__ == "__main__":
             if enabled:
                 subprocess.run(["git", "apply", HERE / "nvme" / (patch + ".patch")],
                                cwd=output / "overlay", check=True)
-        if args.agx_present:
+        if args.agx_present or args.agx_triangle:
             from agx.present.desktop import compose_desktop
             try:
-                compose_desktop(source, output, *args.agx_present)
+                compose_desktop(source, output, *(args.agx_present or args.agx_triangle),
+                                triangle=bool(args.agx_triangle))
                 if args.live_status:
                     subprocess.run(["git", "apply", HERE / "nvme/mu-agx-live.patch"],
                                    cwd=output / "overlay", check=True)

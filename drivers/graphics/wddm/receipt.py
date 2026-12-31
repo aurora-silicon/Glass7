@@ -11,7 +11,73 @@ def require(condition, detail):
         raise ValueError(detail)
 
 
-def check(guest, bench=None, board=None, previous=None):
+def triangle_evidence(lines, log, physical):
+    """Match each D3DCHECK result to independently recorded host completions."""
+    if physical:
+        # Firmware writes the three g7_agx_log arguments in hex. The
+        # reference draws retire as 1 and 2, before Windows can submit.
+        require(b"[G7AGX] render-pass 2 8000 10A" in log and
+                b"[G7AGX] triangle-ready 80 80 40" in log and
+                b"[G7AGX] power-off 0 0 0" in log and
+                not any(x in log for x in (b"tri-fault", b"tri-color", b"idle-fault")),
+                "native setup, submission or teardown failed")
+        records = re.findall(rb"\[G7AGX\] tri-(retired|result) ([0-9A-F]+) ([0-9A-F]+) ([0-9A-F]+)\r?\n", log)
+        require(len(records) % 2 == 0, "unpaired GPU event")
+        events = []
+        for retire, pixels in zip(records[::2], records[1::2]):
+            seq = int(retire[1], 16)
+            require(retire[0] == b"retired" and pixels[0] == b"result" and
+                    int(retire[2], 16) == seq + 2, "bad GPU retirement")
+            events.append((seq, *(int(x, 16) for x in pixels[1:])))
+    else:
+        records = re.findall(rb"\[G7METAL\] seq=(\d+) color=(\w+) pixels=(\d+) mask=(\w+)\n", log)
+        events = [(int(s), int(c, 16), int(n), int(h, 16)) for s, c, n, h in records]
+    require([e[0] for e in events] == list(range(1, len(events) + 1)), "nonconsecutive host draws")
+    # Independently reconstruct D3DCHECK's complementary pair, followed by
+    # G7D3D's two quads, offset triangle, shader quad and 9Ex triangle.
+    # D3D9 includes the diagonal in the upper-right half of each square.
+    def triangle(color, left, top, size, lower=False):
+        count, digest = 0, 2166136261
+        for y in range(128):
+            for x in range(0, 128, 32):
+                word = sum(1 << b for b in range(32)
+                           if 0 <= x + b - left < size and 0 <= y - top < size
+                           and ((y - top > x + b - left) == lower))
+                count += word.bit_count()
+                digest = ((digest ^ word) * 16777619) & 0xffffffff
+        return color, count, digest
+
+    red, green, blue, pink, amber = 0xffe03020, 0xff20e040, 0xff3050f0, 0xffdf8080, 0xffe0a020
+    expected = [
+        triangle(red, 24, 24, 80), triangle(amber, 24, 24, 80, True),
+        triangle(red, 16, 16, 40), triangle(red, 16, 16, 40, True),
+        triangle(green, 72, 72, 40), triangle(green, 72, 72, 40, True),
+        triangle(blue, 76, 16, 40),
+        triangle(pink, 32, 32, 64), triangle(pink, 32, 32, 64, True),
+        triangle(amber, 24, 24, 80),
+    ]
+    require(len(events) == len(expected), f"expected ten native draws, received {len(events)}")
+    for seq, (actual, ref) in enumerate(zip(events, expected), 1):
+        require(actual == (seq, *ref), f"GPU coverage mismatch on draw {seq}")
+
+    results = {}
+    for api, seq in (("d3d9", 1), ("d3d9ex", 2)):
+        prefix = f"D3DCHECK {api}_native "
+        rows = [line for line in lines if line.startswith(prefix)]
+        require(len(rows) == 1, f"missing or duplicated {api} draw")
+        match = re.fullmatch(prefix + r"hr=0x00000000 seq=(\d+) color=0x([A-F0-9]{8}) "
+                             r"pixels=(\d+) mask=0x([A-F0-9]{8})", rows[0])
+        require(match, f"{api} native submission did not succeed")
+        s, c, n, h = match.groups()
+        event = (int(s), int(c, 16), int(n), int(h, 16))
+        require(event == events[seq - 1],
+                f"{api} coverage or host completion mismatch")
+        results[api] = dict(sequence=int(s), color=c, pixels=int(n), mask=h)
+    return dict(renderer="g15c-ta-fs" if physical else "host-metal",
+                verified_draws=len(events), draws=results)
+
+
+def check(guest, bench=None, board=None, previous=None, *, native=False):
     raw = guest.read_bytes()
     lines = [line.strip() for line in raw.decode("ascii").splitlines()]
     def number(key):
@@ -148,10 +214,15 @@ def check(guest, bench=None, board=None, previous=None):
                 "incomplete RAM trial")
         require(all(x in data for x in (b"[GXPSMP] parked=15", b"[CSM-POWER] close ack=1",
                                        b"[CSM] Guest exited: Reason=2")), "missing clean board exit")
-        frames = re.findall(rb"\[G7GPU\] \w+ frames=(\d+) .*?verified=(\d+) src=" + mode + rb"\(", data)
-        require(frames and int(frames[-1][1]) > 0, "no checked presentation in the guest mode")
-        result.update(backend="j516c-ram", board_sha256=hashlib.sha256(data).hexdigest(),
-                      frames=int(frames[-1][0]), verified=int(frames[-1][1]))
+        result.update(backend="j516c-ram", board_sha256=hashlib.sha256(data).hexdigest())
+        if not native:
+            frames = re.findall(rb"\[G7GPU\] \w+ frames=(\d+) .*?verified=(\d+) src=" + mode + rb"\(", data)
+            require(frames and int(frames[-1][1]) > 0, "no checked presentation in the guest mode")
+            result.update(frames=int(frames[-1][0]), verified=int(frames[-1][1]))
+    if native:
+        require(board or bench, "native results require a board or Metal log")
+        result["triangles"] = triangle_evidence(lines, data, bool(board))
+        result["passed"] &= result.get("direct3d", {}).get("shader_verified", False)
     return result
 
 
@@ -162,6 +233,8 @@ if __name__ == "__main__":
     group.add_argument("--bench", type=Path, help="Aurora Metal bench log")
     group.add_argument("--board", type=Path, help="paired J516c RAM receipt including UART")
     parser.add_argument("--previous", type=Path, help="prior firmware record for freshness check")
+    parser.add_argument("--require-native", action="store_true",
+                        help="require all ten native masks and both Windows draw receipts")
     parser.add_argument("--require-d3d", action="store_true",
                         help="also require system D3D9 and 9Ex drawing on the WDDM adapter")
     parser.add_argument("--require-shader", action="store_true",
@@ -172,7 +245,7 @@ if __name__ == "__main__":
     if bool(args.previous) != bool(args.board):
         parser.error("--board and --previous must be supplied together")
     try:
-        result = check(args.guest, args.bench, args.board, args.previous)
+        result = check(args.guest, args.bench, args.board, args.previous, native=args.require_native)
         if args.require_d3d or args.require_shader or args.require_aero:
             result["passed"] &= result.get("direct3d", {}).get("passed", False)
         if args.require_shader:

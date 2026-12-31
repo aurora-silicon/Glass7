@@ -4,7 +4,7 @@
  * paired installed --live-status desktop) starts after MMIO guarding and
  * retains the device only for BSP presents, failing closed to CPU fallback.
  *
- * No guest pointer, shader, command, or capability bit crosses to Windows.
+ * The separate triangle profile uses a bounded mailbox and no guest pointers.
  */
 static EFI_CPU_ARCH_PROTOCOL *G7AgxCpu;
 static BOOLEAN G7AgxRan;
@@ -232,7 +232,12 @@ static VOID G7AgxSelfTest (UEFI_CSM_HOST_CTX *H) {
 #if G7_AGX_MODE_ID == 4
     if (rc == 0) {
       G7PresentHost = H;
+#ifdef G7_NATIVE_TRIANGLES
+      H->Machine->Vga.G7TriangleState = G7_TRI_IDLE;
+      g7_agx_log ("triangle-ready", 128, 128, G7_TRI_MAX_DRAWS);
+#else
       g7_agx_log ("desktop-ready", H->GopW, H->GopH, H->FbStride);
+#endif
       return;
     }
     G7AgxAdmitted = FALSE;
@@ -246,6 +251,11 @@ static VOID G7AgxSelfTest (UEFI_CSM_HOST_CTX *H) {
 STATIC VOID G7PresentAbort (VOID) {
   if (CsmGetVcpuId () != 0u) return;
   if (G7PresentHost) {
+#ifdef G7_NATIVE_TRIANGLES
+    CsmDevLock (G7PresentHost->Machine);
+    G7PresentHost->Machine->Vga.G7TriangleState = G7_TRI_FAULT;
+    CsmDevUnlock (G7PresentHost->Machine);
+#endif
     G7PresentHost->LastFrameValid = FALSE;
     G7PresentHost->LastPresentW = 0;
     G7PresentHost->LastPresentH = 0;
@@ -269,9 +279,16 @@ STATIC BOOLEAN G7PresentReady (VOID) {
   return FALSE;
 }
 
+#ifdef G7_NATIVE_TRIANGLES
+#include "G7TriangleService.inc"
+#endif
 STATIC VOID G7PresentService (VOID) {
   STATIC UINT64 Last;
   if (!G7PresentReady ()) return;
+#ifdef G7_NATIVE_TRIANGLES
+  G7TriangleService (G7PresentHost->Machine);
+  if (!G7PresentHost) return;
+#endif
   UINT64 Now = G7PowerNowNs (G7PresentHost);
   if (Now >= Last && Now - Last < 50000000ULL) return;
   Last = Now;

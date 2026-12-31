@@ -12,12 +12,13 @@
  *   2 = render    (2-pass 128x128 TA+FS triangle submission + 32,768-px readback)
  *   3 = depth     (3-pass 128x128 Z32F ZLS occlusion + 49,152 color + Z readback)
  *   4 = desktop   (private compute surfaces, BSP-owned until teardown)
+ *   5 = paired RAM-only Windows draws on the BSP, CPU scanout
  */
 #include "g7_agx_platform.h"
 #include <string.h>
 
 #ifndef G7_AGX_MODE
-#error "G7_AGX_MODE must be defined (1=boot-only, 2=render, 3=depth, 4=desktop)"
+#error "G7_AGX_MODE must be defined (1=boot-only, 2=render, 3=depth, 4=desktop, 5=triangle)"
 #endif
 
 #if G7_AGX_MODE == 4
@@ -25,7 +26,7 @@
 #include "g7_present_submit.h"
 #endif
 
-#if G7_AGX_MODE == 2 || G7_AGX_MODE == 3
+#if G7_AGX_MODE == 2 || G7_AGX_MODE == 3 || G7_AGX_MODE == 5
 #include "g7_render_submit.h"
 #include "g7_render_bundle.h"
 #endif
@@ -151,7 +152,7 @@ static uint64_t retain(uint64_t n)
     return pa;
 }
 
-#if G7_AGX_MODE == 4
+#if G7_AGX_MODE == 4 || G7_AGX_MODE == 5
 int g7_agx_idle(void)
 {
     // Only called between synchronous presents on the firmware BSP.
@@ -399,6 +400,10 @@ int g7_agx_start(const uint64_t *r)
     return 0;
 }
 
+#if G7_AGX_MODE == 5
+#include "g7_triangle.inc"
+#endif
+
 int g7_agx_run_selftest(void)
 {
     if (!pool.active || pool.fault || !gpu.running) return -1;
@@ -439,7 +444,7 @@ int g7_agx_run_selftest(void)
     }
     g7_agx_log("compute-pass", 19 * 11, pool.used, pool.cached_used);
     return 0;
-#elif G7_AGX_MODE == 2 || G7_AGX_MODE == 3
+#elif G7_AGX_MODE == 2 || G7_AGX_MODE == 3 || G7_AGX_MODE == 5
     struct g7_render_buffers b;
     struct g7_render_submit_status st;
 #define REGION(name, size) do {                                         \
@@ -551,6 +556,9 @@ int g7_agx_run_selftest(void)
         g7_agx_log("render-pixels", wrong, out[64 * 128 + 64], out[0]);
         if (wrong) return -6;
     }
+#if G7_AGX_MODE == 5
+    triangle_out = out;
+#endif
     g7_agx_log("render-pass", st.retirements, 128u * 128u * 2u, st.verified_pages);
     return 0;
 #endif

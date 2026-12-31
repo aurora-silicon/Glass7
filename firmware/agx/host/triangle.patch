@@ -1,0 +1,52 @@
+--- a/AuroraCsmMachine.h
++++ b/AuroraCsmMachine.h
+@@ -12,6 +12,7 @@
+ 
+ #ifndef AURORA_CSM_MACHINE_H_
+ #define AURORA_CSM_MACHINE_H_
++#include "triangle.h"
+ #define GXP_NCPU 16u
+ 
+ #include "AuroraCsmTypes.h"
+@@ -580,6 +581,8 @@
+   CSM_BOOL LfbTlbMapped;    // True once LFB (0xE0000000) is cached directly in TlbWrite
+   CSM_U32  *RenderBuf;      // Width * Height XRGB8888 output for PresentFb
+   CSM_U32  RenderCapPixels;
++  G7_TRIANGLE G7Triangle;
++  volatile CSM_U32 G7TriangleState;
+   CSM_U32  WddmIrqPending;      // BAR2 +0x604: bit0=fence, bit1=vsync (W1C)
+   CSM_U32  WddmIrqEnable;       // BAR2 +0x608: bit0=fence, bit1=vsync mask
+   CSM_U32  WddmCompletedFence;  // BAR2 +0x60C: last completed fence doorbell
+--- a/AuroraCsmDevices.c
++++ b/AuroraCsmDevices.c
+@@ -4073,6 +4073,8 @@
+   return CSM_TRUE;
+ }
+ 
++#include "G7Triangle.inc"
++
+ CSM_BOOL
+ CsmVgaWddmMmio (CSM_MACHINE *M, CSM_U64 Addr, CSM_U8 *Read, const CSM_U8 *Write)
+ {
+@@ -4080,7 +4082,7 @@
+   CSM_PCI_DEV  *D;
+   CSM_U32      Bar2;
+ 
+-  if (Off < 0x600u || Off > 0x60Cu || (Off & 3u) != 0u ||
++  if (Off < 0x600u || (Off > 0x60Cu && Off < G7_TRI_BASE) || (Off & 3u) != 0u ||
+       Addr < CSM_GPA_PCI_HOLE_BASE || Addr >= CSM_GPA_IOAPIC_BASE) {
+     return CSM_FALSE;
+   }
+@@ -4096,6 +4098,12 @@
+     return CSM_FALSE;
+   }
+ 
++  if (Off >= G7_TRI_BASE) {
++    CSM_U32 Val = G7TriangleRegister (M, Off, Write != NULL, Write ? CsmReadLe32 (Write) : 0u);
++    if (Read) CsmWriteLe32 (Read, Val);
++    CsmDevUnlock (M);
++    return CSM_TRUE;
++  }
+   if (Read) {
+     CSM_U32  Val = 0u;
+     switch (Off) {

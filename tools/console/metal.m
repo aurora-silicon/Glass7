@@ -137,3 +137,7 @@ void g7_metal_report(void)
     fprintf(stderr, "[G7GPU] frames=%u partial=%u skipped=%u verified=%u pixels=%llu gpu_ns=%llu\n",
             frames, partial, skipped, verified, pixels, gpu_ns);
 }
+
+#ifdef G7_HOST_TRIANGLES
+#include "triangle.inc"
+#endif

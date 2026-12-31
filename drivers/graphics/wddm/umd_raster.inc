@@ -1001,6 +1001,10 @@ static UINT32 umd_pack_color(FLOAT r, FLOAT g, FLOAT b, FLOAT a) {
            (umd_f_to_u8(g) << 8u) | umd_f_to_u8(b);
 }
 
+#ifdef G7_LAB_PS20
+#include "umd_triangle.inc"
+#endif
+
 static void umd_raster_point(const G7_RASTER_CTX *rc, const G7_PIPELINE_STATE *st,
                              const G7_SW_VERT *v) {
     LONG x = (LONG)umd_floor_to_int(v->x + 0.5f);
@@ -1342,6 +1346,10 @@ static HRESULT umd_draw_common(G7_DEVICE *dev, D3DPRIMITIVETYPE prim_type,
             umd_raster_point(&rc, &dev->state, &v[0]);
         else if (n_emit == 2u)
             umd_raster_line(&rc, &dev->state, &v[0], &v[1]);
+#ifdef G7_LAB_PS20
+        else if (umd_native_triangle(dev, &rc, v))
+            continue;
+#endif
         else
             umd_raster_triangle(&rc, &dev->state, v[0], v[1], v[2]);
     }

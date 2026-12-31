@@ -4,6 +4,7 @@ from pathlib import Path
 import json
 import re
 import shutil
+import subprocess
 import tempfile
 
 from .. import compose as agx
@@ -134,7 +135,7 @@ def detect_profile(overlay, text):
     agx.fail("need either the RAM bench console or the --live-status installed overlay")
 
 
-def patch_host(overlay):
+def patch_host(overlay, triangle=False):
     host = overlay / "AuroraCsmUefiHost.c"
     if host.is_symlink() or not host.is_file():
         agx.fail("missing AuroraCsmUefiHost.c in overlay")
@@ -145,13 +146,19 @@ def patch_host(overlay):
     text = replace(text, '#include "Glass7Disk.inc"\n',
                    '#include "Glass7Disk.inc"\n#define G7_AGX_MODE_ID 4u\n'
                    '#include "G7AgxHost.inc"\n', "desktop admission")
-    text = replace(text, "STATIC void UefiPresentFb (",
-                   '#include "g7_present.h"\n#include "G7PresentFrame.inc"\n\n'
-                   'STATIC void UefiPresentFb (', "desktop presenter")
-    anchor = "  // Compute target rect: Aspect-Preserving"
-    text = replace(text, anchor,
-                   "  if (G7PresentFrame (Host, Pixels, W, H, Pitch)) return;\n\n" + anchor,
-                   "desktop fallback")
+    if triangle:
+        if profile != "trial-console":
+            agx.fail("triangle submission requires the RAM trial console")
+        text = replace(text, '#define G7_AGX_MODE_ID 4u',
+                       '#define G7_NATIVE_TRIANGLES 1\n#define G7_AGX_MODE_ID 4u', "triangle profile")
+    else:
+        text = replace(text, "STATIC void UefiPresentFb (",
+                       '#include "g7_present.h"\n#include "G7PresentFrame.inc"\n\n'
+                       'STATIC void UefiPresentFb (', "desktop presenter")
+        anchor = "  // Compute target rect: Aspect-Preserving"
+        text = replace(text, anchor,
+                       "  if (G7PresentFrame (Host, Pixels, W, H, Pitch)) return;\n\n" + anchor,
+                       "desktop fallback")
     # Run before AP TTBR0 cloning and startup, with the final BSP MMIO guard
     # already in place. g7_agx_map probes access to *every* SGX/ASC page before
     # the first read, and APs then inherit a DRAM-only table excluding WC/MMIO.
@@ -187,7 +194,7 @@ def patch_host(overlay):
         if re.search(rf"(?<!STATIC BOOLEAN )\b{func}\s*\(", text):
             agx.fail(f"upload safety check failed: live {func}() call remained")
     if (text.count("G7AgxSelfTest (H);") != 1 or
-            text.count("G7PresentFrame (Host, Pixels, W, H, Pitch)") != 1 or
+            text.count("G7PresentFrame (Host, Pixels, W, H, Pitch)") != int(not triangle) or
             text.count("G7PresentService ();") != 1 or
             text.count("G7PresentAbort ();") != 1):
         agx.fail("safety check failed: unexpected desktop hook count")
@@ -197,7 +204,7 @@ def patch_host(overlay):
             text.index("ExitReason = CsmMachineRun (M);")):
         agx.fail("unexpected desktop launch order")
     if not (text.index('#include "G7AgxHost.inc"') <
-            text.index('#include "G7PresentFrame.inc"') <
+            text.index('STATIC void UefiPresentFb (' if triangle else '#include "G7PresentFrame.inc"') <
             text.index("PollLegacyPower (")):
         agx.fail("unexpected desktop declaration order before PollLegacyPower")
     if not (text.index("STATIC void UefiPresentFb (") <
@@ -211,7 +218,7 @@ def patch_host(overlay):
             agx.fail("safety check failed: console or guest input leaked into --live-status")
 
     host.write_text(text, encoding="utf-8")
-    if profile == "trial-console":
+    if profile == "trial-console" and not triangle:
         # Correlate the private bench stream with completed desktop copies.
         console = overlay / "Glass7Console.inc"
         hook = "      G7Rx = Args.Arg3;"
@@ -222,26 +229,33 @@ def patch_host(overlay):
     return profile
 
 
-def compose_desktop(source, output, glass, shaders):
+def compose_desktop(source, output, glass, shaders, *, triangle=False):
     overlay = output / "overlay"
     agx.verify_mu_export(source)
     agx.ensure_no_symlinks(overlay, "overlay")
     agx.ensure_no_symlinks(shaders, "shaders")
-    receipt = verify_bundle(shaders)
-    profile = patch_host(overlay)
+    host = HERE.parent / "host"
+    includes = [host / "G7AgxHost.inc"]
+    if triangle:
+        receipt = agx.verify_shader_dir(shaders)
+        if agx.sha256_file(shaders / "g7_render_bundle.h") != (
+                "a3aba01911e4ff51965ab5bc719f9027c39ec58eeef646bd359452615bd9b373"):
+            agx.fail("unqualified triangle shader bundle")
+        subprocess.run(["git", "apply", host / "triangle.patch"], cwd=overlay, check=True)
+        includes.extend([HERE.parents[2] / "drivers/graphics/wddm/triangle.h",
+                         host / "G7Triangle.inc", host / "G7TriangleService.inc"])
+    else:
+        receipt = verify_bundle(shaders)
+        includes.extend([HERE / "g7_present.h", HERE / "G7PresentFrame.inc"])
+    profile = patch_host(overlay, triangle)
     agx.patch_inf(source / agx.CSM_REL / "AuroraCsm.inf", overlay / "AuroraCsm.inf")
-    includes = [
-        HERE.parent / "host/G7AgxHost.inc",
-        HERE / "g7_present.h",
-        HERE / "G7PresentFrame.inc",
-    ]
-    if profile == "trial-console":
+    if profile == "trial-console" and not triangle:
         includes.append(HERE / "G7PresentBench.inc")
     for path in includes:
         shutil.copyfile(path, overlay / path.name)
     with tempfile.TemporaryDirectory(dir=output) as tmp:
         lib, probe, inputs = agx.build_agx_library(
-            glass_root=glass.resolve(), mode="present", shader_dir=shaders,
+            glass_root=glass.resolve(), mode="triangle" if triangle else "present", shader_dir=shaders,
             work_dir=Path(tmp), overlay_dir=overlay, tools=agx.resolve_tools())
     audit = dict(
         target="j516c",
@@ -255,4 +269,6 @@ def compose_desktop(source, output, glass, shaders):
         guest_gpu_caps=0,
         hardware_tested=False,
     )
+    if triangle:
+        audit["native_triangles"] = True
     (output / "desktop.json").write_text(json.dumps(audit, indent=2) + "\n")

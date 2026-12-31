@@ -14,7 +14,7 @@ sys.path.insert(0, str(FW))
 from prepare import CSM, compose
 
 
-def build(source, out, *, wddm_irq=False):
+def build(source, out, *, wddm_irq=False, triangles=False):
     if out.is_relative_to(ROOT) or out.is_relative_to(source):
         raise ValueError("choose a new private directory outside the repositories")
     out.mkdir(mode=0o700)
@@ -49,9 +49,28 @@ static void HostPresentFb(void *Ctx, const CSM_U32 *Pixels, CSM_U32 W, CSM_U32 H
         if code.count(old) != 1:
             raise ValueError(f"unmatched host adapter: {old}")
         code = code.replace(old, new)
+    metal_flags = []
+    if triangles:
+        glue = FW / "agx/host"
+        subprocess.run(["git", "apply", glue / "triangle.patch"], cwd=host, check=True)
+        for name in ("G7Triangle.inc", "G7TriangleService.inc"):
+            shutil.copyfile(glue / name, host / name)
+        shutil.copyfile(ROOT / "drivers/graphics/wddm/triangle.h", host / "triangle.h")
+        shutil.copyfile(HERE / "triangle.metal", out / "triangle.metal")
+        metal_flags = ["-DG7_HOST_TRIANGLES", "-I", str(host)]
+        for old, new in (
+            ('#include "host.inc"', '#include "host.inc"\n#define G7PresentAbort() abort()\n'
+             '#include "G7TriangleService.inc"'),
+            ("G7PumpConsole();", "G7TriangleService(((HOST_CTX *)Ctx)->Machine);\n  G7PumpConsole();"),
+            ("CSM_EXIT_REASON Reason = CsmMachineRun(M);",
+             "M->Vga.G7TriangleState = G7_TRI_IDLE;\n  CSM_EXIT_REASON Reason = CsmMachineRun(M);"),
+        ):
+            if code.count(old) != 1:
+                raise ValueError(f"unmatched triangle hook: {old}")
+            code = code.replace(old, new)
     main.write_text(code)
     subprocess.run(["clang", "-O3", "-fobjc-arc", "-Wall", "-Wextra", "-Werror",
-                    "-I", GPU, "-c", HERE / "metal.m", "-o", out / "metal.o"], check=True)
+                    *metal_flags, "-I", GPU, "-c", HERE / "metal.m", "-o", out / "metal.o"], check=True)
     parts = "Core Mmu HwMmu Cpu SseFpu JitA64 Devices NetPxe AudioUsb Storage Acpi Bios Uefi"
     subprocess.run(["clang", "-O3", "-DAURORA_CSM_HOST", "-I.", "-I", HERE, "-I", FW / "nvme",
                     *(f"AuroraCsm{unit}.c" for unit in parts.split()), main, out / "metal.o",
@@ -66,5 +85,9 @@ if __name__ == "__main__":
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--wddm-irq", action="store_true",
                         help="experimental VGA BAR2 WDDM interrupt and fence registers on IRQ 10")
+    parser.add_argument("--triangles", action="store_true",
+                        help="test the native triangle mailbox using host Metal")
     args = parser.parse_args()
-    build(args.source.resolve(), args.out.resolve(), wddm_irq=args.wddm_irq)
+    if args.triangles and not args.wddm_irq:
+        parser.error("--triangles requires --wddm-irq")
+    build(args.source.resolve(), args.out.resolve(), wddm_irq=args.wddm_irq, triangles=args.triangles)
