@@ -1684,6 +1684,37 @@ RunProbeWindowReadback(int w, int h, int bpp, DWORD *pointsPassed, DWORD present
         goto cleanup;
     }
 
+    coords[0][0] = 1;     coords[0][1] = 1;
+    coords[1][0] = w - 2; coords[1][1] = 1;
+    coords[2][0] = 1;     coords[2][1] = h - 2;
+    coords[3][0] = w - 2; coords[3][1] = h - 2;
+    coords[4][0] = w / 2; coords[4][1] = h / 2;
+
+#ifdef _WIN32
+    /* Explorer can raise its taskbar between ShowWindow and the first
+     * paint. Check clipping, never the contents of another window. */
+    if (presentMs != 0u) {
+        ULONGLONG start = GetTickCount64();
+        for (;;) {
+            for (i = 0; i < 5; ++i)
+                if (!PtVisible(hdc, coords[i][0], coords[i][1]))
+                    break;
+            if (i == 5)
+                break;
+            if (GetTickCount64() - start >= 5000u ||
+                !SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                              SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)) {
+                errCode = G7GFX_EX_PROBE_WND_FAIL;
+                goto cleanup;
+            }
+            Sleep(100u);
+            for (i = 0; i < 16 && PeekMessageA(&msg, hwnd, 0u, 0u, PM_REMOVE); ++i) {
+                (void)TranslateMessage(&msg);
+                (void)DispatchMessageA(&msg);
+            }
+        }
+    }
+#endif
     bgBrush = CreateSolidBrush(PROBE_BG_COLOR);
     if (!bgBrush) {
         errCode = G7GFX_EX_PROBE_WND_FAIL;
@@ -1694,12 +1725,6 @@ RunProbeWindowReadback(int w, int h, int bpp, DWORD *pointsPassed, DWORD present
         goto cleanup;
     }
     (void)GdiFlush();
-
-    coords[0][0] = 1;     coords[0][1] = 1;
-    coords[1][0] = w - 2; coords[1][1] = 1;
-    coords[2][0] = 1;     coords[2][1] = h - 2;
-    coords[3][0] = w - 2; coords[3][1] = h - 2;
-    coords[4][0] = w / 2; coords[4][1] = h / 2;
 
     for (i = 0; i < 5; i++) {
         int x = coords[i][0];

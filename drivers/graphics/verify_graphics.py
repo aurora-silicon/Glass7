@@ -115,6 +115,7 @@ VISTA_SP2_X64_ALLOWLIST = {
         "RegisterClassA",
         "ReleaseDC",
         "SetCursorPos",
+        "SetWindowPos",
         "ShowWindow",
         "TranslateMessage",
         "UnregisterClassA",
@@ -127,6 +128,7 @@ VISTA_SP2_X64_ALLOWLIST = {
         "GdiFlush",
         "GetDeviceCaps",
         "GetPixel",
+        "PtVisible",
         "SetPixel",
     },
     "ADVAPI32.DLL": {
