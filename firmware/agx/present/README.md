@@ -78,6 +78,15 @@ existing framebuffer driver. No guest commands, physical disk addresses
 or scanout pointers enter the shader. The CPU copies completed output to
 the panel. The GPU never owns the panel or the Windows framebuffer.
 
+After a full frame, the presenter groups changes into at most four
+horizontal bands. A gap of 64 unchanged source rows can start a new band.
+Further changes extend the last band once all four are in use. The shader
+processes whole rows within each band. The CPU limits the panel copy to
+the scaled horizontal bounds of the changes. A mode switch forces a fresh
+full frame. In the serial log, `span` includes gaps between bands, `px`
+counts pixels copied to the panel and `verified` counts frames with the
+extended sample checks. These counters accumulate across mode changes.
+
 Use a 240-second RAM trial and the disposable console image. On the host,
 start the capture as soon as the dedicated secondary CDC device appears.
 Leave the desktop untouched. The tool waits 76 seconds before its first

@@ -953,3 +953,74 @@ Mu           986958f0c02cea03098c7c6a1fddb2c8fcb1afea1b7e0208fb7fb12aa192b3cb
 Guest disk   124eb6213b637724170a7942379ff4e52c5795b92c875364447e073b40c00e58
 Serial log   8e108ef24b27d4e535e6e078cb4d963415f44588651ed682ed5e7028e84ba47f
 ~~~
+
+## Installed XDDM and G15C trials on J516c, 31 December 2026
+
+### Persistent Windows 7 SP1 x64
+
+The existing installation already had test signing enabled. A private
+guest certificate signed the XDDM package. Its validity ends on
+30 December 2029. The test key was discarded. The normal installer
+continues to ship without this certificate.
+
+After a forced reset, Windows recovered the unclean filesystem on a
+working copy. The full 32 GiB partition and original boot files were
+retained for recovery. On the copy, the driver survived a clean reboot
+with G7VBE running, G7DISP selected and 1728×1117×32 saved. The setup
+hook was removed and both installed driver binaries were checked.
+AuroraCsm on macOS with 16 guest CPUs independently reported the
+saved mode and a running Explorer process on a copy of this image.
+
+The [offline update](../firmware/nvme/standalone.md#offline-update-planning)
+was rehearsed on a clone before applying 1,831 new blocks and 55 map
+pages. Both runs matched the full logical 24 GiB image before and after.
+Readback covered all 7,866 live blocks, the original sealed base, both
+GPTs and the Arch boot files. The installed profile booted from NVMe
+and reported 640×400, 1024×768 and then 1728×1117 over the
+[status channel](../firmware/nvme/standalone.md#installed-status).
+The final 73 of 100 consecutive samples held 1728×1117. All 100 had
+valid readings from all 16 core temperature sensors. That channel
+cannot inspect Windows processes. The installed profile
+uses the CPU presenter and keeps Arch as the default boot volume.
+
+### Native GPU presentation with the XDDM lab image
+
+Two [combined tests](../firmware/agx/present/#repeating-the-combined-xddm-and-g15c-test)
+used the disposable Windows image and Mu revision listed above. Both
+ran on the J516c with 16 guest CPUs. A RAM overlay loaded 1,461 changed
+64 KiB blocks in 12 chunks. Both boots left the installed overlay maps
+and referenced blocks unchanged.
+
+| Guest mode at 32 bpp | G15C output | Panel offset | GDI points per run | Overlapping copies per run |
+| --- | --- | --- | ---: | ---: |
+| 1280×800 | 3456×2160 | 0, 37 | 5/5 | 4/4 |
+| 1728×1117 | 3456×2234 | 0, 0 | 5/5 | 4/4 |
+| 1920×1080 | 3456×1944 | 0, 145 | 5/5 | 4/4 |
+
+Windows restored 1024×768 between exercises. The firmware reported
+matching mode transitions, GPU shutdown, 15 parked secondary CPUs and
+a successful close. Neither run logged a CPU fallback. The second
+build split widely separated changes into bands and narrowed the CPU
+copy to the panel. At the final transition it reported 1,112 presented
+frames, 1,096 partial updates, 2,709 skipped snapshots and 25 extended
+sample checks. These cumulative counts do not measure frame rate.
+
+G15C scaled the image and converted it to 30-bit color in private GPU
+memory. GDI drawing and the final panel copy ran on the CPU. The checks
+cover guest readback and sampled compute output. They do not measure
+the physical panel, Direct3D, Aero or interactive performance.
+
+SHA-256 digests identify the paired builds and captured evidence.
+
+~~~text
+Installed Aura   75c814279ddac094ae947abb107036c571b1bb29d8daaf17baa49c7ce8faed36
+Installed Mu     24fb04261dfb6d1fbcd9499cf2dc100e24bc69faac4d1ea493c51b83493aee46
+Trial 1 Aura     ae4285b0de33301b4742dfefa325cb4e1cf2290d4434fc3566a3af4df8f242e7
+Trial 1 Mu       e9d3690306f846601d2377259ddb0fad8e670807fbf13b24677c023f1277e82c
+Trial 1 COM1     3bc95d95c9f3dd8abc39a4837d5f16aaa35ad98ef4b9ac2bbb7b236b7700796f
+Trial 1 receipt  122c8f28d3fcab118f559c4d907f1b7381d976398146f706d6d7254e8a9bc206
+Trial 2 Aura     29b8ff0c4a535702ca3cb3b847de65b5422a49785bcb8e3d80db588fc2a6a92e
+Trial 2 Mu       a6c26f1538c612e04794cbeb5d8e2703d56697b58f7332619b248139c38386c2
+Trial 2 COM1     b7a759330332f194b32507ec0f47c33918223696a2a72413cf53a3fb6c8c94a6
+Trial 2 receipt  218798b80bbb512c1f7cf1b8dfad9e42886e57e902f25f30d801ef330d22e478
+~~~

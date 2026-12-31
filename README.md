@@ -74,13 +74,16 @@ The [Windows 7 driver](drivers/graphics/vbe/qualification.md) passed a
 at 1280×800, 1728×1117 and 1920×1080. It pairs a VideoPort miniport
 with a GDI display DLL for CPU drawing on the virtual VGA adapter.
 Build it with `make vbe-x64` for a disposable x64 SP1 desktop.
-The normal desktop bundle keeps the inbox driver.
+The normal desktop bundle keeps the inbox driver. The
+[J516c installation](docs/hardware.md#installed-xddm-and-g15c-trials-on-j516c-31-december-2026)
+uses a guest-only test certificate and saves 1728×1117 across boots.
 
 The separate [Windows 7 desktop trial](firmware/agx/present/) runs
 G15C compute while the 16-CPU guest is live. Firmware snapshots the
 guest framebuffer, scales changed bands and converts them to 30-bit
 color on the GPU, then copies the checked result to the built-in panel.
-This opt-in path uses a disposable disk and the Windows inbox driver.
+This opt-in path uses a disposable disk with either the inbox driver
+or the [preinstalled XDDM driver](firmware/agx/present/#repeating-the-combined-xddm-and-g15c-test).
 It provides no Direct3D, Aero or guest GPU interface.
 
 ## Build
