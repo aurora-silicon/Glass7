@@ -67,14 +67,24 @@ def triangle_evidence(lines, log, physical, require_queue=False):
         batches = [tuple(int(x, 16 if physical else 10) for x in row)
                    for row in re.findall(pattern, log)]
         stress = any(x.startswith("D3DCHECK grid ") for x in lines)
-        counts = [1, 1] + ([16] * 128 if stress else []) + [2, 2, 1, 2, 1]
+        # The UMD drains its queue at every DrawPrimitiveUP boundary.
+        # Each grid call submits eight runs of sixteen triangles.
+        groups = [[1], [1]] + ([[16] * 8] * 16 if stress else []) + [[2, 2, 1], [2], [1]]
+        counts = [count for group in groups for count in group]
         require(len(batches) == log.count(marker) == len(counts),
                 "missing, malformed or duplicated queue records")
         peak = 0
-        for seq, (fence, count, depth) in enumerate(batches, 1):
-            require(fence == seq and count == counts[seq - 1] and
-                    max(1, peak) <= depth <= min(seq, 4), "unexpected queue progression")
-            peak = depth
+        seq = 0
+        for group in groups:
+            for index, expected_count in enumerate(group):
+                fence, count, depth = batches[seq]
+                seq += 1
+                # The service logs the high-water mark after the GPU
+                # returns. Later fences can be posted during this job.
+                limit = max(peak, min(4, len(group) - index))
+                require(fence == seq and count == expected_count and
+                        max(1, peak) <= depth <= limit, f"unexpected queue progression at fence {seq}")
+                peak = depth
         queue = dict(primitives=sum(counts), submissions=len(batches),
                      primitives_per_submission=counts, peak_outstanding=peak)
         expected = [expected[0], expected[1], triangle(red, 16, 16, 40, None),

@@ -54,7 +54,11 @@ G7GFX.EXE surface /hold:2200 >screen.txt 2>&1
 findstr /b /l "LIVE_ READBACK_ RESTORED= RESULT= REASON=" screen.txt >\\.\COM1
 D3DCHECK.EXE --timeout:15000 >\\.\COM1
 G7D3D.EXE --require-system-d3d9 --require-wddm >graphics.txt 2>&1
-findstr /b /l "wddm_ver= wddm_detected= d3dkmt_umd_dx9= d3d9_system= d3d9_caps_hr= d3d9_dev_ d3d9_hal_dev_ok= d3d9_ff_ d3d9_vdecl_hr= d3d9_vs_hr= d3d9_ps_hr= d3d9_shader_ d3d9_linear_ d3d9_depth_ d3d9_hal_ok= d3d9ex_obj_hr= d3d9ex_luid_ok= d3d9ex_luid_match_kmt= d3d9ex_dev_ d3d9ex_draw_hr= d3d9ex_readback_hr= d3d9ex_px_match= d3d9ex_present_hr= d3d9ex_ok= d3d9_sw_fallback= dwm_composed= aero_glass_ok= probe_complete=" graphics.txt >\\.\COM1
+rem Drain the physical COM1 bridge between bursts. A single extended
+rem graphics report can drop the final 9Ex results and completion marker.
+findstr /b /l "wddm_ver= wddm_detected= d3dkmt_umd_dx9= d3d9_system= d3d9_caps_hr= d3d9_dev_ d3d9_hal_dev_ok= d3d9_ff_ d3d9_vdecl_hr= d3d9_vs_hr= d3d9_ps_hr= d3d9_shader_ d3d9_linear_" graphics.txt >\\.\COM1
+ping -n 2 127.0.0.1 >nul
+findstr /b /l "d3d9_depth_ d3d9_hal_ok= d3d9ex_obj_hr= d3d9ex_luid_ok= d3d9ex_luid_match_kmt= d3d9ex_dev_ d3d9ex_draw_hr= d3d9ex_readback_hr= d3d9ex_px_match= d3d9ex_present_hr= d3d9ex_ok= d3d9_sw_fallback= dwm_composed= aero_glass_ok= probe_complete=" graphics.txt >\\.\COM1
 G7GLASS.EXE >glass.txt 2>&1
 findstr /b /l "G7GLASS" glass.txt >\\.\COM1
 :end

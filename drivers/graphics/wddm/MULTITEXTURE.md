@@ -15,6 +15,11 @@ Failure cases to exclude before raising the PS20 profile's texture limits
   Reject feedback from an active render target.
 * Textured work or varying shader inputs must never enter the opaque
   flat-color queue. Keep the CPU fallback and native receipts independent.
+* A missing COM1 tail can hide the 9Ex result. Keep the completion marker
+  mandatory and leave time to drain the bridge between groups of lines.
+* The queue peak is sampled at retirement. Later submissions from the
+  same draw can already be in flight. Reject a decreasing peak, a peak
+  above four or a new peak that requires work beyond the draw boundary.
 * A CPU-only pass, device enumeration, shader creation or theme activation
   cannot establish GPU execution or live Aero. Exercise the Windows runtime
   on disposable media and retain both the color checks and GPU receipts.
