@@ -1,0 +1,1411 @@
+/* Software fixed-function D3D9 rasterizer, pipeline state, queries, and state blocks. */
+
+static void g7_umd_init_state(G7_PIPELINE_STATE *st) {
+    umd_zero(st, sizeof(*st));
+
+    st->rs[D3DDDIRS_ZENABLE] = D3DZB_FALSE;
+    st->rs[D3DDDIRS_FILLMODE] = D3DFILL_SOLID;
+    st->rs[D3DDDIRS_SHADEMODE] = D3DSHADE_GOURAUD;
+    st->rs[D3DDDIRS_ZWRITEENABLE] = FALSE;
+    st->rs[D3DDDIRS_ALPHATESTENABLE] = FALSE;
+    st->rs[D3DDDIRS_LASTPIXEL] = TRUE;
+    st->rs[D3DDDIRS_SRCBLEND] = D3DBLEND_ONE;
+    st->rs[D3DDDIRS_DESTBLEND] = D3DBLEND_ZERO;
+    st->rs[D3DDDIRS_CULLMODE] = D3DCULL_CCW;
+    st->rs[D3DDDIRS_ZFUNC] = D3DCMP_LESSEQUAL;
+    st->rs[D3DDDIRS_ALPHAREF] = 0u;
+    st->rs[D3DDDIRS_ALPHAFUNC] = D3DCMP_ALWAYS;
+    st->rs[D3DDDIRS_ALPHABLENDENABLE] = FALSE;
+    st->rs[D3DDDIRS_TEXTUREFACTOR] = 0xFFFFFFFFu;
+    st->rs[D3DDDIRS_COLORWRITEENABLE] = 0x0Fu;
+    st->rs[D3DDDIRS_BLENDOP] = D3DBLENDOP_ADD;
+    st->rs[D3DDDIRS_SCISSORTESTENABLE] = FALSE;
+
+    for (UINT s = 0u; s < G7_MAX_TEX_STAGES; s++) {
+        st->tss[s][D3DDDITSS_COLOROP] = (s == 0u) ? D3DTOP_MODULATE : D3DTOP_DISABLE;
+        st->tss[s][D3DDDITSS_COLORARG1] = D3DTA_TEXTURE;
+        st->tss[s][D3DDDITSS_COLORARG2] = D3DTA_CURRENT;
+        st->tss[s][D3DDDITSS_ALPHAOP] = (s == 0u) ? D3DTOP_SELECTARG1 : D3DTOP_DISABLE;
+        st->tss[s][D3DDDITSS_ALPHAARG1] = D3DTA_TEXTURE;
+        st->tss[s][D3DDDITSS_ALPHAARG2] = D3DTA_CURRENT;
+        st->tss[s][D3DDDITSS_TEXCOORDINDEX] = s;
+        st->tss[s][D3DDDITSS_ADDRESSU] = D3DTADDRESS_WRAP;
+        st->tss[s][D3DDDITSS_ADDRESSV] = D3DTADDRESS_WRAP;
+        st->tss[s][D3DDDITSS_ADDRESSW] = D3DTADDRESS_WRAP;
+        st->tss[s][D3DDDITSS_BORDERCOLOR] = 0u;
+        st->tss[s][D3DDDITSS_MAGFILTER] = D3DDDITEXF_POINT;
+        st->tss[s][D3DDDITSS_MINFILTER] = D3DDDITEXF_POINT;
+        st->tss[s][D3DDDITSS_MIPFILTER] = D3DDDITEXF_NONE;
+        st->tss[s][D3DDDITSS_CONSTANT] = 0xFFFFFFFFu;
+    }
+
+    st->min_z = 0.0f;
+    st->max_z = 1.0f;
+    for (UINT i = 0u; i < G7_MAX_STREAMS; i++)
+        st->streams[i].freq = 1u;
+}
+
+static G7_PIPELINE_STATE *umd_edit_state(G7_DEVICE *dev) {
+    return (dev->recording_sb && dev->active_sb) ? &dev->active_sb->state : &dev->state;
+}
+
+static HRESULT APIENTRY G7UmdSetRenderTarget(HANDLE hDevice,
+                                             CONST D3DDDIARG_SETRENDERTARGET *pData) {
+    G7_DEVICE *dev = umd_get_device(hDevice);
+    if (!dev || !pData)
+        return E_INVALIDARG;
+    if (pData->RenderTargetIndex != 0u)
+        return D3DDDIERR_NOTAVAILABLE;
+
+    if (!pData->hRenderTarget) {
+        dev->rt0 = NULL;
+        dev->rt0_sub = 0u;
+        return S_OK;
+    }
+
+    G7_RESOURCE *rt = umd_find_resource(dev, pData->hRenderTarget);
+    if (!rt || rt->is_linear_buffer || pData->SubResourceIndex >= rt->surf_count)
+        return D3DDDIERR_INVALIDHANDLE;
+
+    dev->rt0 = rt;
+    dev->rt0_sub = pData->SubResourceIndex;
+    return S_OK;
+}
+
+static HRESULT APIENTRY G7UmdSetDepthStencil(HANDLE hDevice,
+                                             CONST D3DDDIARG_SETDEPTHSTENCIL *pData) {
+    G7_DEVICE *dev = umd_get_device(hDevice);
+    if (!dev || !pData)
+        return E_INVALIDARG;
+    if (!pData->hZBuffer)
+        return S_OK;
+    return D3DDDIERR_NOTAVAILABLE;
+}
+
+static HRESULT APIENTRY G7UmdSetRenderState(HANDLE hDevice, CONST D3DDDIARG_RENDERSTATE *pData) {
+    G7_DEVICE *dev = umd_get_device(hDevice);
+    if (!dev || !pData)
+        return E_INVALIDARG;
+
+    if (pData->State == D3DDDIRS_SCENECAPTURE) {
+        dev->in_scene = pData->Value ? TRUE : FALSE;
+        return S_OK;
+    }
+
+    G7_PIPELINE_STATE *st = umd_edit_state(dev);
+    if ((UINT)pData->State < G7_MAX_RENDER_STATES)
+        st->rs[(UINT)pData->State] = pData->Value;
+    return S_OK;
+}
+
+static HRESULT APIENTRY G7UmdSetViewport(HANDLE hDevice, CONST D3DDDIARG_VIEWPORTINFO *pData) {
+    G7_DEVICE *dev = umd_get_device(hDevice);
+    if (!dev || !pData)
+        return E_INVALIDARG;
+    G7_PIPELINE_STATE *st = umd_edit_state(dev);
+    st->viewport = *pData;
+    st->has_viewport = TRUE;
+    return S_OK;
+}
+
+static HRESULT APIENTRY G7UmdSetZRange(HANDLE hDevice, CONST D3DDDIARG_ZRANGE *pData) {
+    G7_DEVICE *dev = umd_get_device(hDevice);
+    if (!dev || !pData)
+        return E_INVALIDARG;
+    G7_PIPELINE_STATE *st = umd_edit_state(dev);
+    st->min_z = pData->MinZ;
+    st->max_z = pData->MaxZ;
+    return S_OK;
+}
+
+static HRESULT APIENTRY G7UmdSetScissorRect(HANDLE hDevice, CONST RECT *pRect) {
+    G7_DEVICE *dev = umd_get_device(hDevice);
+    if (!dev || !pRect)
+        return E_INVALIDARG;
+    G7_PIPELINE_STATE *st = umd_edit_state(dev);
+    st->scissor = *pRect;
+    st->has_scissor = TRUE;
+    return S_OK;
+}
+
+static HRESULT APIENTRY G7UmdSetTexture(HANDLE hDevice, UINT Stage, HANDLE hTexture) {
+    G7_DEVICE *dev = umd_get_device(hDevice);
+    if (!dev)
+        return E_INVALIDARG;
+    if (Stage >= G7_MAX_TEX_STAGES)
+        return hTexture ? D3DDDIERR_NOTAVAILABLE : S_OK;
+
+    G7_PIPELINE_STATE *st = umd_edit_state(dev);
+    if (!hTexture) {
+        st->textures[Stage] = NULL;
+        return S_OK;
+    }
+
+    G7_RESOURCE *tex = umd_find_resource(dev, hTexture);
+    if (!tex || tex->is_linear_buffer)
+        return D3DDDIERR_INVALIDHANDLE;
+
+    st->textures[Stage] = tex;
+    return S_OK;
+}
+
+static HRESULT APIENTRY G7UmdSetTextureStageState(HANDLE hDevice,
+                                                  CONST D3DDDIARG_TEXTURESTAGESTATE *pData) {
+    G7_DEVICE *dev = umd_get_device(hDevice);
+    if (!dev || !pData)
+        return E_INVALIDARG;
+    if (pData->Stage >= G7_MAX_TEX_STAGES) {
+        if (pData->State == D3DDDITSS_COLOROP || pData->State == D3DDDITSS_ALPHAOP)
+            return (pData->Value == D3DTOP_DISABLE) ? S_OK : D3DDDIERR_NOTAVAILABLE;
+        return S_OK;
+    }
+
+    G7_PIPELINE_STATE *st = umd_edit_state(dev);
+    if ((UINT)pData->State < G7_MAX_TSS_STATES)
+        st->tss[pData->Stage][(UINT)pData->State] = pData->Value;
+    return S_OK;
+}
+
+static BOOLEAN umd_tss_op_supported(UINT op) {
+    switch (op) {
+    case D3DTOP_DISABLE:
+    case D3DTOP_SELECTARG1:
+    case D3DTOP_SELECTARG2:
+    case D3DTOP_MODULATE:
+    case D3DTOP_MODULATE2X:
+    case D3DTOP_MODULATE4X:
+    case D3DTOP_ADD:
+    case D3DTOP_ADDSIGNED:
+    case D3DTOP_SUBTRACT:
+        return TRUE;
+    default:
+        return FALSE;
+    }
+}
+
+static HRESULT APIENTRY G7UmdValidateDevice(HANDLE hDevice,
+                                            D3DDDIARG_VALIDATETEXTURESTAGESTATE *pData) {
+    G7_DEVICE *dev = umd_get_device(hDevice);
+    if (!dev || !pData)
+        return E_INVALIDARG;
+
+    if (!umd_tss_op_supported(dev->state.tss[0][D3DDDITSS_COLOROP]) ||
+        !umd_tss_op_supported(dev->state.tss[0][D3DDDITSS_ALPHAOP])) {
+        pData->NumPasses = 0u;
+        return D3DDDIERR_NOTAVAILABLE;
+    }
+
+    for (UINT s = 1u; s < G7_MAX_TEX_STAGES; s++) {
+        if (dev->state.tss[s][D3DDDITSS_COLOROP] != D3DTOP_DISABLE) {
+            pData->NumPasses = 0u;
+            return D3DDDIERR_NOTAVAILABLE;
+        }
+    }
+
+    pData->NumPasses = 1u;
+    return S_OK;
+}
+
+static HRESULT APIENTRY G7UmdCreateVertexShaderDecl(HANDLE hDevice,
+                                                    D3DDDIARG_CREATEVERTEXSHADERDECL *pData,
+                                                    CONST D3DDDIVERTEXELEMENT *pElements) {
+    G7_DEVICE *dev = umd_get_device(hDevice);
+    if (!dev || !pData)
+        return E_INVALIDARG;
+    if (pData->NumVertexElements > G7_MAX_VDECL_ELEMENTS ||
+        (pData->NumVertexElements > 0u && !pElements))
+        return E_INVALIDARG;
+
+    G7_VDECL *vd = (G7_VDECL *)umd_alloc(sizeof(*vd));
+    if (!vd)
+        return E_OUTOFMEMORY;
+
+    vd->magic = G7_MAGIC_VDECL;
+    vd->count = pData->NumVertexElements;
+    for (UINT i = 0u; i < pData->NumVertexElements; i++) {
+        if (pElements[i].Stream >= G7_MAX_STREAMS) {
+            umd_free(vd);
+            return D3DDDIERR_NOTAVAILABLE;
+        }
+        vd->elems[i].stream = pElements[i].Stream;
+        vd->elems[i].offset = pElements[i].Offset;
+        vd->elems[i].type = pElements[i].Type;
+        vd->elems[i].usage = pElements[i].Usage;
+        vd->elems[i].usage_index = pElements[i].UsageIndex;
+    }
+
+    vd->next = dev->vdecls;
+    dev->vdecls = vd;
+    pData->ShaderHandle = (HANDLE)vd;
+    return S_OK;
+}
+
+static HRESULT APIENTRY G7UmdSetVertexShaderDecl(HANDLE hDevice, HANDLE hShader) {
+    G7_DEVICE *dev = umd_get_device(hDevice);
+    if (!dev)
+        return E_INVALIDARG;
+
+    G7_PIPELINE_STATE *st = umd_edit_state(dev);
+    if (!hShader) {
+        st->vdecl = NULL;
+        st->fvf = 0u;
+        st->use_fvf = FALSE;
+        return S_OK;
+    }
+
+    G7_VDECL *vd = umd_find_vdecl(dev, hShader);
+    if (vd) {
+        st->vdecl = vd;
+        st->fvf = 0u;
+        st->use_fvf = FALSE;
+        return S_OK;
+    }
+
+    /* Fallback if runtime supplies a legacy 32-bit FVF code directly. */
+    ULONG_PTR raw = (ULONG_PTR)hShader;
+    if ((raw & ~0xFFFFFFFFULL) == 0u) {
+        st->vdecl = NULL;
+        st->fvf = (UINT)raw;
+        st->use_fvf = TRUE;
+        return S_OK;
+    }
+
+    return D3DDDIERR_INVALIDHANDLE;
+}
+
+static HRESULT APIENTRY G7UmdDeleteVertexShaderDecl(HANDLE hDevice, HANDLE hShader) {
+    G7_DEVICE *dev = umd_get_device(hDevice);
+    if (!dev)
+        return E_INVALIDARG;
+    if (!hShader)
+        return S_OK;
+
+    G7_VDECL **pp = &dev->vdecls;
+    while (*pp) {
+        if ((HANDLE)(*pp) == hShader && (*pp)->magic == G7_MAGIC_VDECL) {
+            G7_VDECL *vd = *pp;
+            *pp = vd->next;
+            if (dev->state.vdecl == vd)
+                dev->state.vdecl = NULL;
+            vd->magic = 0u;
+            umd_free(vd);
+            return S_OK;
+        }
+        pp = &(*pp)->next;
+    }
+    return D3DDDIERR_INVALIDHANDLE;
+}
+
+static HRESULT APIENTRY G7UmdSetVertexShaderFunc(HANDLE hDevice, HANDLE hShader) {
+    if (!umd_get_device(hDevice))
+        return E_INVALIDARG;
+    /* No programmable vertex shaders supported (VS 0.0). */
+    return hShader ? D3DDDIERR_INVALIDHANDLE : S_OK;
+}
+
+static HRESULT APIENTRY G7UmdSetPixelShader(HANDLE hDevice, HANDLE hShader) {
+    if (!umd_get_device(hDevice))
+        return E_INVALIDARG;
+    /* No programmable pixel shaders supported (PS 0.0). */
+    return hShader ? D3DDDIERR_INVALIDHANDLE : S_OK;
+}
+
+static HRESULT APIENTRY G7UmdSetStreamSource(HANDLE hDevice,
+                                             CONST D3DDDIARG_SETSTREAMSOURCE *pData) {
+    G7_DEVICE *dev = umd_get_device(hDevice);
+    if (!dev || !pData || pData->Stream >= G7_MAX_STREAMS)
+        return E_INVALIDARG;
+
+    G7_PIPELINE_STATE *st = umd_edit_state(dev);
+    G7_STREAM_STATE *ss = &st->streams[pData->Stream];
+
+    if (!pData->hVertexBuffer) {
+        ss->vb = NULL;
+        ss->um_ptr = NULL;
+        ss->offset = 0u;
+        ss->stride = 0u;
+        ss->is_um = FALSE;
+        return S_OK;
+    }
+
+    G7_RESOURCE *vb = umd_find_resource(dev, pData->hVertexBuffer);
+    if (!vb || !vb->is_linear_buffer)
+        return D3DDDIERR_INVALIDHANDLE;
+
+    ss->vb = vb;
+    ss->um_ptr = NULL;
+    ss->offset = pData->Offset;
+    ss->stride = pData->Stride;
+    ss->is_um = FALSE;
+    return S_OK;
+}
+
+static HRESULT APIENTRY G7UmdSetStreamSourceUm(HANDLE hDevice,
+                                               CONST D3DDDIARG_SETSTREAMSOURCEUM *pData,
+                                               CONST VOID *pUMBuffer) {
+    G7_DEVICE *dev = umd_get_device(hDevice);
+    if (!dev || !pData || pData->Stream >= G7_MAX_STREAMS)
+        return E_INVALIDARG;
+
+    G7_PIPELINE_STATE *st = umd_edit_state(dev);
+    G7_STREAM_STATE *ss = &st->streams[pData->Stream];
+    ss->vb = NULL;
+    ss->um_ptr = pUMBuffer;
+    ss->offset = 0u;
+    ss->stride = pData->Stride;
+    ss->is_um = TRUE;
+    return S_OK;
+}
+
+static HRESULT APIENTRY G7UmdSetStreamSourceFreq(HANDLE hDevice,
+                                                 CONST D3DDDIARG_SETSTREAMSOURCEFREQ *pData) {
+    G7_DEVICE *dev = umd_get_device(hDevice);
+    if (!dev || !pData || pData->Stream >= G7_MAX_STREAMS)
+        return E_INVALIDARG;
+    G7_PIPELINE_STATE *st = umd_edit_state(dev);
+    st->streams[pData->Stream].freq = pData->Divider;
+    return S_OK;
+}
+
+static HRESULT APIENTRY G7UmdSetIndices(HANDLE hDevice, CONST D3DDDIARG_SETINDICES *pData) {
+    G7_DEVICE *dev = umd_get_device(hDevice);
+    if (!dev || !pData)
+        return E_INVALIDARG;
+
+    G7_PIPELINE_STATE *st = umd_edit_state(dev);
+    if (!pData->hIndexBuffer) {
+        st->indices.ib = NULL;
+        st->indices.um_ptr = NULL;
+        st->indices.stride = 0u;
+        st->indices.is_um = FALSE;
+        return S_OK;
+    }
+
+    G7_RESOURCE *ib = umd_find_resource(dev, pData->hIndexBuffer);
+    if (!ib || !ib->is_linear_buffer)
+        return D3DDDIERR_INVALIDHANDLE;
+    if (pData->Stride != 2u && pData->Stride != 4u)
+        return E_INVALIDARG;
+
+    st->indices.ib = ib;
+    st->indices.um_ptr = NULL;
+    st->indices.stride = pData->Stride;
+    st->indices.is_um = FALSE;
+    return S_OK;
+}
+
+static HRESULT APIENTRY G7UmdSetIndicesUm(HANDLE hDevice, UINT IndexSize, CONST VOID *pUMBuffer) {
+    G7_DEVICE *dev = umd_get_device(hDevice);
+    if (!dev)
+        return E_INVALIDARG;
+    if (pUMBuffer && IndexSize != 2u && IndexSize != 4u)
+        return E_INVALIDARG;
+
+    G7_PIPELINE_STATE *st = umd_edit_state(dev);
+    st->indices.ib = NULL;
+    st->indices.um_ptr = pUMBuffer;
+    st->indices.stride = IndexSize;
+    st->indices.is_um = TRUE;
+    return S_OK;
+}
+
+/* ---- Software Rasterizer ---- */
+
+typedef struct {
+    FLOAT x, y, z, rhw;
+    FLOAT r, g, b, a;
+    FLOAT u, v;
+} G7_SW_VERT;
+
+typedef struct {
+    BOOLEAN has_pos;
+    UINT    pos_stream, pos_offset;
+    UCHAR   pos_type;
+
+    BOOLEAN has_color;
+    UINT    color_stream, color_offset;
+    UCHAR   color_type;
+
+    BOOLEAN has_tex0;
+    UINT    tex0_stream, tex0_offset;
+    UCHAR   tex0_type;
+} G7_VLAYOUT;
+
+static BOOLEAN umd_resolve_vlayout(const G7_PIPELINE_STATE *st, G7_VLAYOUT *out) {
+    umd_zero(out, sizeof(*out));
+    if (st->vdecl) {
+        const G7_VDECL *vd = st->vdecl;
+        for (UINT i = 0u; i < vd->count; i++) {
+            const G7_VDECL_ELEM *e = &vd->elems[i];
+            if (e->usage == D3DDECLUSAGE_POSITIONT && e->usage_index == 0u) {
+                if (e->type != D3DDECLTYPE_FLOAT4 && e->type != D3DDECLTYPE_FLOAT3 &&
+                    e->type != D3DDECLTYPE_FLOAT2)
+                    return FALSE;
+                out->has_pos = TRUE;
+                out->pos_stream = e->stream;
+                out->pos_offset = e->offset;
+                out->pos_type = e->type;
+            } else if (e->usage == D3DDECLUSAGE_COLOR && e->usage_index == 0u) {
+                if (e->type == D3DDECLTYPE_D3DCOLOR || e->type == D3DDECLTYPE_FLOAT4 ||
+                    e->type == D3DDECLTYPE_FLOAT3) {
+                    out->has_color = TRUE;
+                    out->color_stream = e->stream;
+                    out->color_offset = e->offset;
+                    out->color_type = e->type;
+                }
+            } else if (e->usage == D3DDECLUSAGE_TEXCOORD && e->usage_index == 0u) {
+                if (e->type == D3DDECLTYPE_FLOAT2 || e->type == D3DDECLTYPE_FLOAT3 ||
+                    e->type == D3DDECLTYPE_FLOAT4 || e->type == D3DDECLTYPE_FLOAT1) {
+                    out->has_tex0 = TRUE;
+                    out->tex0_stream = e->stream;
+                    out->tex0_offset = e->offset;
+                    out->tex0_type = e->type;
+                }
+            }
+        }
+        return out->has_pos;
+    }
+
+    if (st->use_fvf && (st->fvf & D3DFVF_POSITION_MASK) == D3DFVF_XYZRHW) {
+        UINT off = 16u;
+        out->has_pos = TRUE;
+        out->pos_stream = 0u;
+        out->pos_offset = 0u;
+        out->pos_type = D3DDECLTYPE_FLOAT4;
+        if (st->fvf & D3DFVF_PSIZE)
+            off += 4u;
+        if (st->fvf & D3DFVF_DIFFUSE) {
+            out->has_color = TRUE;
+            out->color_stream = 0u;
+            out->color_offset = off;
+            out->color_type = D3DDECLTYPE_D3DCOLOR;
+            off += 4u;
+        }
+        if (st->fvf & D3DFVF_SPECULAR)
+            off += 4u;
+        UINT tex_cnt = (st->fvf & D3DFVF_TEXCOUNT_MASK) >> D3DFVF_TEXCOUNT_SHIFT;
+        if (tex_cnt >= 1u) {
+            UINT fmt0 = (st->fvf >> 16u) & 3u;
+            out->has_tex0 = TRUE;
+            out->tex0_stream = 0u;
+            out->tex0_offset = off;
+            out->tex0_type = (fmt0 == D3DFVF_TEXTUREFORMAT1) ? D3DDECLTYPE_FLOAT1 :
+                             (fmt0 == D3DFVF_TEXTUREFORMAT3) ? D3DDECLTYPE_FLOAT3 :
+                             (fmt0 == D3DFVF_TEXTUREFORMAT4) ? D3DDECLTYPE_FLOAT4 :
+                                                               D3DDECLTYPE_FLOAT2;
+        }
+        return TRUE;
+    }
+
+    return FALSE;
+}
+
+static UINT umd_decl_type_size(UCHAR type) {
+    switch (type) {
+    case D3DDECLTYPE_FLOAT1:   return 4u;
+    case D3DDECLTYPE_FLOAT2:   return 8u;
+    case D3DDECLTYPE_FLOAT3:   return 12u;
+    case D3DDECLTYPE_FLOAT4:   return 16u;
+    case D3DDECLTYPE_D3DCOLOR: return 4u;
+    default:                   return 0u;
+    }
+}
+
+static BOOLEAN umd_stream_ptr(const G7_PIPELINE_STATE *st, UINT stream_idx,
+                              INT64 byte_offset, UINT needed_bytes, const UINT8 **out_ptr) {
+    if (stream_idx >= G7_MAX_STREAMS || byte_offset < 0)
+        return FALSE;
+    const G7_STREAM_STATE *ss = &st->streams[stream_idx];
+    if (ss->is_um) {
+        if (!ss->um_ptr)
+            return FALSE;
+        *out_ptr = (const UINT8 *)ss->um_ptr + (SIZE_T)byte_offset;
+        return TRUE;
+    }
+    if (!ss->vb || !ss->vb->subs[0].sys_ptr)
+        return FALSE;
+    UINT64 total = (UINT64)ss->offset + (UINT64)byte_offset;
+    if (total > (UINT64)ss->vb->subs[0].byte_size ||
+        (UINT64)needed_bytes > (UINT64)ss->vb->subs[0].byte_size - total)
+        return FALSE;
+    *out_ptr = (const UINT8 *)ss->vb->subs[0].sys_ptr + (SIZE_T)total;
+    return TRUE;
+}
+
+static FLOAT umd_clamp01(FLOAT v) {
+    if (v < 0.0f) return 0.0f;
+    if (v > 1.0f) return 1.0f;
+    return v;
+}
+
+static UINT32 umd_f_to_u8(FLOAT v) {
+    if (v <= 0.0f) return 0u;
+    if (v >= 1.0f) return 255u;
+    return (UINT32)(v * 255.0f + 0.5f);
+}
+
+static BOOLEAN umd_fetch_vertex(const G7_PIPELINE_STATE *st, const G7_VLAYOUT *vl,
+                                INT64 base_stream0_bytes, INT64 vert_idx, G7_SW_VERT *out) {
+    umd_zero(out, sizeof(*out));
+    out->rhw = 1.0f;
+    out->r = 1.0f;
+    out->g = 1.0f;
+    out->b = 1.0f;
+    out->a = 1.0f;
+
+    /* PositionT */
+    {
+        UINT s = vl->pos_stream;
+        UINT stride = st->streams[s].stride;
+        if (stride == 0u)
+            return FALSE;
+        INT64 boff = (s == 0u ? base_stream0_bytes : 0) + vert_idx * (INT64)stride +
+                     (INT64)vl->pos_offset;
+        const UINT8 *p = NULL;
+        if (!umd_stream_ptr(st, s, boff, umd_decl_type_size(vl->pos_type), &p))
+            return FALSE;
+        FLOAT tmp[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+        umd_copy(tmp, p, umd_decl_type_size(vl->pos_type));
+        out->x = tmp[0];
+        out->y = tmp[1];
+        out->z = tmp[2];
+        out->rhw = (vl->pos_type == D3DDECLTYPE_FLOAT4 && tmp[3] != 0.0f) ? tmp[3] : 1.0f;
+    }
+
+    /* Diffuse color */
+    if (vl->has_color) {
+        UINT s = vl->color_stream;
+        UINT stride = st->streams[s].stride;
+        if (stride == 0u)
+            return FALSE;
+        INT64 boff = (s == 0u ? base_stream0_bytes : 0) + vert_idx * (INT64)stride +
+                     (INT64)vl->color_offset;
+        const UINT8 *p = NULL;
+        if (!umd_stream_ptr(st, s, boff, umd_decl_type_size(vl->color_type), &p))
+            return FALSE;
+        if (vl->color_type == D3DDECLTYPE_D3DCOLOR) {
+            UINT32 argb = 0u;
+            umd_copy(&argb, p, 4u);
+            out->a = (FLOAT)((argb >> 24u) & 0xFFu) * (1.0f / 255.0f);
+            out->r = (FLOAT)((argb >> 16u) & 0xFFu) * (1.0f / 255.0f);
+            out->g = (FLOAT)((argb >> 8u) & 0xFFu) * (1.0f / 255.0f);
+            out->b = (FLOAT)(argb & 0xFFu) * (1.0f / 255.0f);
+        } else {
+            FLOAT c[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+            umd_copy(c, p, umd_decl_type_size(vl->color_type));
+            out->r = umd_clamp01(c[0]);
+            out->g = umd_clamp01(c[1]);
+            out->b = umd_clamp01(c[2]);
+            out->a = umd_clamp01(c[3]);
+        }
+    }
+
+    /* Texcoord 0 */
+    if (vl->has_tex0) {
+        UINT s = vl->tex0_stream;
+        UINT stride = st->streams[s].stride;
+        if (stride == 0u)
+            return FALSE;
+        INT64 boff = (s == 0u ? base_stream0_bytes : 0) + vert_idx * (INT64)stride +
+                     (INT64)vl->tex0_offset;
+        const UINT8 *p = NULL;
+        if (!umd_stream_ptr(st, s, boff, umd_decl_type_size(vl->tex0_type), &p))
+            return FALSE;
+        FLOAT t[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+        umd_copy(t, p, umd_decl_type_size(vl->tex0_type));
+        out->u = t[0];
+        out->v = t[1];
+    }
+
+    return TRUE;
+}
+
+typedef struct {
+    UINT8  *rt_ptr;
+    UINT    rt_pitch;
+    UINT    rt_width;
+    UINT    rt_height;
+    BOOLEAN rt_is_xrgb;
+    RECT    clip;
+
+    const UINT8 *tex_ptr;
+    UINT    tex_pitch;
+    UINT    tex_width;
+    UINT    tex_height;
+    BOOLEAN tex_is_xrgb;
+    BOOLEAN use_tex0;
+} G7_RASTER_CTX;
+
+static INT umd_floor_to_int(FLOAT x) {
+    INT i = (INT)x;
+    return ((FLOAT)i > x) ? (i - 1) : i;
+}
+
+static UINT32 umd_sample_tex0(const G7_RASTER_CTX *rc, const G7_PIPELINE_STATE *st,
+                              FLOAT u, FLOAT v) {
+    if (!rc->tex_ptr || rc->tex_width == 0u || rc->tex_height == 0u)
+        return 0xFFFFFFFFu;
+
+    UINT addr_u = st->tss[0][D3DDDITSS_ADDRESSU];
+    UINT addr_v = st->tss[0][D3DDDITSS_ADDRESSV];
+    UINT32 border = st->tss[0][D3DDDITSS_BORDERCOLOR];
+
+    FLOAT coords[2] = { u, v };
+    UINT addrs[2] = { addr_u, addr_v };
+    UINT dims[2] = { rc->tex_width, rc->tex_height };
+    UINT idx[2] = { 0u, 0u };
+
+    for (UINT axis = 0u; axis < 2u; axis++) {
+        FLOAT c = coords[axis];
+        UINT a = addrs[axis];
+        if (a == D3DTADDRESS_BORDER) {
+            if (c < 0.0f || c > 1.0f)
+                return border;
+        } else if (a == D3DTADDRESS_CLAMP) {
+            c = umd_clamp01(c);
+        } else if (a == D3DTADDRESS_MIRROR) {
+            INT fl = umd_floor_to_int(c);
+            FLOAT frac = c - (FLOAT)fl;
+            c = (fl & 1) ? (1.0f - frac) : frac;
+        } else {
+            /* Default: D3DTADDRESS_WRAP */
+            INT fl = umd_floor_to_int(c);
+            c = c - (FLOAT)fl;
+        }
+        INT p = umd_floor_to_int(c * (FLOAT)dims[axis]);
+        if (p < 0) p = 0;
+        if ((UINT)p >= dims[axis]) p = (INT)(dims[axis] - 1u);
+        idx[axis] = (UINT)p;
+    }
+
+    const UINT32 *row = (const UINT32 *)(rc->tex_ptr + (SIZE_T)idx[1] * (SIZE_T)rc->tex_pitch);
+    UINT32 px = row[idx[0]];
+    if (rc->tex_is_xrgb)
+        px |= 0xFF000000u;
+    return px;
+}
+
+static void umd_tss_arg(UINT arg, UINT32 diffuse, UINT32 texel, UINT32 tfactor, UINT32 constant,
+                        UINT32 *r, UINT32 *g, UINT32 *b, UINT32 *a) {
+    UINT32 src = diffuse;
+    switch (arg & D3DTA_SELECTMASK) {
+    case D3DTA_TEXTURE:  src = texel; break;
+    case D3DTA_TFACTOR:  src = tfactor; break;
+    case D3DTA_CONSTANT: src = constant; break;
+    case D3DTA_DIFFUSE:
+    case D3DTA_CURRENT:
+    default:             src = diffuse; break;
+    }
+
+    UINT32 cr = (src >> 16u) & 0xFFu;
+    UINT32 cg = (src >> 8u) & 0xFFu;
+    UINT32 cb = src & 0xFFu;
+    UINT32 ca = (src >> 24u) & 0xFFu;
+
+    if (arg & D3DTA_ALPHAREPLICATE) {
+        cr = ca;
+        cg = ca;
+        cb = ca;
+    }
+    if (arg & D3DTA_COMPLEMENT) {
+        cr = 255u - cr;
+        cg = 255u - cg;
+        cb = 255u - cb;
+        ca = 255u - ca;
+    }
+    *r = cr;
+    *g = cg;
+    *b = cb;
+    *a = ca;
+}
+
+static UINT32 umd_tss_combine_ch(UINT op, UINT32 c1, UINT32 c2) {
+    INT v;
+    switch (op) {
+    case D3DTOP_SELECTARG1: return c1;
+    case D3DTOP_SELECTARG2: return c2;
+    case D3DTOP_MODULATE:   return (c1 * c2 + 127u) / 255u;
+    case D3DTOP_MODULATE2X: v = (INT)((c1 * c2 * 2u + 127u) / 255u); return v > 255 ? 255u : (UINT32)v;
+    case D3DTOP_MODULATE4X: v = (INT)((c1 * c2 * 4u + 127u) / 255u); return v > 255 ? 255u : (UINT32)v;
+    case D3DTOP_ADD:        v = (INT)c1 + (INT)c2; return v > 255 ? 255u : (UINT32)v;
+    case D3DTOP_ADDSIGNED:  v = (INT)c1 + (INT)c2 - 128; return v < 0 ? 0u : (v > 255 ? 255u : (UINT32)v);
+    case D3DTOP_SUBTRACT:   v = (INT)c1 - (INT)c2; return v < 0 ? 0u : (UINT32)v;
+    default:                return c1;
+    }
+}
+
+static BOOLEAN umd_alpha_test(UINT func, UINT32 alpha, UINT32 ref) {
+    switch (func) {
+    case D3DCMP_NEVER:        return FALSE;
+    case D3DCMP_LESS:         return alpha < ref;
+    case D3DCMP_EQUAL:        return alpha == ref;
+    case D3DCMP_LESSEQUAL:    return alpha <= ref;
+    case D3DCMP_GREATER:      return alpha > ref;
+    case D3DCMP_NOTEQUAL:     return alpha != ref;
+    case D3DCMP_GREATEREQUAL: return alpha >= ref;
+    case D3DCMP_ALWAYS:
+    default:                  return TRUE;
+    }
+}
+
+static void umd_blend_factor(UINT factor,
+                             UINT32 sr, UINT32 sg, UINT32 sb, UINT32 sa,
+                             UINT32 dr, UINT32 dg, UINT32 db, UINT32 da,
+                             UINT32 *fr, UINT32 *fg, UINT32 *fb, UINT32 *fa) {
+    switch (factor) {
+    case D3DBLEND_ZERO:         *fr = 0u;        *fg = 0u;        *fb = 0u;        *fa = 0u;        break;
+    case D3DBLEND_ONE:          *fr = 255u;      *fg = 255u;      *fb = 255u;      *fa = 255u;      break;
+    case D3DBLEND_SRCCOLOR:     *fr = sr;        *fg = sg;        *fb = sb;        *fa = sa;        break;
+    case D3DBLEND_INVSRCCOLOR:  *fr = 255u - sr; *fg = 255u - sg; *fb = 255u - sb; *fa = 255u - sa; break;
+    case D3DBLEND_SRCALPHA:     *fr = sa;        *fg = sa;        *fb = sa;        *fa = sa;        break;
+    case D3DBLEND_INVSRCALPHA:  *fr = 255u - sa; *fg = 255u - sa; *fb = 255u - sa; *fa = 255u - sa; break;
+    case D3DBLEND_DESTALPHA:    *fr = da;        *fg = da;        *fb = da;        *fa = da;        break;
+    case D3DBLEND_INVDESTALPHA: *fr = 255u - da; *fg = 255u - da; *fb = 255u - da; *fa = 255u - da; break;
+    case D3DBLEND_DESTCOLOR:    *fr = dr;        *fg = dg;        *fb = db;        *fa = da;        break;
+    case D3DBLEND_INVDESTCOLOR: *fr = 255u - dr; *fg = 255u - dg; *fb = 255u - db; *fa = 255u - da; break;
+    default:                    *fr = 255u;      *fg = 255u;      *fb = 255u;      *fa = 255u;      break;
+    }
+}
+
+static UINT32 umd_blend_op(UINT op, UINT32 s, UINT32 sf, UINT32 d, UINT32 df) {
+    UINT32 a = (s * sf + 127u) / 255u;
+    UINT32 b = (d * df + 127u) / 255u;
+    INT v;
+    switch (op) {
+    case D3DBLENDOP_SUBTRACT:    v = (INT)a - (INT)b; return v < 0 ? 0u : (UINT32)v;
+    case D3DBLENDOP_REVSUBTRACT: v = (INT)b - (INT)a; return v < 0 ? 0u : (UINT32)v;
+    case D3DBLENDOP_MIN:         return s < d ? s : d;
+    case D3DBLENDOP_MAX:         return s > d ? s : d;
+    case D3DBLENDOP_ADD:
+    default:                     v = (INT)a + (INT)b; return v > 255 ? 255u : (UINT32)v;
+    }
+}
+
+static void umd_write_pixel(const G7_RASTER_CTX *rc, const G7_PIPELINE_STATE *st,
+                            LONG x, LONG y, UINT32 diffuse, FLOAT u, FLOAT v) {
+    if (x < rc->clip.left || x >= rc->clip.right || y < rc->clip.top || y >= rc->clip.bottom)
+        return;
+
+    UINT color_op = st->tss[0][D3DDDITSS_COLOROP];
+    UINT alpha_op = st->tss[0][D3DDDITSS_ALPHAOP];
+    UINT32 sr, sg, sb, sa;
+
+    if (color_op == D3DTOP_DISABLE) {
+        sr = (diffuse >> 16u) & 0xFFu;
+        sg = (diffuse >> 8u) & 0xFFu;
+        sb = diffuse & 0xFFu;
+        sa = (diffuse >> 24u) & 0xFFu;
+    } else {
+        UINT32 texel = rc->use_tex0 ? umd_sample_tex0(rc, st, u, v) : 0xFFFFFFFFu;
+        UINT32 tfactor = st->rs[D3DDDIRS_TEXTUREFACTOR];
+        UINT32 tconst = st->tss[0][D3DDDITSS_CONSTANT];
+        UINT32 c1r, c1g, c1b, c1a, c2r, c2g, c2b, c2a;
+        umd_tss_arg(st->tss[0][D3DDDITSS_COLORARG1], diffuse, texel, tfactor, tconst,
+                    &c1r, &c1g, &c1b, &c1a);
+        umd_tss_arg(st->tss[0][D3DDDITSS_COLORARG2], diffuse, texel, tfactor, tconst,
+                    &c2r, &c2g, &c2b, &c2a);
+        sr = umd_tss_combine_ch(color_op, c1r, c2r);
+        sg = umd_tss_combine_ch(color_op, c1g, c2g);
+        sb = umd_tss_combine_ch(color_op, c1b, c2b);
+
+        if (alpha_op == D3DTOP_DISABLE) {
+            sa = (diffuse >> 24u) & 0xFFu;
+        } else {
+            UINT32 a1r, a1g, a1b, a1a, a2r, a2g, a2b, a2a;
+            umd_tss_arg(st->tss[0][D3DDDITSS_ALPHAARG1], diffuse, texel, tfactor, tconst,
+                        &a1r, &a1g, &a1b, &a1a);
+            umd_tss_arg(st->tss[0][D3DDDITSS_ALPHAARG2], diffuse, texel, tfactor, tconst,
+                        &a2r, &a2g, &a2b, &a2a);
+            sa = umd_tss_combine_ch(alpha_op, a1a, a2a);
+        }
+    }
+
+    if (st->rs[D3DDDIRS_ALPHATESTENABLE]) {
+        if (!umd_alpha_test(st->rs[D3DDDIRS_ALPHAFUNC], sa, st->rs[D3DDDIRS_ALPHAREF] & 0xFFu))
+            return;
+    }
+
+    UINT32 *dst_px = (UINT32 *)(rc->rt_ptr + (SIZE_T)y * (SIZE_T)rc->rt_pitch) + x;
+    UINT32 dst = *dst_px;
+
+    UINT32 out_r = sr, out_g = sg, out_b = sb, out_a = sa;
+    if (st->rs[D3DDDIRS_ALPHABLENDENABLE]) {
+        UINT32 dr = (dst >> 16u) & 0xFFu;
+        UINT32 dg = (dst >> 8u) & 0xFFu;
+        UINT32 db = dst & 0xFFu;
+        UINT32 da = rc->rt_is_xrgb ? 255u : ((dst >> 24u) & 0xFFu);
+        UINT32 sfr, sfg, sfb, sfa, dfr, dfg, dfb, dfa;
+        umd_blend_factor(st->rs[D3DDDIRS_SRCBLEND], sr, sg, sb, sa, dr, dg, db, da,
+                         &sfr, &sfg, &sfb, &sfa);
+        umd_blend_factor(st->rs[D3DDDIRS_DESTBLEND], sr, sg, sb, sa, dr, dg, db, da,
+                         &dfr, &dfg, &dfb, &dfa);
+        UINT op = st->rs[D3DDDIRS_BLENDOP];
+        out_r = umd_blend_op(op, sr, sfr, dr, dfr);
+        out_g = umd_blend_op(op, sg, sfg, dg, dfg);
+        out_b = umd_blend_op(op, sb, sfb, db, dfb);
+        out_a = umd_blend_op(op, sa, sfa, da, dfa);
+    }
+
+    UINT32 mask = st->rs[D3DDDIRS_COLORWRITEENABLE] & 0x0Fu;
+    if (mask == 0u)
+        return;
+
+    UINT32 px = (out_a << 24u) | (out_r << 16u) | (out_g << 8u) | out_b;
+    if (mask != 0x0Fu) {
+        UINT32 bitmask = 0u;
+        if (mask & 1u) bitmask |= 0x00FF0000u; /* R */
+        if (mask & 2u) bitmask |= 0x0000FF00u; /* G */
+        if (mask & 4u) bitmask |= 0x000000FFu; /* B */
+        if (mask & 8u) bitmask |= 0xFF000000u; /* A */
+        px = (dst & ~bitmask) | (px & bitmask);
+    }
+    if (rc->rt_is_xrgb)
+        px |= 0xFF000000u;
+    *dst_px = px;
+}
+
+static UINT32 umd_pack_color(FLOAT r, FLOAT g, FLOAT b, FLOAT a) {
+    return (umd_f_to_u8(a) << 24u) | (umd_f_to_u8(r) << 16u) |
+           (umd_f_to_u8(g) << 8u) | umd_f_to_u8(b);
+}
+
+static void umd_raster_point(const G7_RASTER_CTX *rc, const G7_PIPELINE_STATE *st,
+                             const G7_SW_VERT *v) {
+    LONG x = (LONG)umd_floor_to_int(v->x + 0.5f);
+    LONG y = (LONG)umd_floor_to_int(v->y + 0.5f);
+    umd_write_pixel(rc, st, x, y, umd_pack_color(v->r, v->g, v->b, v->a), v->u, v->v);
+}
+
+static void umd_raster_line(const G7_RASTER_CTX *rc, const G7_PIPELINE_STATE *st,
+                            const G7_SW_VERT *a, const G7_SW_VERT *b) {
+    FLOAT dx = b->x - a->x;
+    FLOAT dy = b->y - a->y;
+    FLOAT adx = dx < 0.0f ? -dx : dx;
+    FLOAT ady = dy < 0.0f ? -dy : dy;
+    FLOAT steps_f = adx > ady ? adx : ady;
+    INT steps = (INT)umd_floor_to_int(steps_f + 0.5f);
+    if (steps <= 0) {
+        umd_raster_point(rc, st, a);
+        return;
+    }
+    if (steps > 16384)
+        steps = 16384;
+    INT end = st->rs[D3DDDIRS_LASTPIXEL] ? steps : (steps - 1);
+    BOOLEAN flat = (st->rs[D3DDDIRS_SHADEMODE] == D3DSHADE_FLAT) ? TRUE : FALSE;
+    UINT32 flat_col = umd_pack_color(a->r, a->g, a->b, a->a);
+    FLOAT inv = 1.0f / (FLOAT)steps;
+
+    for (INT i = 0; i <= end; i++) {
+        FLOAT t = (FLOAT)i * inv;
+        LONG x = (LONG)umd_floor_to_int(a->x + dx * t + 0.5f);
+        LONG y = (LONG)umd_floor_to_int(a->y + dy * t + 0.5f);
+        UINT32 col = flat ? flat_col : umd_pack_color(a->r + (b->r - a->r) * t,
+                                                      a->g + (b->g - a->g) * t,
+                                                      a->b + (b->b - a->b) * t,
+                                                      a->a + (b->a - a->a) * t);
+        FLOAT u = a->u + (b->u - a->u) * t;
+        FLOAT v = a->v + (b->v - a->v) * t;
+        umd_write_pixel(rc, st, x, y, col, u, v);
+    }
+}
+
+static BOOLEAN umd_edge_is_top_left(double ax, double ay, double bx, double by) {
+    return (by < ay) || (by == ay && bx > ax);
+}
+
+static void umd_raster_triangle(const G7_RASTER_CTX *rc, const G7_PIPELINE_STATE *st,
+                                G7_SW_VERT v0, G7_SW_VERT v1, G7_SW_VERT v2) {
+    double area2 = ((double)v1.x - (double)v0.x) * ((double)v2.y - (double)v0.y) -
+                   ((double)v1.y - (double)v0.y) * ((double)v2.x - (double)v0.x);
+    if (area2 == 0.0)
+        return;
+
+    UINT cull = st->rs[D3DDDIRS_CULLMODE];
+    if (cull == D3DCULL_CW && area2 > 0.0)
+        return;
+    if (cull == D3DCULL_CCW && area2 < 0.0)
+        return;
+
+    /* Preserve provoking vertex v0 color for flat shading before any winding swap. */
+    UINT32 flat_col = umd_pack_color(v0.r, v0.g, v0.b, v0.a);
+    BOOLEAN flat = (st->rs[D3DDDIRS_SHADEMODE] == D3DSHADE_FLAT) ? TRUE : FALSE;
+
+    if (area2 < 0.0) {
+        G7_SW_VERT tmp = v1;
+        v1 = v2;
+        v2 = tmp;
+        area2 = -area2;
+    }
+
+    UINT fill = st->rs[D3DDDIRS_FILLMODE];
+    if (fill == D3DFILL_POINT) {
+        umd_raster_point(rc, st, &v0);
+        umd_raster_point(rc, st, &v1);
+        umd_raster_point(rc, st, &v2);
+        return;
+    }
+    if (fill == D3DFILL_WIREFRAME) {
+        umd_raster_line(rc, st, &v0, &v1);
+        umd_raster_line(rc, st, &v1, &v2);
+        umd_raster_line(rc, st, &v2, &v0);
+        return;
+    }
+
+    FLOAT min_xf = v0.x < v1.x ? v0.x : v1.x;
+    if (v2.x < min_xf) min_xf = v2.x;
+    FLOAT max_xf = v0.x > v1.x ? v0.x : v1.x;
+    if (v2.x > max_xf) max_xf = v2.x;
+    FLOAT min_yf = v0.y < v1.y ? v0.y : v1.y;
+    if (v2.y < min_yf) min_yf = v2.y;
+    FLOAT max_yf = v0.y > v1.y ? v0.y : v1.y;
+    if (v2.y > max_yf) max_yf = v2.y;
+
+    LONG min_x = (LONG)umd_floor_to_int(min_xf);
+    LONG max_x = (LONG)umd_floor_to_int(max_xf) + 1;
+    LONG min_y = (LONG)umd_floor_to_int(min_yf);
+    LONG max_y = (LONG)umd_floor_to_int(max_yf) + 1;
+
+    if (min_x < rc->clip.left) min_x = rc->clip.left;
+    if (min_y < rc->clip.top) min_y = rc->clip.top;
+    if (max_x > rc->clip.right) max_x = rc->clip.right;
+    if (max_y > rc->clip.bottom) max_y = rc->clip.bottom;
+    if (min_x >= max_x || min_y >= max_y)
+        return;
+
+    BOOLEAN tl0 = umd_edge_is_top_left((double)v1.x, (double)v1.y, (double)v2.x, (double)v2.y);
+    BOOLEAN tl1 = umd_edge_is_top_left((double)v2.x, (double)v2.y, (double)v0.x, (double)v0.y);
+    BOOLEAN tl2 = umd_edge_is_top_left((double)v0.x, (double)v0.y, (double)v1.x, (double)v1.y);
+    double inv_area = 1.0 / area2;
+    BOOLEAN persp = (rc->use_tex0 && v0.rhw > 0.0f && v1.rhw > 0.0f && v2.rhw > 0.0f)
+                        ? TRUE : FALSE;
+
+    for (LONG py = min_y; py < max_y; py++) {
+        double y = (double)py;
+        for (LONG px = min_x; px < max_x; px++) {
+            double x = (double)px;
+            /* D3D9 pixel centers are at integer screen coordinates (px, py). */
+            double e0 = ((double)v2.x - (double)v1.x) * (y - (double)v1.y) -
+                        ((double)v2.y - (double)v1.y) * (x - (double)v1.x);
+            double e1 = ((double)v0.x - (double)v2.x) * (y - (double)v2.y) -
+                        ((double)v0.y - (double)v2.y) * (x - (double)v2.x);
+            double e2 = ((double)v1.x - (double)v0.x) * (y - (double)v0.y) -
+                        ((double)v1.y - (double)v0.y) * (x - (double)v0.x);
+
+            if ((e0 < 0.0 || (e0 == 0.0 && !tl0)) ||
+                (e1 < 0.0 || (e1 == 0.0 && !tl1)) ||
+                (e2 < 0.0 || (e2 == 0.0 && !tl2)))
+                continue;
+
+            FLOAT w0 = (FLOAT)(e0 * inv_area);
+            FLOAT w1 = (FLOAT)(e1 * inv_area);
+            FLOAT w2 = (FLOAT)(e2 * inv_area);
+
+            UINT32 col = flat ? flat_col
+                              : umd_pack_color(w0 * v0.r + w1 * v1.r + w2 * v2.r,
+                                               w0 * v0.g + w1 * v1.g + w2 * v2.g,
+                                               w0 * v0.b + w1 * v1.b + w2 * v2.b,
+                                               w0 * v0.a + w1 * v1.a + w2 * v2.a);
+            FLOAT u = 0.0f, v = 0.0f;
+            if (rc->use_tex0) {
+                if (persp) {
+                    FLOAT q0 = w0 * v0.rhw;
+                    FLOAT q1 = w1 * v1.rhw;
+                    FLOAT q2 = w2 * v2.rhw;
+                    FLOAT inv_q = 1.0f / (q0 + q1 + q2);
+                    u = (q0 * v0.u + q1 * v1.u + q2 * v2.u) * inv_q;
+                    v = (q0 * v0.v + q1 * v1.v + q2 * v2.v) * inv_q;
+                } else {
+                    u = w0 * v0.u + w1 * v1.u + w2 * v2.u;
+                    v = w0 * v0.v + w1 * v1.v + w2 * v2.v;
+                }
+            }
+            umd_write_pixel(rc, st, px, py, col, u, v);
+        }
+    }
+}
+
+static HRESULT umd_draw_common(G7_DEVICE *dev, D3DPRIMITIVETYPE prim_type,
+                               UINT prim_count, INT64 base_stream0_bytes,
+                               BOOLEAN indexed, const VOID *idx_ptr, UINT idx_stride,
+                               UINT idx_byte_limit, UINT start_idx_bytes,
+                               INT64 non_indexed_start_vert) {
+    if (prim_count == 0u)
+        return S_OK;
+    if (!dev->rt0 || dev->rt0_sub >= dev->rt0->surf_count)
+        return D3DDDIERR_INVALIDCALL;
+
+    /* Honestly reject unsupported active pipeline states. */
+    if (dev->state.rs[D3DDDIRS_ZENABLE] != D3DZB_FALSE)
+        return D3DDDIERR_NOTAVAILABLE;
+    if (!umd_tss_op_supported(dev->state.tss[0][D3DDDITSS_COLOROP]) ||
+        !umd_tss_op_supported(dev->state.tss[0][D3DDDITSS_ALPHAOP]))
+        return D3DDDIERR_NOTAVAILABLE;
+    for (UINT s = 1u; s < G7_MAX_TEX_STAGES; s++) {
+        if (dev->state.tss[s][D3DDDITSS_COLOROP] != D3DTOP_DISABLE)
+            return D3DDDIERR_NOTAVAILABLE;
+    }
+
+    G7_VLAYOUT vl;
+    if (!umd_resolve_vlayout(&dev->state, &vl))
+        return D3DDDIERR_NOTAVAILABLE;
+
+    G7_MAPPED_SUBRES rt_map;
+    HRESULT hr = umd_map_subres(dev, dev->rt0, dev->rt0_sub, FALSE, FALSE, &rt_map);
+    if (FAILED(hr))
+        return hr;
+
+    G7_RASTER_CTX rc;
+    umd_zero(&rc, sizeof(rc));
+    rc.rt_ptr = (UINT8 *)rt_map.ptr;
+    rc.rt_pitch = rt_map.pitch;
+    rc.rt_width = rt_map.width;
+    rc.rt_height = rt_map.height;
+    rc.rt_is_xrgb = (dev->rt0->format == D3DDDIFMT_X8R8G8B8) ? TRUE : FALSE;
+    rc.clip = (RECT){ 0, 0, (LONG)rt_map.width, (LONG)rt_map.height };
+
+    if (dev->state.has_viewport) {
+        RECT vp = {
+            (LONG)dev->state.viewport.X,
+            (LONG)dev->state.viewport.Y,
+            (LONG)(dev->state.viewport.X + dev->state.viewport.Width),
+            (LONG)(dev->state.viewport.Y + dev->state.viewport.Height),
+        };
+        if (!umd_clip_rect(vp, 0, 0, (LONG)rt_map.width, (LONG)rt_map.height, &rc.clip)) {
+            umd_unmap_subres(dev, &rt_map);
+            return S_OK;
+        }
+    }
+    if (dev->state.rs[D3DDDIRS_SCISSORTESTENABLE] && dev->state.has_scissor) {
+        if (!umd_clip_rect(dev->state.scissor, rc.clip.left, rc.clip.top,
+                           rc.clip.right, rc.clip.bottom, &rc.clip)) {
+            umd_unmap_subres(dev, &rt_map);
+            return S_OK;
+        }
+    }
+
+    G7_MAPPED_SUBRES tex_map;
+    umd_zero(&tex_map, sizeof(tex_map));
+    G7_RESOURCE *tex0 = dev->state.textures[0];
+    if (tex0 && tex0 != dev->rt0 && tex0->surf_count > 0u) {
+        hr = umd_map_subres(dev, tex0, 0u, TRUE, FALSE, &tex_map);
+        if (FAILED(hr)) {
+            umd_unmap_subres(dev, &rt_map);
+            return hr;
+        }
+        rc.tex_ptr = (const UINT8 *)tex_map.ptr;
+        rc.tex_pitch = tex_map.pitch;
+        rc.tex_width = tex_map.width;
+        rc.tex_height = tex_map.height;
+        rc.tex_is_xrgb = (tex0->format == D3DDDIFMT_X8R8G8B8) ? TRUE : FALSE;
+        rc.use_tex0 = TRUE;
+    }
+
+    UINT num_verts = 0u;
+    switch (prim_type) {
+    case D3DPT_POINTLIST:     num_verts = prim_count; break;
+    case D3DPT_LINELIST:      num_verts = prim_count * 2u; break;
+    case D3DPT_LINESTRIP:     num_verts = prim_count + 1u; break;
+    case D3DPT_TRIANGLELIST:  num_verts = prim_count * 3u; break;
+    case D3DPT_TRIANGLESTRIP:
+    case D3DPT_TRIANGLEFAN:   num_verts = prim_count + 2u; break;
+    default:
+        umd_unmap_subres(dev, &tex_map);
+        umd_unmap_subres(dev, &rt_map);
+        return E_INVALIDARG;
+    }
+
+    if (indexed) {
+        if (!idx_ptr || (idx_stride != 2u && idx_stride != 4u)) {
+            umd_unmap_subres(dev, &tex_map);
+            umd_unmap_subres(dev, &rt_map);
+            return E_INVALIDARG;
+        }
+        if (idx_byte_limit != 0u &&
+            ((UINT64)start_idx_bytes + (UINT64)num_verts * (UINT64)idx_stride >
+             (UINT64)idx_byte_limit)) {
+            umd_unmap_subres(dev, &tex_map);
+            umd_unmap_subres(dev, &rt_map);
+            return E_INVALIDARG;
+        }
+    }
+
+    hr = S_OK;
+    for (UINT p = 0u; p < prim_count; p++) {
+        UINT local_idx[3] = { 0u, 0u, 0u };
+        UINT n_emit = 0u;
+        switch (prim_type) {
+        case D3DPT_POINTLIST:
+            local_idx[0] = p;
+            n_emit = 1u;
+            break;
+        case D3DPT_LINELIST:
+            local_idx[0] = p * 2u;
+            local_idx[1] = p * 2u + 1u;
+            n_emit = 2u;
+            break;
+        case D3DPT_LINESTRIP:
+            local_idx[0] = p;
+            local_idx[1] = p + 1u;
+            n_emit = 2u;
+            break;
+        case D3DPT_TRIANGLELIST:
+            local_idx[0] = p * 3u;
+            local_idx[1] = p * 3u + 1u;
+            local_idx[2] = p * 3u + 2u;
+            n_emit = 3u;
+            break;
+        case D3DPT_TRIANGLESTRIP:
+            if ((p & 1u) == 0u) {
+                local_idx[0] = p;
+                local_idx[1] = p + 1u;
+                local_idx[2] = p + 2u;
+            } else {
+                local_idx[0] = p + 1u;
+                local_idx[1] = p;
+                local_idx[2] = p + 2u;
+            }
+            n_emit = 3u;
+            break;
+        case D3DPT_TRIANGLEFAN:
+            local_idx[0] = 0u;
+            local_idx[1] = p + 1u;
+            local_idx[2] = p + 2u;
+            n_emit = 3u;
+            break;
+        default:
+            hr = E_INVALIDARG;
+            break;
+        }
+        if (FAILED(hr))
+            break;
+
+        G7_SW_VERT v[3];
+        for (UINT k = 0u; k < n_emit; k++) {
+            INT64 vi;
+            if (indexed) {
+                const UINT8 *ip = (const UINT8 *)idx_ptr + (SIZE_T)start_idx_bytes +
+                                  (SIZE_T)local_idx[k] * (SIZE_T)idx_stride;
+                if (idx_stride == 2u) {
+                    UINT16 i16 = 0u;
+                    umd_copy(&i16, ip, 2u);
+                    vi = (INT64)i16;
+                } else {
+                    UINT32 i32 = 0u;
+                    umd_copy(&i32, ip, 4u);
+                    vi = (INT64)i32;
+                }
+            } else {
+                vi = non_indexed_start_vert + (INT64)local_idx[k];
+            }
+            if (!umd_fetch_vertex(&dev->state, &vl, base_stream0_bytes, vi, &v[k])) {
+                hr = D3DDDIERR_INVALIDCALL;
+                break;
+            }
+        }
+        if (FAILED(hr))
+            break;
+
+        if (n_emit == 1u)
+            umd_raster_point(&rc, &dev->state, &v[0]);
+        else if (n_emit == 2u)
+            umd_raster_line(&rc, &dev->state, &v[0], &v[1]);
+        else
+            umd_raster_triangle(&rc, &dev->state, v[0], v[1], v[2]);
+    }
+
+    umd_unmap_subres(dev, &tex_map);
+    umd_unmap_subres(dev, &rt_map);
+    return hr;
+}
+
+static HRESULT APIENTRY G7UmdDrawPrimitive(HANDLE hDevice,
+                                           CONST D3DDDIARG_DRAWPRIMITIVE *pData,
+                                           CONST UINT *pFlagBuffer) {
+    (void)pFlagBuffer;
+    G7_DEVICE *dev = umd_get_device(hDevice);
+    if (!dev || !pData)
+        return E_INVALIDARG;
+    return umd_draw_common(dev, pData->PrimitiveType, pData->PrimitiveCount,
+                           0, FALSE, NULL, 0u, 0u, 0u, (INT64)pData->VStart);
+}
+
+static HRESULT APIENTRY G7UmdDrawPrimitive2(HANDLE hDevice,
+                                            CONST D3DDDIARG_DRAWPRIMITIVE2 *pData) {
+    G7_DEVICE *dev = umd_get_device(hDevice);
+    if (!dev || !pData)
+        return E_INVALIDARG;
+    return umd_draw_common(dev, pData->PrimitiveType, pData->PrimitiveCount,
+                           (INT64)pData->FirstVertexOffset, FALSE, NULL, 0u, 0u, 0u, 0);
+}
+
+static HRESULT APIENTRY G7UmdDrawIndexedPrimitive(HANDLE hDevice,
+                                                  CONST D3DDDIARG_DRAWINDEXEDPRIMITIVE *pData) {
+    G7_DEVICE *dev = umd_get_device(hDevice);
+    if (!dev || !pData)
+        return E_INVALIDARG;
+
+    const VOID *idx_ptr = NULL;
+    UINT idx_limit = 0u;
+    UINT stride = dev->state.indices.stride;
+    if (dev->state.indices.is_um) {
+        idx_ptr = dev->state.indices.um_ptr;
+    } else if (dev->state.indices.ib) {
+        idx_ptr = dev->state.indices.ib->subs[0].sys_ptr;
+        idx_limit = dev->state.indices.ib->subs[0].byte_size;
+    }
+    if (!idx_ptr || (stride != 2u && stride != 4u))
+        return D3DDDIERR_INVALIDCALL;
+
+    INT64 base_bytes = (INT64)pData->BaseVertexIndex * (INT64)dev->state.streams[0].stride;
+    return umd_draw_common(dev, pData->PrimitiveType, pData->PrimitiveCount,
+                           base_bytes, TRUE, idx_ptr, stride, idx_limit,
+                           pData->StartIndex * stride, 0);
+}
+
+static HRESULT APIENTRY G7UmdDrawIndexedPrimitive2(HANDLE hDevice,
+                                                   CONST D3DDDIARG_DRAWINDEXEDPRIMITIVE2 *pData,
+                                                   UINT IndicesSize,
+                                                   CONST VOID *pIndexBuffer,
+                                                   CONST UINT *pFlagBuffer) {
+    (void)pFlagBuffer;
+    G7_DEVICE *dev = umd_get_device(hDevice);
+    if (!dev || !pData || !pIndexBuffer)
+        return E_INVALIDARG;
+    if (IndicesSize != 2u && IndicesSize != 4u)
+        return E_INVALIDARG;
+
+    return umd_draw_common(dev, pData->PrimitiveType, pData->PrimitiveCount,
+                           (INT64)pData->BaseVertexOffset, TRUE, pIndexBuffer,
+                           IndicesSize, 0u, pData->StartIndexOffset, 0);
+}
+
+/* ---- Event Queries ---- */
+
+static HRESULT APIENTRY G7UmdCreateQuery(HANDLE hDevice, D3DDDIARG_CREATEQUERY *pData) {
+    G7_DEVICE *dev = umd_get_device(hDevice);
+    if (!dev || !pData)
+        return E_INVALIDARG;
+    if (pData->QueryType != D3DDDIQUERYTYPE_EVENT)
+        return D3DDDIERR_NOTAVAILABLE;
+
+    G7_QUERY *q = (G7_QUERY *)umd_alloc(sizeof(*q));
+    if (!q)
+        return E_OUTOFMEMORY;
+    q->magic = G7_MAGIC_QUERY;
+    q->type = pData->QueryType;
+    q->signaled = FALSE;
+    q->next = dev->queries;
+    dev->queries = q;
+    pData->hQuery = (HANDLE)q;
+    return S_OK;
+}
+
+static HRESULT APIENTRY G7UmdDestroyQuery(HANDLE hDevice, CONST HANDLE hQuery) {
+    G7_DEVICE *dev = umd_get_device(hDevice);
+    if (!dev)
+        return E_INVALIDARG;
+    if (!hQuery)
+        return S_OK;
+
+    G7_QUERY **pp = &dev->queries;
+    while (*pp) {
+        if ((HANDLE)(*pp) == hQuery && (*pp)->magic == G7_MAGIC_QUERY) {
+            G7_QUERY *q = *pp;
+            *pp = q->next;
+            q->magic = 0u;
+            umd_free(q);
+            return S_OK;
+        }
+        pp = &(*pp)->next;
+    }
+    return D3DDDIERR_INVALIDHANDLE;
+}
+
+static HRESULT APIENTRY G7UmdIssueQuery(HANDLE hDevice, CONST D3DDDIARG_ISSUEQUERY *pData) {
+    G7_DEVICE *dev = umd_get_device(hDevice);
+    if (!dev || !pData)
+        return E_INVALIDARG;
+    G7_QUERY *q = umd_find_query(dev, pData->hQuery);
+    if (!q)
+        return D3DDDIERR_INVALIDHANDLE;
+    if (pData->Flags.End)
+        q->signaled = TRUE;
+    return S_OK;
+}
+
+static HRESULT APIENTRY G7UmdGetQueryData(HANDLE hDevice, CONST D3DDDIARG_GETQUERYDATA *pData) {
+    G7_DEVICE *dev = umd_get_device(hDevice);
+    if (!dev || !pData || !pData->pData)
+        return E_INVALIDARG;
+    G7_QUERY *q = umd_find_query(dev, pData->hQuery);
+    if (!q)
+        return D3DDDIERR_INVALIDHANDLE;
+    *(BOOL *)pData->pData = q->signaled ? TRUE : FALSE;
+    return S_OK;
+}
+
+/* ---- State Blocks ---- */
+
+static HRESULT APIENTRY G7UmdStateSet(HANDLE hDevice, D3DDDIARG_STATESET *pData) {
+    G7_DEVICE *dev = umd_get_device(hDevice);
+    if (!dev || !pData)
+        return E_INVALIDARG;
+
+    switch (pData->Operation) {
+    case G7_STATESET_BEGIN:
+    case G7_STATESET_CREATE: {
+        G7_STATEBLOCK *sb = (G7_STATEBLOCK *)umd_alloc(sizeof(*sb));
+        if (!sb)
+            return E_OUTOFMEMORY;
+        sb->magic = G7_MAGIC_STATEBLOCK;
+        sb->type = pData->StateBlockType;
+        sb->state = dev->state;
+        sb->next = dev->stateblocks;
+        dev->stateblocks = sb;
+        pData->hStateSet = (HANDLE)sb;
+        if (pData->Operation == G7_STATESET_BEGIN) {
+            dev->recording_sb = TRUE;
+            dev->active_sb = sb;
+        }
+        return S_OK;
+    }
+    case G7_STATESET_END:
+        dev->recording_sb = FALSE;
+        dev->active_sb = NULL;
+        return S_OK;
+    case G7_STATESET_CAPTURE: {
+        G7_STATEBLOCK *sb = umd_find_stateblock(dev, pData->hStateSet);
+        if (!sb)
+            return D3DDDIERR_INVALIDHANDLE;
+        sb->state = dev->state;
+        return S_OK;
+    }
+    case G7_STATESET_EXECUTE: {
+        G7_STATEBLOCK *sb = umd_find_stateblock(dev, pData->hStateSet);
+        if (!sb)
+            return D3DDDIERR_INVALIDHANDLE;
+        dev->state = sb->state;
+        return S_OK;
+    }
+    case G7_STATESET_DELETE: {
+        G7_STATEBLOCK **pp = &dev->stateblocks;
+        while (*pp) {
+            if ((HANDLE)(*pp) == pData->hStateSet && (*pp)->magic == G7_MAGIC_STATEBLOCK) {
+                G7_STATEBLOCK *sb = *pp;
+                *pp = sb->next;
+                if (dev->active_sb == sb) {
+                    dev->recording_sb = FALSE;
+                    dev->active_sb = NULL;
+                }
+                sb->magic = 0u;
+                umd_free(sb);
+                return S_OK;
+            }
+            pp = &(*pp)->next;
+        }
+        return D3DDDIERR_INVALIDHANDLE;
+    }
+    default:
+        return E_INVALIDARG;
+    }
+}

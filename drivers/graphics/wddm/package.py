@@ -71,7 +71,7 @@ def sign_media(out, work, panel):
     for name in FILES:
         cat.run_osslsigncode_verify("osslsigncode", out / name, pem, leaf)
         cat.run_osslsigncode_verify("osslsigncode", out / name, pem, leaf, signed)
-    for name in ("G7WDDM.EXE", "G7D3D.EXE", "G7GLASS.EXE", "G7GFX.EXE"):
+    for name in ("G7WDDM.EXE", "D3DCHECK.EXE", "G7D3D.EXE", "G7GLASS.EXE", "G7GFX.EXE"):
         shutil.copyfile(binaries / name, out / name)
 
 

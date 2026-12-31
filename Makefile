@@ -73,6 +73,14 @@ aero-x64: glass-x64
 
 # Keep the experimental Win7 KMD and its WDK dependency out of the NT6 bundle.
 .PHONY: wddm-x64
-wddm-x64: graphics-x64 aero-x64
+wddm-x64: graphics-x64 aero-x64 build/x64/D3DCHECK.EXE
 	$(MAKE) -C tools/wddmcheck CC="$(CC64)" all
 	$(MAKE) -C drivers/graphics/wddm all
+
+# Stream individual DDI bring-up results even if an experimental driver stalls.
+build/x64/D3DCHECK.EXE: drivers/graphics/wddm/d3dcheck.c
+	mkdir -p build/x64
+	$(CC64) $(FLAGS) -std=c99 -Wpedantic -Wshadow -fno-builtin -fno-stack-protector \
+	  -fno-tree-loop-distribute-patterns -DWINVER=0x0601 -D_WIN32_WINNT=0x0601 \
+	  -DWIN32_LEAN_AND_MEAN -Wl,--entry,entry,--dynamicbase,--nxcompat -s \
+	  -o $@ $< -lkernel32 -luser32 -lgdi32

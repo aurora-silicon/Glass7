@@ -49,7 +49,7 @@ def check(guest, bench=None, board=None, previous=None):
             "both the active KMT adapter and D3D probe must identify WDDM 1.1")
 
     def flag(name):
-        values = [x.split("=")[1] for x in lines if x.startswith(name + "=")]
+        values = [x.split("=", 1)[1] for x in lines if x.startswith(name + "=")]
         require(values in (["0"], ["1"]), f"incomplete {name} result")
         return values == ["1"]
 
@@ -61,6 +61,47 @@ def check(guest, bench=None, board=None, previous=None):
                   d3d9_hal=flag("d3d9_hal_ok"), d3d9ex=flag("d3d9ex_ok"),
                   glass_verified=glass[0].endswith("verified=1"),
                   guest_sha256=hashlib.sha256(raw).hexdigest())
+    # Older trial media reported just two summary flags. Keep those receipts
+    # readable, but require independent device, pixel and present evidence
+    # before allowing a Direct3D or Aero qualification.
+    if any(line.startswith("d3d9_system=") for line in lines):
+        def hr(name):
+            values = [x.split("=", 1)[1] for x in lines if x.startswith(name + "=")]
+            require(len(values) == 1 and re.fullmatch(r"0x[0-9A-F]{8}", values[0]),
+                    f"invalid {name}")
+            return values[0]
+
+        require(lines.index("probe_complete=1") < lines.index(glass[0]) <
+                lines.index("G7W11 end kmt_exit=0"), "expected glass test after rendering")
+        details = dict(system=flag("d3d9_system"), registered=flag("d3dkmt_umd_dx9"),
+                       valid_luid=flag("d3d9ex_luid_ok"), same_adapter=flag("d3d9ex_luid_match_kmt"),
+                       software_fallback=flag("d3d9_sw_fallback"),
+                       caps_hr=hr("d3d9_caps_hr"), composed=flag("dwm_composed"),
+                       aero=flag("aero_glass_ok"))
+        for prefix in ("d3d9", "d3d9ex"):
+            for vp in ("hw", "sw"):
+                key = f"{prefix}_dev_{vp}_hr"
+                details[key] = hr(key)
+            created = flag("d3d9_hal_dev_ok" if prefix == "d3d9" else "d3d9ex_dev_ok")
+            details[prefix + "_created"] = created and any(
+                details[f"{prefix}_dev_{vp}_hr"] == "0x00000000" for vp in ("hw", "sw"))
+        for prefix, expected_points in (("d3d9_ff", 5), ("d3d9_shader", 2), ("d3d9ex", 2)):
+            pixels = number(prefix + "_px_match")
+            require(pixels <= expected_points, f"invalid {prefix} pixel count")
+            path = dict(pixels=pixels, draw=hr(prefix + "_draw_hr"),
+                        readback=hr(prefix + "_readback_hr"), present=hr(prefix + "_present_hr"))
+            path["passed"] = (pixels == expected_points and
+                              path["draw"] == path["readback"] == path["present"] == "0x00000000")
+            details[prefix] = path
+        details["passed"] = (details["system"] and details["registered"] and
+                             details["caps_hr"] == "0x00000000" and details["valid_luid"] and
+                             details["d3d9_created"] and details["d3d9ex_created"] and
+                             details["same_adapter"] and result["d3d9_hal"] and result["d3d9ex"]
+                             and details["d3d9_ff"]["passed"] and details["d3d9ex"]["passed"])
+        result["direct3d"] = details
+        result["aero_verified"] = (details["passed"] and details["d3d9_shader"]["passed"]
+                                   and details["composed"] and details["aero"]
+                                   and result["glass_verified"])
     if bench:
         data = bench.read_bytes()
         result["scanout_pattern"] = b"[G7GPU] verified GDI pattern " + mode + b"\n" in data
@@ -88,11 +129,19 @@ if __name__ == "__main__":
     group.add_argument("--bench", type=Path, help="Aurora Metal bench log")
     group.add_argument("--board", type=Path, help="paired J516c RAM receipt including UART")
     parser.add_argument("--previous", type=Path, help="prior firmware record for freshness check")
+    parser.add_argument("--require-d3d", action="store_true",
+                        help="also require system D3D9 and 9Ex drawing on the WDDM adapter")
+    parser.add_argument("--require-aero", action="store_true",
+                        help="also require D3D, shader pixels, composition and visible glass")
     args = parser.parse_args()
     if bool(args.previous) != bool(args.board):
         parser.error("--board and --previous must be supplied together")
     try:
         result = check(args.guest, args.bench, args.board, args.previous)
+        if args.require_d3d or args.require_aero:
+            result["passed"] &= result.get("direct3d", {}).get("passed", False)
+        if args.require_aero:
+            result["passed"] &= result.get("aero_verified", False)
         print(json.dumps(result, indent=2))
         if not result["passed"]:
             raise SystemExit(1)

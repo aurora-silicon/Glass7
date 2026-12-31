@@ -25,7 +25,9 @@
 | Aero Glass | No composition | Composited windows and transparent frames |
 
 The G15C presenter on the J516c scales and converts a framebuffer. The
-standalone PCI device has no 3D command processor or WDDM user-mode driver.
+installed XDDM package has no WDDM user-mode driver. The separate
+[disposable WDDM trial](../../drivers/graphics/wddm/) adds an x64
+CPU renderer for the Windows D3D9 runtime on the same virtual PCI device.
 Do not install VMware drivers on that adapter. Replacing an application's
 D3D9 library cannot enable DWM. An application that insists on a hardware
 D3D11 device still cannot run here.

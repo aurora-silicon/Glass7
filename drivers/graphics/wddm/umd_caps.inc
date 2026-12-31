@@ -1,0 +1,269 @@
+/* Honest WDDM 1.1 D3D9 / D3D9Ex capability reporting for Glass7 UMD. */
+
+static const FORMATOP g7_umd_formats[2] = {
+    {
+        /* Display mode format: opaque 32-bit X8R8G8B8 only carries DISPLAYMODE + 3DACCELERATION. */
+        .Format = D3DDDIFMT_X8R8G8B8,
+        .Operations = FORMATOP_DISPLAYMODE |
+                      FORMATOP_3DACCELERATION |
+                      FORMATOP_SAME_FORMAT_RENDERTARGET |
+                      FORMATOP_OFFSCREEN_RENDERTARGET |
+                      FORMATOP_OFFSCREENPLAIN |
+                      FORMATOP_TEXTURE |
+                      FORMATOP_CONVERT_TO_ARGB |
+                      FORMATOP_MEMBEROFGROUP_ARGB,
+        .FlipMsTypes = 0u,
+        .BltMsTypes = 0u,
+        .PrivateFormatBitCount = 0u,
+    },
+    {
+        /* Alpha format: never set FORMATOP_DISPLAYMODE or FORMATOP_3DACCELERATION here. */
+        .Format = D3DDDIFMT_A8R8G8B8,
+        .Operations = FORMATOP_SAME_FORMAT_RENDERTARGET |
+                      FORMATOP_SAME_FORMAT_UP_TO_ALPHA_RENDERTARGET |
+                      FORMATOP_OFFSCREEN_RENDERTARGET |
+                      FORMATOP_OFFSCREENPLAIN |
+                      FORMATOP_TEXTURE |
+                      FORMATOP_CONVERT_TO_ARGB |
+                      FORMATOP_MEMBEROFGROUP_ARGB,
+        .FlipMsTypes = 0u,
+        .BltMsTypes = 0u,
+        .PrivateFormatBitCount = 0u,
+    },
+};
+
+static const D3DDDIQUERYTYPE g7_umd_queries[1] = {
+    D3DDDIQUERYTYPE_EVENT,
+};
+
+static void g7_umd_fill_d3d9_caps(D3DCAPS9 *c) {
+    umd_zero(c, sizeof(*c));
+
+    c->DeviceType = D3DDEVTYPE_HAL;
+    c->AdapterOrdinal = 0u;
+
+    /* No hardware overlays or scanline readback in current miniport. */
+    c->Caps = 0u;
+    /* Win7 requires DYNAMICTEXTURES for a DX9 driver. Lock/Unlock
+       maps the allocation synchronously, including dynamic color textures. */
+    c->Caps2 = D3DCAPS2_CANSHARERESOURCE | D3DCAPS2_DYNAMICTEXTURES;
+    c->Caps3 = D3DCAPS3_COPY_TO_VIDMEM | D3DCAPS3_COPY_TO_SYSTEMMEM;
+    c->PresentationIntervals = D3DPRESENT_INTERVAL_ONE | D3DPRESENT_INTERVAL_IMMEDIATE;
+    c->CursorCaps = 0u;
+
+    /* Software-rasterized D3D9 HAL path: SW vertex processing only (no HW T&L, no pure device). */
+    c->DevCaps = D3DDEVCAPS_EXECUTESYSTEMMEMORY |
+                 D3DDEVCAPS_TLVERTEXSYSTEMMEMORY |
+                 D3DDEVCAPS_TEXTURESYSTEMMEMORY |
+                 D3DDEVCAPS_TEXTUREVIDEOMEMORY |
+                 D3DDEVCAPS_DRAWPRIMTLVERTEX |
+                 D3DDEVCAPS_DRAWPRIMITIVES2 |
+                 D3DDEVCAPS_DRAWPRIMITIVES2EX |
+                 D3DDEVCAPS_HWRASTERIZATION |
+                 D3DDEVCAPS_CANRENDERAFTERFLIP;
+
+    c->PrimitiveMiscCaps = D3DPMISCCAPS_CULLNONE |
+                           D3DPMISCCAPS_CULLCW |
+                           D3DPMISCCAPS_CULLCCW |
+                           D3DPMISCCAPS_COLORWRITEENABLE |
+                           D3DPMISCCAPS_BLENDOP |
+                           D3DPMISCCAPS_PERSTAGECONSTANT;
+
+    c->RasterCaps = D3DPRASTERCAPS_SCISSORTEST;
+    c->ZCmpCaps = 0u;
+
+    c->SrcBlendCaps = D3DPBLENDCAPS_ZERO |
+                      D3DPBLENDCAPS_ONE |
+                      D3DPBLENDCAPS_SRCCOLOR |
+                      D3DPBLENDCAPS_INVSRCCOLOR |
+                      D3DPBLENDCAPS_SRCALPHA |
+                      D3DPBLENDCAPS_INVSRCALPHA |
+                      D3DPBLENDCAPS_DESTALPHA |
+                      D3DPBLENDCAPS_INVDESTALPHA |
+                      D3DPBLENDCAPS_DESTCOLOR |
+                      D3DPBLENDCAPS_INVDESTCOLOR;
+    c->DestBlendCaps = c->SrcBlendCaps;
+
+    c->AlphaCmpCaps = D3DPCMPCAPS_NEVER |
+                      D3DPCMPCAPS_LESS |
+                      D3DPCMPCAPS_EQUAL |
+                      D3DPCMPCAPS_LESSEQUAL |
+                      D3DPCMPCAPS_GREATER |
+                      D3DPCMPCAPS_NOTEQUAL |
+                      D3DPCMPCAPS_GREATEREQUAL |
+                      D3DPCMPCAPS_ALWAYS;
+
+    c->ShadeCaps = D3DPSHADECAPS_COLORGOURAUDRGB |
+                   D3DPSHADECAPS_ALPHAGOURAUDBLEND;
+
+    c->TextureCaps = D3DPTEXTURECAPS_ALPHA |
+                     D3DPTEXTURECAPS_TEXREPEATNOTSCALEDBYSIZE;
+    c->TextureFilterCaps = D3DPTFILTERCAPS_MINFPOINT |
+                           D3DPTFILTERCAPS_MAGFPOINT;
+    c->CubeTextureFilterCaps = 0u;
+    c->VolumeTextureFilterCaps = 0u;
+    c->TextureAddressCaps = D3DPTADDRESSCAPS_WRAP |
+                            D3DPTADDRESSCAPS_MIRROR |
+                            D3DPTADDRESSCAPS_CLAMP |
+                            D3DPTADDRESSCAPS_BORDER |
+                            D3DPTADDRESSCAPS_INDEPENDENTUV;
+    c->VolumeTextureAddressCaps = 0u;
+    c->LineCaps = D3DLINECAPS_TEXTURE |
+                  D3DLINECAPS_BLEND |
+                  D3DLINECAPS_ALPHACMP;
+
+    /* 2048x2048x4 = 16 MiB, matching G7CreateAllocation's 16 MiB surface limit. */
+    c->MaxTextureWidth = G7_KMD_MAX_TEX_DIM;
+    c->MaxTextureHeight = G7_KMD_MAX_TEX_DIM;
+    c->MaxVolumeExtent = 0u;
+    c->MaxTextureRepeat = 2048u;
+    c->MaxTextureAspectRatio = 0u;
+    c->MaxAnisotropy = 1u;
+    c->MaxVertexW = 1e10f;
+
+    c->GuardBandLeft = 0.0f;
+    c->GuardBandTop = 0.0f;
+    c->GuardBandRight = 0.0f;
+    c->GuardBandBottom = 0.0f;
+    c->ExtentsAdjust = 0.0f;
+    c->StencilCaps = 0u;
+
+    c->FVFCaps = 1u | D3DFVFCAPS_DONOTSTRIPELEMENTS;
+    c->TextureOpCaps = D3DTEXOPCAPS_DISABLE |
+                       D3DTEXOPCAPS_SELECTARG1 |
+                       D3DTEXOPCAPS_SELECTARG2 |
+                       D3DTEXOPCAPS_MODULATE |
+                       D3DTEXOPCAPS_MODULATE2X |
+                       D3DTEXOPCAPS_MODULATE4X |
+                       D3DTEXOPCAPS_ADD |
+                       D3DTEXOPCAPS_ADDSIGNED |
+                       D3DTEXOPCAPS_SUBTRACT;
+    c->MaxTextureBlendStages = 1u;
+    c->MaxSimultaneousTextures = 1u;
+
+    c->VertexProcessingCaps = 0u;
+    c->MaxActiveLights = 0u;
+    c->MaxUserClipPlanes = 0u;
+    c->MaxVertexBlendMatrices = 0u;
+    c->MaxVertexBlendMatrixIndex = 0u;
+    c->MaxPointSize = 1.0f;
+
+    c->MaxPrimitiveCount = 65535u;
+    c->MaxVertexIndex = 65535u;
+    c->MaxStreams = G7_MAX_STREAMS;
+    c->MaxStreamStride = 256u;
+
+    /* Honestly report no programmable shaders (VS 0.0 / PS 0.0) in increment 1. */
+    c->VertexShaderVersion = D3DVS_VERSION(0u, 0u);
+    c->MaxVertexShaderConst = 0u;
+    c->PixelShaderVersion = D3DPS_VERSION(0u, 0u);
+    c->PixelShader1xMaxValue = 0.0f;
+
+    c->DevCaps2 = D3DDEVCAPS2_STREAMOFFSET |
+                  D3DDEVCAPS2_VERTEXELEMENTSCANSHARESTREAMOFFSET |
+                  D3DDEVCAPS2_CAN_STRETCHRECT_FROM_TEXTURES;
+
+    c->MaxNpatchTessellationLevel = 0.0f;
+    c->MasterAdapterOrdinal = 0u;
+    c->AdapterOrdinalInGroup = 0u;
+    c->NumberOfAdaptersInGroup = 1u;
+    c->DeclTypes = 0u;
+    c->NumSimultaneousRTs = 1u;
+    c->StretchRectFilterCaps = D3DPTFILTERCAPS_MINFPOINT | D3DPTFILTERCAPS_MAGFPOINT;
+}
+
+static HRESULT APIENTRY G7UmdGetCaps(HANDLE hAdapter, CONST D3DDDIARG_GETCAPS *pData) {
+    if (!umd_get_adapter(hAdapter) || !pData)
+        return E_INVALIDARG;
+
+    switch (pData->Type) {
+    case D3DDDICAPS_DDRAW: {
+        if (!pData->pData || pData->DataSize < sizeof(DDRAW_CAPS))
+            return E_INVALIDARG;
+        DDRAW_CAPS *dc = (DDRAW_CAPS *)pData->pData;
+        umd_zero(dc, sizeof(*dc));
+        dc->Caps = DDRAW_CAPS_COLORKEY;
+        dc->Caps2 = DDRAW_CAPS2_FLIPINTERVAL | DDRAW_CAPS2_FLIPNOVSYNC;
+        dc->CKeyCaps = DDRAW_CKEYCAPS_SRCBLT;
+        dc->FxCaps = DDRAW_FXCAPS_BLTMIRRORLEFTRIGHT | DDRAW_FXCAPS_BLTMIRRORUPDOWN;
+        dc->MaxVideoPorts = 0u;
+        return S_OK;
+    }
+
+    case D3DDDICAPS_DDRAW_MODE_SPECIFIC: {
+        if (!pData->pData || pData->DataSize < sizeof(DDRAW_MODE_SPECIFIC_CAPS))
+            return E_INVALIDARG;
+        DDRAW_MODE_SPECIFIC_CAPS *mc = (DDRAW_MODE_SPECIFIC_CAPS *)pData->pData;
+        UINT head = mc->Head;
+        umd_zero(mc, sizeof(*mc));
+        mc->Head = head;
+        return S_OK;
+    }
+
+    case D3DDDICAPS_GETFORMATCOUNT: {
+        if (!pData->pData || pData->DataSize < sizeof(UINT))
+            return E_INVALIDARG;
+        *(UINT *)pData->pData = (UINT)(sizeof(g7_umd_formats) / sizeof(g7_umd_formats[0]));
+        return S_OK;
+    }
+
+    case D3DDDICAPS_GETFORMATDATA: {
+        if (!pData->pData || pData->DataSize < sizeof(g7_umd_formats))
+            return E_INVALIDARG;
+        umd_copy(pData->pData, g7_umd_formats, sizeof(g7_umd_formats));
+        return S_OK;
+    }
+
+    case D3DDDICAPS_GETMULTISAMPLEQUALITYLEVELS: {
+        if (!pData->pData || pData->DataSize < sizeof(DDIMULTISAMPLEQUALITYLEVELSDATA))
+            return E_INVALIDARG;
+        DDIMULTISAMPLEQUALITYLEVELSDATA *ms = (DDIMULTISAMPLEQUALITYLEVELSDATA *)pData->pData;
+        if (ms->MsType == D3DDDIMULTISAMPLE_NONE && umd_is_color32_format(ms->Format)) {
+            ms->QualityLevels = 1u;
+            return S_OK;
+        }
+        ms->QualityLevels = 0u;
+        return S_OK;
+    }
+
+    case D3DDDICAPS_GETD3DQUERYCOUNT: {
+        if (!pData->pData || pData->DataSize < sizeof(UINT))
+            return E_INVALIDARG;
+        *(UINT *)pData->pData = (UINT)(sizeof(g7_umd_queries) / sizeof(g7_umd_queries[0]));
+        return S_OK;
+    }
+
+    case D3DDDICAPS_GETD3DQUERYDATA: {
+        if (!pData->pData || pData->DataSize < sizeof(g7_umd_queries))
+            return E_INVALIDARG;
+        umd_copy(pData->pData, g7_umd_queries, sizeof(g7_umd_queries));
+        return S_OK;
+    }
+
+    case D3DDDICAPS_GETD3D9CAPS: {
+        if (!pData->pData || pData->DataSize < sizeof(D3DCAPS9))
+            return E_INVALIDARG;
+        g7_umd_fill_d3d9_caps((D3DCAPS9 *)pData->pData);
+        return S_OK;
+    }
+
+    case D3DDDICAPS_GETGAMMARAMPCAPS: {
+        if (!pData->pData || pData->DataSize < sizeof(DDIGAMMACAPS))
+            return E_INVALIDARG;
+        ((DDIGAMMACAPS *)pData->pData)->GammaCaps = 0u;
+        return S_OK;
+    }
+
+    case D3DDDICAPS_GETDECODEGUIDCOUNT:
+    case D3DDDICAPS_GETVIDEOPROCESSORDEVICEGUIDCOUNT:
+    case D3DDDICAPS_GETEXTENSIONGUIDCOUNT: {
+        if (!pData->pData || pData->DataSize < sizeof(UINT))
+            return E_INVALIDARG;
+        *(UINT *)pData->pData = 0u;
+        return S_OK;
+    }
+
+    default:
+        return D3DDDIERR_NOTAVAILABLE;
+    }
+}

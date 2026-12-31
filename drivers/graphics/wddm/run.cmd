@@ -22,6 +22,7 @@ set "rc=%errorlevel%"
 echo G7W11 install=%rc% >\\.\COM1
 if not "%rc%"=="0" if not "%rc%"=="3010" goto failed
 copy /y D:\G7WDDM.EXE . >nul || goto failed
+copy /y D:\D3DCHECK.EXE . >nul || goto failed
 copy /y D:\G7D3D.EXE . >nul || goto failed
 copy /y D:\G7GFX.EXE . >nul || goto failed
 copy /y D:\G7GLASS.EXE . >nul || goto failed
@@ -51,10 +52,11 @@ goto end
 echo G7W11 shell=1 >\\.\COM1
 G7GFX.EXE surface /hold:2200 >screen.txt 2>&1
 findstr /b /l "LIVE_ READBACK_ RESTORED= RESULT= REASON=" screen.txt >\\.\COM1
+D3DCHECK.EXE >\\.\COM1
+G7D3D.EXE --require-system-d3d9 --require-wddm >graphics.txt 2>&1
+findstr /b /l "wddm_ver= wddm_detected= d3dkmt_umd_dx9= d3d9_system= d3d9_caps_hr= d3d9_dev_ d3d9_hal_dev_ok= d3d9_ff_ d3d9_shader_ d3d9_hal_ok= d3d9ex_obj_hr= d3d9ex_luid_ok= d3d9ex_luid_match_kmt= d3d9ex_dev_ d3d9ex_draw_hr= d3d9ex_readback_hr= d3d9ex_px_match= d3d9ex_present_hr= d3d9ex_ok= d3d9_sw_fallback= dwm_composed= aero_glass_ok= probe_complete=" graphics.txt >\\.\COM1
 G7GLASS.EXE >glass.txt 2>&1
 findstr /b /l "G7GLASS" glass.txt >\\.\COM1
-G7D3D.EXE >graphics.txt 2>&1
-findstr /b /l "wddm_ver= wddm_detected= d3d9_hal_ok= d3d9ex_ok= probe_complete=" graphics.txt >\\.\COM1
 :end
 echo G7W11 end kmt_exit=%rc% >\\.\COM1
 shutdown.exe /r /t 4

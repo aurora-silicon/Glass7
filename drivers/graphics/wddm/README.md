@@ -11,8 +11,11 @@ default build uses 800×600. The optional J516c profile uses 1728×1117. It uses
 synchronous software paging, and a CPU blitter. The [GDI raster operations](RASTER_FAILURE_MODES.md)
 cover one-to-one blits, fills, color keys and alpha blending. The guest programs DISPI.
 With the G15C presentation profile, the Mac GPU converts and scales the
-resulting framebuffer. The Windows 3D entry point returns D3DERR_NOTAVAILABLE.
-There is no D3D9 HAL, D3D9Ex device, DWM composition or Aero Glass yet.
+resulting framebuffer. The x64 user-mode driver uses Windows software
+vertex processing, CPU rasterization, and WDDM presentation for windowed
+D3D9 and D3D9Ex. See the [driver interface](UMD_MINIPORT_INTERFACE.md)
+and [live diagnostics](D3DCHECK.md). A successful HAL device here is
+evidence of the Windows API path. DWM and GPU rendering need separate proof.
 The existing NT6 desktop bundle does not include this driver.
 
 ## Failure modes and acceptance criteria
@@ -28,6 +31,12 @@ The existing NT6 desktop bundle does not include this driver.
   report exactly 1105 and a clean guest exit. Neither the version nor the
   pixel probe proves that Windows submitted every RenderKm opcode. Keep
   the HAL, D3D9Ex and composition results separate.
+* A registered DLL or a successful device creation can still leave a
+  black window. Keep the device HRESULTs, fixed-function and shader
+  pixel counts, presentation results and adapter LUID match. Require
+  the system runtime and matching adapter for the D3D9Ex check. A
+  software rasterizer can pass these checks without using the Apple GPU.
+  Verify composition and changing transparent pixels after rendering.
 * On hardware check the RAM receipt, guest exit, power release, processor
   parking, and the before/after hashes of the immutable base, GPT, installed
   boot files, overlay map and live overlay blocks. A timed exit alone fails.
@@ -95,3 +104,10 @@ python3.12 -B drivers/graphics/wddm/receipt.py "$CSM_COM" --bench "$CSM_LOG" > "
 python3.12 -B drivers/graphics/wddm/receipt.py "$USB_COM" --board "$RAM_RECEIPT" \
     --previous "$PREVIOUS_RECEIPT" > "$LAB/board.json"
 ```
+
+The default receipt checks the display and GDI. Add `--require-d3d` to
+require both system Direct3D devices, a matching nonzero adapter LUID,
+five fixed-function and two 9Ex pixels, and successful presentation.
+`--require-aero` also requires both shader samples, composition and the
+changing background test. Legacy logs can pass only the display check.
+Keep `software_fallback` with the results when reporting performance.

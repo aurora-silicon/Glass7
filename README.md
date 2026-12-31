@@ -96,7 +96,8 @@ Build the guest checks with `make aero-x64`. Neither configuration changes
 the installed Glass7 display package.
 
 The separate [WDDM 1.1 trial](drivers/graphics/wddm/) runs a Glass7
-software display miniport on Aurora's virtual VGA adapter. It requires
+software display miniport and a CPU-based Direct3D 9/9Ex user-mode
+driver on Aurora's virtual VGA adapter. It requires
 the opt-in IRQ profile and a disposable Windows 7 SP1 x64 image. Use
 `make wddm-x64` with the WDK and SDK to build the package and probes.
 

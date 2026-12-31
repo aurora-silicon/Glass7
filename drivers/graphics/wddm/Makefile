@@ -51,7 +51,23 @@ $(OUT)/g7w11.sys: $(OUT)/$(OBJECT) $(OUT)/driver.res force
 	  /nodefaultlib /brepro /libpath:"$(LIB)" /out:"$@" $(filter-out force,$^) \
 	  displib.lib ntoskrnl.lib hal.lib BufferOverflowK.lib no_cfg_support.lib
 
-$(OUT)/g7umd.dll: umd.c Makefile | check-kit
-	$(CLANG) $(TARGET) -c "$<" -o "$(OUT)/umd.obj"
-	$(LINKER) /dll /machine:x64 /noentry /nodefaultlib /brepro /subsystem:windows,6.01 \
-	  /out:"$@" "$(OUT)/umd.obj"
+UM_LIB = $(WDK)/Lib/$(KIT_VERSION)/um/x64
+UFLAGS = $(TARGET) -funwind-tables \
+         -Wno-deprecated-declarations -Wno-pragma-pack -Wno-ignored-attributes \
+         -Wno-unknown-pragmas -Wno-nonportable-include-path -Wno-microsoft-anon-tag \
+         -Wno-microsoft-enum-value -D_AMD64_=1 -DWIN32_LEAN_AND_MEAN \
+         -DNTDDI_VERSION=0x06010000 -D_WIN32_WINNT=0x0601 -DWINVER=0x0601 \
+         -DDIRECT3D_VERSION=0x0900 \
+         -DD3D_UMD_INTERFACE_VERSION=D3D_UMD_INTERFACE_VERSION_WIN7 \
+         -isystem "$(WDK)/Include/$(KIT_VERSION)/um" \
+         -isystem "$(WDK)/Include/$(KIT_VERSION)/shared" \
+         -isystem "$(SHARED)/um" -isystem "$(SHARED)/shared" -isystem "$(KM)/crt"
+
+$(OUT)/g7umd.dll: umd.c umd_kmd.h umd_caps.inc umd_resource.inc umd_raster.inc Makefile | check-kit
+	@(test -f "$(WDK)/Include/$(KIT_VERSION)/um/d3dumddi.h" || test -f "$(SHARED)/um/d3dumddi.h") && \
+	  test -f "$(UM_LIB)/ntdllp.lib" || \
+	  { echo 'UMD build requires WDK d3dumddi.h and um/x64/ntdllp.lib.' >&2; exit 1; }
+	$(CLANG) $(UFLAGS) -c "$<" -o "$(OUT)/umd.obj"
+	$(LINKER) /dll /machine:x64 /entry:DllMain /nodefaultlib /noimplib /brepro \
+	  /subsystem:windows,6.01 /version:6.01 /libpath:"$(UM_LIB)" /out:"$@" \
+	  "$(OUT)/umd.obj" ntdllp.lib

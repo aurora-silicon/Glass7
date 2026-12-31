@@ -1565,7 +1565,7 @@ clear:
 
 static uint32_t detect_sw_renderer_ident(const D3DADAPTER_IDENTIFIER9 *id) {
     static const char *const sw_tokens[] = {
-        "swiftshader", "llvmpipe", "lavapipe", "softpipe",
+        "g7umd", "swiftshader", "llvmpipe", "lavapipe", "softpipe",
         "microsoft basic render", "warp", "gdi generic", "reference rasterizer"
     };
     size_t i;
@@ -2272,5 +2272,7 @@ static UINT g7d3d_run(void) {
 }
 
 void entry(void) {
+    /* A failing lab driver must not leave a modal crash report on a timed boot. */
+    SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
     ExitProcess(g7d3d_run());
 }
