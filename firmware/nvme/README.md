@@ -1,5 +1,8 @@
 # J516c read-only NVMe image
 
+For a local boot from Arch with saved Windows changes, see the
+[standalone profile](standalone.md). The following recipe remains read-only.
+
 This optional configuration boots a disposable 24 GiB Windows 7 x64 disk
 image from a dedicated 32 GiB GPT partition. Aura owns the controller.
 Glass7 sees one emulated IDE disk. Its writes use the normal RAM overlay

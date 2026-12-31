@@ -4,6 +4,7 @@ from hashlib import sha256
 import io
 import json
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -71,7 +72,6 @@ def compose(source, out, interpreter=False, *, smp=False, smp_jit=False, cpus=No
         raise ValueError("--cpus requires --smp-jit and a physical J516c worker count")
     verify(source, "nt5")
     out.mkdir(mode=0o700)
-    import shutil
     for name in ("AuroraCsmCpu.c", "AuroraCsmUefiHost.c", "AuroraCsmBios.c", "AuroraCsmMachine.h",
                  "AuroraCsmDevices.c"):
         shutil.copyfile(source / CSM / name, out / name)
@@ -149,7 +149,11 @@ if __name__ == "__main__":
                         help="use one physical J516c core per vCPU with --smp-jit")
     parser.add_argument("--hw-mmu", action=argparse.BooleanOptionalAction,
                         help="EL1 shadow paging (default with --smp-jit --cpus 16 only)")
+    parser.add_argument("--persistent", action="store_true",
+                        help="J516c standalone NVMe profile with a local power guard")
     args = parser.parse_args()
+    if args.persistent and not (args.smp_jit and args.cpus == 16 and args.hw_mmu is not False):
+        parser.error("--persistent requires --smp-jit --cpus 16 with hardware paging")
     output = args.out.resolve()
     if output.exists() or args.out.is_symlink() or output.is_relative_to(HERE.parent):
         parser.error("choose a new private directory outside the repository")
@@ -161,4 +165,10 @@ if __name__ == "__main__":
         export(args.mu.resolve(), source, "nt5")
     compose(source, output / "overlay", args.interpreter, smp=args.smp, smp_jit=args.smp_jit,
             cpus=args.cpus, hw_mmu=args.hw_mmu)
+    if args.persistent:
+        shutil.copyfile(source / CSM / "AuroraCsmStorage.c", output / "overlay/AuroraCsmStorage.c")
+        subprocess.run(["git", "apply", "--whitespace=nowarn", HERE / "nvme/mu-storage.patch"],
+                       cwd=output / "overlay", check=True)
+        subprocess.run(["git", "apply", "--whitespace=nowarn", HERE / "nvme/mu-persistent.patch"],
+                       cwd=output / "overlay", check=True)
     print(output / "overlay")

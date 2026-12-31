@@ -472,8 +472,8 @@ finished in 19.047 seconds. This covers vertical scrolling only.
 Both runs used TSO and hardware shadow paging. All 15 workers parked,
 the SMC closed, the fans returned to automatic control and Aura closed
 the controller with zero writes. Independent full readbacks of the
-24 GiB image before and after both tests matched. Guest writes remain
-volatile. Both tests returned to Arch. Standalone boot is untested.
+24 GiB image before and after both tests matched. Guest writes in this profile
+were volatile. Both tests returned to Arch.
 
 | Passing boot artifact | SHA-256 |
 | --- | --- |
@@ -481,6 +481,58 @@ volatile. Both tests returned to Arch. Standalone boot is untested.
 | Mu | `43cf7f4641de07c7a00816c70b40bd8d5b174793f5ecabf4de2f4bf69deb7062` |
 | G7INPUT.EXE | `7fc7105ef496955447e312987192482f10bfeb25c4cb815370a55d058689f8c7` |
 | Guest serial | `b2dd12f0b32f4fe0a6e57114392709eec56369bd1a0e5c210757a4d436d9d5bb` |
+
+### Windows 7 persistent standalone boots on J516c, 31 December 2026
+
+Two AC-powered starts used local Aura Stage 1, the paired monitor
+and Mu on the Arch ESP, and the 24 GiB offline Windows 7 Professional
+SP1 x64 image on the internal SSD. The monitor served the local trackpad
+firmware and IDE disk without a USB launcher. The first boot used a
+one-shot marker. The second used the installed `sudo glass7` command.
+Both retained the 16-core JIT, TSO, hardware shadow paging and 2 GiB
+guest RAM. Wireless and all five Mu ANS switches were off.
+
+| Measured in the timed builds | Write a Windows file | Read it after reboot |
+| --- | ---: | ---: |
+| Logon task started | 237–242 s | 130–135 s |
+| Windows shell reported | 272–278 s | 202–207 s |
+| 64 KiB monitor reads | 16,553 | 7,947 |
+| Reads from previously saved lines | 772 | 1,147 |
+| Published line writes | 6,276 | 4,151 |
+| Distinct mapped lines after restart | 1,190 | 1,360 |
+| Verified CPUs | 16 | 16 |
+| Highest sampled chip temperature | 76.9 °C | 74.8 °C |
+
+The lab task stored a new random value in a file on C: and requested a
+Windows restart. A second Windows session read the identical value.
+Each run verified 4,096 GDI pixels, live SMC data and a trackpad block,
+closed the disk, parked 15 workers and acknowledged SMC close. In Arch,
+the map generations advanced by the exact number of published writes.
+All active lines were independently read and checked. A full readback
+of the base, both GPT copies and the original Arch boot files matched
+their pre-test hashes. Arch remained the default. An earlier 240-second
+trial reached logon and timed out before the file test. The two completed
+runs used 600-second limits and exited at the guest's request.
+
+The readback build added timing counters. The monitor spent 1.810 s on
+reads and 34.207 s on writes over the entire session including shutdown.
+Mean write time was 8.24 ms and the longest took 174.20 ms. The two
+flushes per committed line preserve data-before-map ordering. Background
+workers shared one core's worth of time in 11 of 16 scheduler samples
+on the readback run. The boot CPU has a separate budget. These are
+whole-session measurements. The different disk contents and fan states
+prevent a controlled speed comparison between the two runs.
+
+Reproduce with the [two-boot procedure](../firmware/nvme/standalone.md#check-two-real-boots).
+The builds used public Aura `04149b730ff4ec393541b5bcbbbebb3ef9db1e79`
+with fan change `86311c2ad283be4c8fbbfc6dd58638fb79a2551f` and the
+standalone patches, and Mu `f7f88f02b73211e4451894990981be99b3d84dab`.
+
+| Private artifact | SHA-256 |
+| --- | --- |
+| Paired Mu | `80e808d69180772ffffb1f5ef2110f7716253f4bb39eb0fd4ec0056158a35a35` |
+| First receipt | `e1ade794f19dc18c1bbfa6aa1a121f22935a06d9143da6b0651ffc73df02de06` |
+| Readback receipt | `0071ba36fc2a05a184d0e1fbd41c8580a851056e0d7e7e0cd41bcf75397496d1` |
 
 ### Offline AGX checks
 

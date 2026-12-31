@@ -44,9 +44,10 @@ by default. Use `--no-hw-mmu` for a software control. A firmware timer
 issue affected serial exit and cooling delays in the initial hardware MMU
 runs, so those timings cannot establish the speedup from shadow paging.
 
-The experimental [J516c NVMe configuration](firmware/nvme/) reads a
-Windows 7 image from an isolated partition through Aura. Guest changes
-remain in RAM. Boot still requires the USB launch host.
+The [standalone J516c profile](firmware/nvme/standalone.md) starts
+Glass7 once from Arch and keeps guest changes on the Mac's SSD. The original
+[read-only NVMe profile](firmware/nvme/) still uses the USB launcher and
+discards changes on exit.
 
 With the [paired Aura and Mu input changes](docs/j516c.md#built-in-keyboard-and-trackpad),
 the J516c's built-in keyboard and trackpad passed a

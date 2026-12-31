@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT
- * Private J516c build. The guest only names a fixed read-only image.
- * No sector numbers, DMA targets or write requests come from Windows.
+ * Private J516c builds. The guest names one fixed virtual disk.
+ * No physical sector numbers or DMA targets come from Windows.
  */
 #include "nvme.h"
 #include "string.h"
@@ -15,7 +15,7 @@ _Static_assert(G7_LAST <= G7_END && G7_END < G7_BACKUP && G7_START > 5 &&
 
 static u8 *g7_scratch;
 static bool g7_owned, g7_ready, g7_opened, g7_failed;
-static u64 g7_reads, g7_high;
+static u64 g7_reads;
 
 static bool g7_verify(u64 sector, u32 blocks, const u8 *expected)
 {
@@ -26,6 +26,10 @@ static bool g7_verify(u64 sector, u32 blocks, const u8 *expected)
     return memcmp(expected, digest, 32) == 0;
 }
 
+#ifdef G7_STANDALONE
+#include "hv_g7_local.inc"
+#else
+static u64 g7_high;
 void hv_g7_prepare(void)
 {
     if (!xfer_device || !hv_csm_power_available() || nvme_session_live() ||
@@ -110,3 +114,4 @@ fail:
         printf("G7NVME: refused request cmd=%u len=%u\n", cmd, dev->len);
     g7_failed = true;
 }
+#endif

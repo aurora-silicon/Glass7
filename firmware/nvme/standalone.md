@@ -1,0 +1,155 @@
+# J516c standalone Glass7
+
+The Mac starts Arch normally. From Arch, connect the charger, save open work
+and run `sudo glass7 --check` to check the installation. Run `sudo glass7` to
+restart into Windows once. The next restart returns to Arch. No second Mac,
+USB disk, proxy, Wi-Fi profile or network connection is required. The local
+guard requires AC, valid sensors and battery reserve during the session.
+Keep power connected. Use Windows Shut down or Restart so NTFS can flush.
+A guard stop or forced reset can still lose work held in Windows caches.
+
+## Storage and recovery
+
+The monitor owns the controller. Windows sees a 24 GiB virtual IDE disk.
+The paired Mu profile refuses the ordinary USB channel. It requests 64 KiB
+lines of the single image, checks completion and keeps a clean read cache.
+A failed disk operation stops the session. IDE reports transfer errors to
+Windows. The base image uses the [same binding](README.md) as the read-only
+profile. No partition resize, Windows ESP change or Apple boot object
+replacement is part of a launch.
+
+| Offset from the start of the 32 GiB Glass7 partition | Contents |
+| --- | --- |
+| 0 | Original seal |
+| 1 MiB | Original 24 GiB image |
+| 24 GiB + 1 MiB | Reserved for private trial diagnostics |
+| 24 GiB + 2 MiB | Two 4 MiB map banks |
+| 24 GiB + 10 MiB | 130,912 data slots, each 64 KiB |
+
+Each map page covers 384 consecutive image lines. A slot number of zero
+selects the base. Each overwrite allocates a fresh slot, writes the complete
+line and flushes it. Only then does the monitor publish and flush the next
+generation of that page in the other bank. It releases the old slot after
+the second flush. Acknowledgement is per line. This does not make a
+multi-line write atomic. Startup picks the newest valid copy of each page,
+checking its seal, index and SHA-256. Duplicate and out-of-range slots stop
+the mount. Data lines carry a 32-bit checksum for incidental corruption.
+
+One slot is held back for relocation. At most 130,911 distinct lines can be
+modified, just under 8 GiB. This limit is independent of free space in NTFS.
+Run `sudo glass7 --check` from Arch to see the remaining capacity for new
+blocks. Deleting files in Windows does not give back overlay slots. Use this for
+bring-up. Keep independent backups of anything you need. For recovery,
+preserve the entire partition including both banks and data slots.
+Regenerating the maps loses the saved changes. The original read-only
+profile shows the unmodified base only.
+
+## Build outside the repositories
+
+Use the pinned, private [Mu export](../../docs/j516c.md) and a fresh build
+tree. Apply only the following standalone overlay to the CSM application.
+Keep all five ANS options and wireless off. Only the monitor accesses NVMe.
+Use the release and power options from the hardware record. All paths in
+these commands are absolute except sources under the Glass7 root.
+
+~~~sh
+python3.12 -B firmware/prepare.py --source "$MU_EXPORT" --out "$LAB/standalone" \
+  --persistent --smp-jit --cpus 16
+cp -R "$MU_EXPORT/Silicon/." "$MU_BUILD/Silicon/"
+cp -R "$LAB/standalone/overlay/." "$MU_BUILD/Silicon/Apple/AppleSiliconPkg/Application/AuroraCsm/"
+(cd "$MU_BUILD" && Tools/mu-build j516c --with csm --without storage --without wireless)
+python3.12 -B firmware/nvme/pair.py --manifest "$MANIFEST" --source "$MU_EXPORT" \
+  --build-tree "$MU_BUILD" --trackpad "$TRACKPAD" --out "$LAB/g7_payload.h"
+~~~
+
+Start with a private export of the public Aura version and the power,
+SError and trackpad changes from the [NVMe recipe](README.md). Apply both
+disk patches in order. Keep the generated headers private. One contains
+the actual trackpad firmware. The other binds the original image to this
+machine's partition layout.
+
+~~~sh
+git -C "$AURA" apply "$PWD/firmware/nvme/aura-nvme.patch"
+git -C "$AURA" apply "$PWD/firmware/nvme/aura-standalone.patch"
+cp firmware/nvme/hv_g7_*.inc "$LAB/binding/g7_private.h" "$LAB/g7_payload.h" "$AURA/src/hv/windows/"
+(cd "$AURA" && gmake WINDOWS=1 RELEASE=1 CSM_SMC=1 CSM_BOOST=1 ESP_STAGE2=1 CHAINLOADING=1 build/aura.bin)
+cp "$AURA/build/aura.bin" "$LAB/aura.bin"
+printf 'winmu=%s;Glass7/mu.fd\n' "$ARCH_ESP_PARTUUID" >>"$LAB/aura.bin"
+~~~
+
+For a fresh, verified slice only, `overlay.py --seal "$LAB/binding/seal.bin" --out "$LAB/map.bin"`
+creates an empty 8 MiB map file. Provision it once at the map offset after
+confirming the tail is unused. The tool never writes a device. Never apply
+an empty map to an already used overlay.
+
+## Arch integration
+
+This launcher targets the tested Arch ESP on partition 6, the Glass7 slice
+on partition 14 and an installed Aura Stage 1 supporting `aura-try`. Keep
+the existing Arch loader intact. The two new files on that ESP are
+`Glass7/aura.bin` and `Glass7/mu.fd`. Use the exact FD from the paired
+manifest. Install the provided `glass7` command under /usr/local/bin as
+root. Its root-owned checks are the SHA-256 manifest for those two relative
+paths in /etc/glass7.sha256 and the hex SHA-256 of the concatenated
+11-sector GPT snapshot and 4096-byte seal in /etc/glass7.binding. Verify
+those against the private records before enabling a launch. The command
+refuses a pending trial, unexpected ESP, changed binding or other default.
+
+For a bounded qualification build add `--trial-capture` to the pairing tool
+and append a `wintrial=600` line before the winmu line. This records a
+summary and the last 64 KiB of guest serial output privately in the reserved
+area on exit. A timed trial can interrupt NTFS. Use disposable data.
+Regular sessions omit both options. The menu in Apple's startup picker is
+unchanged.
+
+## Check two real boots
+
+Use the offline Windows 7 SP1 x64 desktop image and its existing lab startup
+task. On a *new disposable copy*, have the task run the CPU and shell checks
+from the [desktop lab](../../docs/j516c.md#processor-and-display-checks).
+In the same working directory, after those checks, use the following
+sequence. Supply the lab's existing COM1 output routine. Confirm that
+neither marker is already present. Keep the receipt and serial text private.
+
+~~~bat
+if exist G7DONE.OK exit /b 0
+if exist G7FIRST.TXT goto second
+set "value=%RANDOM%-%RANDOM%-%RANDOM%-%RANDOM%"
+>G7FIRST.TXT echo %value%
+if errorlevel 1 exit /b 69
+call :com1 "[G7LOCAL] wrote=%value%"
+goto finish
+:second
+set "value="
+set /p "value="<G7FIRST.TXT
+if not defined value exit /b 70
+call :com1 "[G7LOCAL] restored=%value%"
+>G7DONE.OK echo Completed
+:finish
+G7CTL.EXE stop
+call :com1 "[G7LOCAL] returning"
+shutdown.exe /r /t 2
+~~~
+
+Run `sudo glass7` twice from Arch with a timed pair. After **each** Windows
+restart, confirm the marker was spent, the default is unchanged, manual fan
+control was released and Arch started on all 16 CPUs. Save the receipt
+before the next trial overwrites it. Run this from a private directory on
+the bound J516c, changing the output name on the second read.
+
+~~~sh
+umask 077
+sudo dd if=/dev/nvme0n1p14 bs=64K skip=393232 count=2 iflag=direct status=none > boot1.bin
+sha256sum boot1.bin
+~~~
+
+The first 4 KiB contain the summary. Require `final=1 failed=0 opened=0
+mtp=1`, nonzero reads, writes and overlay hits, and the same mapped line
+count at the end of boot one and start of boot two. For instrumented pairs,
+`read_us` and `write_us` sum time inside the monitor's block handler,
+including both flushes on a write. The last 64 KiB contain the guest log.
+Require the exact same nonempty value after `wrote=` and `restored=`,
+the Windows shell on build 7601, verified work on all 16 cores, SMC
+acknowledgement and all 15 workers parked. Compare independent full hashes
+of the base image, the GPT snapshot and original EFI boot files before
+and after the test. Keep only the regular pair installed for daily use.
