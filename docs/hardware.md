@@ -484,7 +484,7 @@ were volatile. Both tests returned to Arch.
 
 ### Windows 7 persistent standalone boots on J516c, 31 December 2026
 
-Two AC-powered starts used local Aura Stage 1, the paired monitor
+Glass7 `2209482` ran two AC-powered boots using local Aura Stage 1, the paired monitor
 and Mu on the Arch ESP, and the 24 GiB offline Windows 7 Professional
 SP1 x64 image on the internal SSD. The monitor served the local trackpad
 firmware and IDE disk without a USB launcher. The first boot used a
@@ -533,6 +533,26 @@ standalone patches, and Mu `f7f88f02b73211e4451894990981be99b3d84dab`.
 | Paired Mu | `80e808d69180772ffffb1f5ef2110f7716253f4bb39eb0fd4ec0056158a35a35` |
 | First receipt | `e1ade794f19dc18c1bbfa6aa1a121f22935a06d9143da6b0651ffc73df02de06` |
 | Readback receipt | `0071ba36fc2a05a184d0e1fbd41c8580a851056e0d7e7e0cd41bcf75397496d1` |
+
+### Direct panel output on standalone Glass7
+
+The original standalone display path converted a second copy of the
+image in Aura. At 250 ticks/s and 64 lines per tick, the periodic path
+alone sweeps the 2,234-line panel about 7.2 times/s. This calculation
+excludes idle conversion and does not measure frame rate. The paired
+Mu CSM can pack the native 30-bit pixels directly as it draws changed
+rows. The [standalone build](../firmware/nvme/standalone.md) now uses
+this path, without changing CPU shadow paging, cooling or write ordering.
+
+A separate timed boot on the same board used direct output and the same
+Mu. For automatic restart it used the original test disk with a temporary
+RAM overlay. Windows 7 SP1 x64 reported the shell between 180 and 185 s
+and verified work on 16 CPUs, 4,096 off-screen GDI pixels, live SMC and
+the trackpad record. The two saved map banks and all 1,360 active SSD
+lines were unchanged on return. Receipt SHA-256
+`ac10b46697d9848ce80c6efb5d15e7da199900ecc3ceb45d0716071233f83c01`.
+The storage and display changed together. This boot does not establish
+an isolated speedup or verify the image seen on the panel.
 
 ### Offline AGX checks
 

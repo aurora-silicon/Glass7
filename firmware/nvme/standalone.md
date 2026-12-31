@@ -63,19 +63,26 @@ python3.12 -B firmware/nvme/pair.py --manifest "$MANIFEST" --source "$MU_EXPORT"
 ~~~
 
 Start with a private export of the public Aura version and the power,
-SError and trackpad changes from the [NVMe recipe](README.md). Apply both
-disk patches in order. Keep the generated headers private. One contains
+SError and trackpad changes from the [NVMe recipe](README.md). Apply the
+patches below in order. Keep the generated headers private. One contains
 the actual trackpad firmware. The other binds the original image to this
 machine's partition layout.
 
 ~~~sh
 git -C "$AURA" apply "$PWD/firmware/nvme/aura-nvme.patch"
 git -C "$AURA" apply "$PWD/firmware/nvme/aura-standalone.patch"
+git -C "$AURA" apply "$PWD/firmware/nvme/aura-native-display.patch"
 cp firmware/nvme/hv_g7_*.inc "$LAB/binding/g7_private.h" "$LAB/g7_payload.h" "$AURA/src/hv/windows/"
 (cd "$AURA" && gmake WINDOWS=1 RELEASE=1 CSM_SMC=1 CSM_BOOST=1 ESP_STAGE2=1 CHAINLOADING=1 build/aura.bin)
 cp "$AURA/build/aura.bin" "$LAB/aura.bin"
 printf 'winmu=%s;Glass7/mu.fd\n' "$ARCH_ESP_PARTUUID" >>"$LAB/aura.bin"
 ~~~
+
+The last patch selects the direct panel path. The paired CSM supports
+both the native 30-bit GOP pixel mask and 32-bit BGRA. It converts changed
+rows itself. Omit the last patch to reproduce the earlier shadow display
+used by the [two persistent boot tests](../../docs/hardware.md#windows-7-persistent-standalone-boots-on-j516c-31-december-2026).
+This display choice is independent of CPU shadow paging.
 
 For a fresh, verified slice only, `overlay.py --seal "$LAB/binding/seal.bin" --out "$LAB/map.bin"`
 creates an empty 8 MiB map file. Provision it once at the map offset after
