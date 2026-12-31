@@ -97,7 +97,57 @@ def exercise(fd, cpus):
     return results
 
 
-def run(image, bench, cpus, out):
+def read_display(link, out, cpus):
+    """Require a live XDDM desktop, the requested modes and a clean guest exit."""
+    wire = bytearray()
+    deadline = time.monotonic() + 480
+    with (out / "private.com").open("xb") as serial:
+        while b"GLASS7_RUN_END RC=0" not in wire:
+            if len(wire) > 32768 or time.monotonic() >= deadline:
+                raise RuntimeError("missing display qualification result")
+            link.settimeout(max(1, deadline - time.monotonic()))
+            chunk = link.recv(1024)
+            if not chunk:
+                raise RuntimeError("guest disconnected before completing display qualification")
+            serial.write(chunk)
+            serial.flush()
+            wire.extend(chunk)
+            if b"[G7VBE] result=FAIL" in wire:
+                raise RuntimeError("guest failed display qualification")
+    return display_result(wire, cpus)
+
+
+def display_result(wire, cpus):
+    """Apply the same guest checks to a socket or the supervised USB serial log."""
+    text = wire.decode("ascii", "replace").replace("\r", "")
+    if "[G7VBE] result=FAIL" in text or "GLASS7_RUN_END RC=0" not in text:
+        raise ValueError("display qualification failed or did not finish")
+    header, *probes = text.split("[G7VBE] max_width=")
+    targets = [[1280, 800], [1728, 1117], [1920, 1080]]
+    required = {"[G7VBE] stage=verify", "OS_EDITION=WIN7_X64", "OS_BUILD=7601", "OS_SP_MAJOR=1",
+                f"[G7VBE] cpus={cpus}", "CDS_TEST_STATUS=DISP_CHANGE_SUCCESSFUL",
+                "OS_NATIVE_ARCH=AMD64", "SAFE_MODE=0", "PCI_1234_1111_SERVICE=G7VBE",
+                "INSTALLED_DISPLAY_DRIVERS=G7DISP", "DISPLAY_DRIVER_CLASS=GLASS7_VBE_XDDM"}
+    if not required.issubset(header.splitlines()) or len(probes) != len(targets) or \
+            not re.search(r"STATE\s*:\s*4\s+RUNNING", header) or "[G7VBE] result=PASS" not in probes[-1]:
+        raise ValueError("wrong display stack or incomplete mode tests")
+    modes = []
+    for probe in probes:
+        fields = dict(line.split("=", 1) for line in probe.splitlines() if "=" in line)
+        expected = dict(LIVE_BPP="32", READBACK_POINTS_PASSED="5", READBACK_POINTS_TOTAL="5",
+                        READBACK_OVERLAP_MOVES="4",
+                        RESTORED="YES", PERSISTED="NO", REGISTRY_UNCHANGED="YES", RESULT="PASS")
+        if not expected.items() <= fields.items():
+            raise ValueError("failed GDI readback or restore")
+        modes.append([int(fields["LIVE_W"]), int(fields["LIVE_H"])])
+    if modes != targets:
+        raise ValueError(f"wrong live modes {modes}, expected {targets}")
+    return dict(driver="GLASS7_VBE_XDDM", modes=modes, bpp=32, gdi_points_per_mode=5,
+                overlapping_copies_per_mode=4, dry_runs=header.count("CDS_TEST_STATUS="),
+                restored=True)
+
+
+def run(image, bench, cpus, out, vbe=False):
     image = image.absolute()
     if image.is_symlink() or not image.is_file() or image.stat().st_mode & 0o222:
         raise ValueError("use a read-only disposable raw image")
@@ -123,17 +173,23 @@ def run(image, bench, cpus, out):
                                 env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=log)
         guest.close()
         try:
-            evidence["transactions"] = exercise(link.fileno(), cpus)
-            link.settimeout(60)
-            tail = bytearray()
-            while len(tail) < 2048 and b"[G7CON] END rc=0" not in tail:
-                chunk = link.recv(512)
-                if not chunk:
-                    break
-                tail.extend(chunk)
-            if b"[G7CON] END rc=0" not in tail:
-                raise RuntimeError("no clean guest close marker")
-            if proc.wait(timeout=130):
+            if vbe:
+                evidence["display"] = read_display(link, out, cpus)
+            else:
+                evidence["transactions"] = exercise(link.fileno(), cpus)
+                link.settimeout(60)
+                tail = bytearray()
+                while len(tail) < 2048 and b"[G7CON] END rc=0" not in tail:
+                    chunk = link.recv(512)
+                    if not chunk:
+                        break
+                    tail.extend(chunk)
+                if b"[G7CON] END rc=0" not in tail:
+                    raise RuntimeError("no clean guest close marker")
+            # The 16-way translated guest can spend over two minutes
+            # stopping services after a successful display probe. The
+            # bench's own 630-second limit still rejects a stalled guest.
+            if proc.wait(timeout=240 if vbe and bench and cpus == 16 else 130):
                 raise RuntimeError("emulator failure")
         finally:
             if proc.poll() is None:
@@ -141,6 +197,11 @@ def run(image, bench, cpus, out):
                 proc.wait()
     if bench:
         data = (out / "private.log").read_bytes()
+        if vbe:
+            for w, h in evidence["display"]["modes"]:
+                if f"[G7GPU] verified GDI pattern {w}x{h}\n".encode() not in data:
+                    raise ValueError(f"missing independent verification of {w}x{h} scanout")
+            evidence["display"]["metal_pattern_verified"] = True
         matches = re.findall(rb"\[G7GPU\] (frames=\d+ partial=\d+ skipped=\d+ verified=\d+ pixels=\d+ gpu_ns=\d+)", data)
         if not matches:
             raise ValueError("missing GPU readback")
@@ -150,7 +211,9 @@ def run(image, bench, cpus, out):
             raise ValueError("incomplete GPU presentation coverage")
     if digest(image) != evidence["image_sha256"]:
         raise ValueError("changed disk image")
-    evidence.update(serial_recovery=True, clean_exit=True, image_unchanged=True)
+    evidence.update(clean_exit=True, image_unchanged=True, cpus=cpus)
+    if not vbe:
+        evidence["serial_recovery"] = True
     (out / "receipt.json").write_text(json.dumps(evidence, indent=2) + "\n")
 
 
@@ -161,5 +224,6 @@ if __name__ == "__main__":
     p.add_argument("--bench", type=Path, help="build_host.py executable, omit for QEMU")
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--cpus", type=int, choices=(2, 16), required=True)
+    p.add_argument("--vbe", action="store_true", help="check a post-install G7VBE lab disk instead of the console")
     args = p.parse_args()
-    run(args.image, args.bench, args.cpus, args.out)
+    run(args.image, args.bench, args.cpus, args.out, args.vbe)

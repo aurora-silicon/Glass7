@@ -66,8 +66,15 @@ verified 4,096 pixels in memory.
 The [offline AGX test](firmware/agx/) ran on the M3 Max before guest
 startup. Two color passes and three depth passes matched the expected
 128×128 images. The GPU powered down before the disk test started.
-Windows still uses its inbox display driver. Direct3D and OpenGL in
-Windows cannot submit work through this test.
+Windows used its inbox display driver in that test. Direct3D and OpenGL
+in Windows cannot submit work through it.
+
+The [Windows 7 display driver](drivers/graphics/vbe/qualification.md)
+pairs a VideoPort miniport with a GDI display DLL. Build the opt-in
+package with `make vbe-x64` and test it on a disposable x64 SP1 desktop.
+It uses the virtual VGA adapter and CPU drawing. Display mode changes and
+the host's Metal output can be checked independently of the AGX trial.
+The normal desktop bundle keeps the inbox driver.
 
 The separate [Windows 7 desktop trial](firmware/agx/present/) runs
 G15C compute while the 16-CPU guest is live. Firmware snapshots the

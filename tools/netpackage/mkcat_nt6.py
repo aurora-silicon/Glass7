@@ -697,6 +697,50 @@ def write_makecat_cdf(cdf_path: Path, cat_name: str, cat_version: int, hwids_low
     cdf_path.write_bytes(("\r\n".join(lines)).encode("ascii"))
 
 
+def encode_catalog(members: list[bytes], list_id: bytes, effective_utc: str,
+                   member_alg_oid: str, hwids_lower: list[str], inf_name: str,
+                   os_names: str, os_attr: str) -> bytes:
+    """Encode a driver package CTL with pre-encoded flat and PE members."""
+    def cat_ext(name: str, val: str) -> bytes:
+        return der_seq(der_oid(OID_CAT_NAMEVALUE), der_octet(der_cat_name_value(name, val)))
+
+    ext_items = [
+        cat_ext("OS", os_names),
+        cat_ext("OSAttr", os_attr),
+    ]
+    for idx, hwid in enumerate(hwids_lower, start=1):
+        ext_items.append(cat_ext(f"HWID{idx}", hwid))
+    ext_items.append(cat_ext("DRIVERS", inf_name))
+
+    # Win7 can enumerate an unsorted catalog but fail to find a member by
+    # hash (SetupAPI 0xE000024B). Sort by subjectIdentifier, not the length
+    # or the attributes of its enclosing DER sequence.
+    def subject_id(member: bytes) -> bytes:
+        _, body, _ = parse_tlv(member)
+        tag, identifier, _ = parse_tlv(body)
+        require(tag == 0x04, "catalog member has no subject identifier")
+        return identifier
+
+    ctl = der_seq(
+        der_seq(der_oid(OID_CATALOG_LIST)),
+        der_octet(list_id),
+        der_utctime(effective_utc),
+        der_alg_id(member_alg_oid),
+        der_seq(*sorted(members, key=subject_id)),
+        der_ctx(0, der_seq(*ext_items)),
+    )
+
+    return der_seq(
+        der_oid(OID_PKCS7_SIGNED_DATA),
+        der_ctx(0, der_seq(
+            der_int(1),
+            der_set_of(),
+            der_seq(der_oid(OID_MS_CTL), der_ctx(0, ctl)),
+            der_set_of(),
+        )),
+    )
+
+
 def generate_unsigned_cat(
     package_dir: Path,
     out_cat: Path,
@@ -733,17 +777,6 @@ def generate_unsigned_cat(
         cat_version=cat_version,
     )
 
-    def cat_ext(name: str, val: str) -> bytes:
-        return der_seq(der_oid(OID_CAT_NAMEVALUE), der_octet(der_cat_name_value(name, val)))
-
-    ext_items = [
-        cat_ext("OS", NT6_X64_OS_STR),
-        cat_ext("OSAttr", NT6_X64_OSATTR),
-    ]
-    for idx, hwid in enumerate(inf_info["hwids_lower"], start=1):
-        ext_items.append(cat_ext(f"HWID{idx}", hwid))
-    ext_items.append(cat_ext("DRIVERS", "g7net.inf"))
-
     if effective_utc is None:
         effective_utc = datetime.now(timezone.utc).strftime("%y%m%d%H%M%SZ")
     require(bool(re.fullmatch(r"\d{12}Z", effective_utc)), f"invalid UTCTime: {effective_utc}")
@@ -752,25 +785,10 @@ def generate_unsigned_cat(
         b"Glass7-NT6-x64-CAT\x00" + bytes([cat_version]) + sys_digest + inf_digest
     ).digest()[:16]
 
-    ctl = der_seq(
-        der_seq(der_oid(OID_CATALOG_LIST)),
-        der_octet(list_id),
-        der_utctime(effective_utc),
-        der_alg_id(member_alg_oid),
-        der_seq(m_sys, m_inf),
-        der_ctx(0, der_seq(*ext_items)),
+    unsigned_pkcs7 = encode_catalog(
+        [m_sys, m_inf], list_id, effective_utc, member_alg_oid, inf_info["hwids_lower"],
+        "g7net.inf", NT6_X64_OS_STR, NT6_X64_OSATTR,
     )
-
-    unsigned_pkcs7 = der_seq(
-        der_oid(OID_PKCS7_SIGNED_DATA),
-        der_ctx(0, der_seq(
-            der_int(1),
-            der_set_of(),
-            der_seq(der_oid(OID_MS_CTL), der_ctx(0, ctl)),
-            der_set_of(),
-        )),
-    )
-
     out_cat.parent.mkdir(parents=True, exist_ok=True)
     out_cat.write_bytes(unsigned_pkcs7)
 

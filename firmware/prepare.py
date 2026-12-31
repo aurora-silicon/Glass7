@@ -73,7 +73,7 @@ def compose(source, out, interpreter=False, *, smp=False, smp_jit=False, cpus=No
     verify(source, "nt5")
     out.mkdir(mode=0o700)
     for name in ("AuroraCsmCpu.c", "AuroraCsmUefiHost.c", "AuroraCsmBios.c", "AuroraCsmMachine.h",
-                 "AuroraCsmDevices.c"):
+                 "AuroraCsmDevices.c", "AuroraCsmMmu.c"):
         shutil.copyfile(source / CSM / name, out / name)
     tools = source / TOOLS
     def patch(path, *options):
@@ -104,7 +104,6 @@ def compose(source, out, interpreter=False, *, smp=False, smp_jit=False, cpus=No
                             adapter, out.resolve(), source.resolve(), str(cpus or 2)], check=True)
         if not cpus:
             patch(HERE / "dual-host.patch")
-        shutil.copyfile(source / CSM / "AuroraCsmMmu.c", out / "AuroraCsmMmu.c")
         patch(HERE / "smp-fetch.patch")
         if cpus:
             # Keep Mu's physical worker scheduling and thermal admission.
@@ -130,6 +129,8 @@ def compose(source, out, interpreter=False, *, smp=False, smp_jit=False, cpus=No
     shutil.copyfile(source / PKG / "Application/AuroraBios/AuroraMtpInput.c", out / "Glass7Mtp.inc")
     patch(HERE / "j516c-trackpad.patch")
     patch(HERE / "ps2-wheel.patch")
+    patch(HERE / "vbe.patch")
+    patch(HERE / "vbe-bar.patch")
 
 
 if __name__ == "__main__":

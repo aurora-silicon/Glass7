@@ -111,8 +111,18 @@ void g7_metal_frame(const uint32_t *src, uint32_t w, uint32_t h, uint32_t pitch)
         frames++;
         if (p.row_count < p.dst_height)
             partial++;
-        if (reset || partial == 1 || frames % 120 == 0)
+        // Match the four corner markers and background from G7GFX's full
+        // screen GDI probe. The software cursor can obscure the center.
+        BOOL markers = w >= 64 && h >= 64 &&
+            (snapshot[w + 1] & 0xffffff) == 0xff0000 &&
+            (snapshot[2 * w - 2] & 0xffffff) == 0x00ff00 &&
+            (snapshot[(h - 2) * w + 1] & 0xffffff) == 0x0000ff &&
+            (snapshot[(h - 1) * w - 2] & 0xffffff) == 0xffff00 &&
+            (snapshot[8 * w + 8] & 0xffffff) == 0x101820;
+        if (markers || reset || partial == 1 || frames % 120 == 0)
             verify(p);
+        if (markers)
+            fprintf(stderr, "[G7GPU] verified GDI pattern %ux%u\n", w, h);
     }
 }
 

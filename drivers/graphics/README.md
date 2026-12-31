@@ -8,15 +8,19 @@ running under AuroraCsm on Apple silicon.
 See [FAILURE_MODES.md](FAILURE_MODES.md) for the pre-implementation failure
 register (`FM-G01`–`FM-G15`).
 
+The [opt-in Windows 7 XDDM package](vbe/qualification.md) adds a native
+x64 video miniport and GDI display DLL for the emulated PCI adapter.
+G7GFX reports their combined identity as GLASS7_VBE_XDDM. The default
+cross-version bundle continues to use each system's inbox display stack.
+
 ## Architectural Separation (Guest Display vs. AGX Acceleration)
 
-- **Why a shared Win32 guest display path first (no kernel `.sys` display
-  driver yet)**:
+- **Shared Win32 guest display path**
   - AuroraCsm presents `PCI\VEN_1234&DEV_1111` (PCI class `03/00/00`) with a
-    VBE 3.0 Option ROM (`16 MiB` baseline LFB, `32 MiB` J516c native panel
-    overlay, `4096x2400` scanout ceiling, zero-copy 32-bpp XRGB8888, and
+    VBE 3.0 Option ROM (`16 MiB` LFB in the tested Glass7 overlay,
+    `4096x2400` scanout ceiling, zero-copy 32-bpp XRGB8888, and
     16-bpp RGB565 `RenderBuf` bounded safely to `<= 1280x1024`).
-  - Vista SP2 and Windows 7 SP1 bind inbox Standard VGA XDDM
+  - By default Vista SP2 and Windows 7 SP1 bind inbox Standard VGA XDDM
     (`vgapnp.sys` / `vga.sys` + `framebuf.dll`). Windows 8.1
     uses the inbox Microsoft
     Basic Display Driver (`basicdisplay.sys` + `basicrender.sys` under WDDM 1.2

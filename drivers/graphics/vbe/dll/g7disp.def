@@ -1,0 +1,3 @@
+LIBRARY G7DISP.DLL
+EXPORTS
+DrvEnableDriver

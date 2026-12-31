@@ -1,0 +1,61 @@
+; Glass7 legacy display package for the emulated standard VGA adapter
+[Version]
+Signature="$Windows NT$"
+Class=Display
+ClassGuid={4D36E968-E325-11CE-BFC1-08002BE10318}
+Provider=%Provider%
+DriverVer=12/31/2026,1.0.0.0
+CatalogFile=g7vbe.cat
+
+[Manufacturer]
+%Provider%=Models,NTamd64.6.0,NTamd64.6.2
+
+[Models.NTamd64.6.0]
+%Adapter%=Glass7,PCI\VEN_1234&DEV_1111
+
+[Models.NTamd64.6.2]
+; NT 6.2 and later require WDDM.
+
+[SourceDisksNames]
+1=%Media%
+
+[SourceDisksFiles]
+g7vbe.sys=1
+g7disp.dll=1
+
+[DestinationDirs]
+MiniportFiles=12
+DisplayFiles=11
+
+[Glass7]
+FeatureScore=FC
+CopyFiles=MiniportFiles,DisplayFiles
+
+[MiniportFiles]
+g7vbe.sys,,,0x100
+
+[DisplayFiles]
+g7disp.dll,,,0x100
+
+[Glass7.SoftwareSettings]
+AddReg=DisplaySettings
+
+[DisplaySettings]
+HKR,,InstalledDisplayDrivers,0x00010000,g7disp
+HKR,,VgaCompatible,0x00010001,1
+
+[Glass7.Services]
+AddService=G7VBE,0x00000002,Miniport
+
+[Miniport]
+DisplayName=%Adapter%
+ServiceType=1
+StartType=3
+ErrorControl=0
+LoadOrderGroup=Video
+ServiceBinary=%12%\g7vbe.sys
+
+[Strings]
+Provider="Glass7"
+Adapter="Glass7 VBE Display Adapter"
+Media="Glass7 VBE Display Driver"

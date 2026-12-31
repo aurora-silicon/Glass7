@@ -116,6 +116,7 @@ VISTA_SP2_X64_ALLOWLIST = {
         "UpdateWindow",
     },
     "GDI32.DLL": {
+        "BitBlt",
         "CreateSolidBrush",
         "DeleteObject",
         "GdiFlush",

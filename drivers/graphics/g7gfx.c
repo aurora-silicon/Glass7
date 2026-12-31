@@ -9,8 +9,8 @@
  * - Zero Ring-3 port I/O, zero direct physical/BIOS memory reads, zero inbox
  *   display driver modifications, zero raw desktop captures.
  * - Guest display functions operate through standard Win32 Display/GDI APIs
- *   on top of each edition's intact inbox/PnP display stack (XDDM vgapnp/vga/
- *   framebuf on Vista/7; WDDM 1.2 basicdisplay/basicrender on Windows 8.1).
+ *   on the active PnP display stack (inbox or Glass7 XDDM on Vista/7,
+ *   inbox WDDM on Windows 8.1).
  * - AGX acceleration status and firmware-owned DCP panel telemetry are probed
  *   strictly read-only through \\.\Glass7 (GXP_IOCTL_INFO, GXP_IOCTL_PANEL_STATUS)
  *   and kept explicitly separated from guest display functions. GPU identity is
@@ -968,6 +968,9 @@ ClassifyInstalledDrivers(const char *s)
     if (StrContainsIgnoreCaseA(s, "basicdisplay")) {
         return "BASICDISPLAY";
     }
+    if (StrEqIgnoreCaseA(s, "g7disp")) {
+        return "G7DISP";
+    }
     if (StrContainsIgnoreCaseA(s, "framebuf")) {
         return "FRAMEBUF";
     }
@@ -985,6 +988,9 @@ ClassifyServiceName(const char *s)
     }
     if (StrEqIgnoreCaseA(s, "basicdisplay")) {
         return "BASICDISPLAY";
+    }
+    if (StrEqIgnoreCaseA(s, "g7vbe")) {
+        return "G7VBE";
     }
     if (StrEqIgnoreCaseA(s, "vgapnp")) {
         return "VGAPNP";
@@ -1132,7 +1138,10 @@ ProbeActiveDeviceKey(DisplayState *st)
         RegCloseKey(dk);
     }
 
-    if (StrEqIgnoreCaseA(st->pci_1234_service, "BASICDISPLAY") ||
+    if (StrEqIgnoreCaseA(st->pci_1234_service, "G7VBE") &&
+        StrEqIgnoreCaseA(st->installed_drivers_class, "G7DISP")) {
+        st->display_driver_class = "GLASS7_VBE_XDDM";
+    } else if (StrEqIgnoreCaseA(st->pci_1234_service, "BASICDISPLAY") ||
         StrContainsIgnoreCaseA(st->primary_dev_key_hklm, "BasicDisplay") ||
         StrEqIgnoreCaseA(st->installed_drivers_class, "BASICDISPLAY")) {
         st->display_driver_class = "INBOX_BASICDISPLAY_WDDM";
@@ -1594,7 +1603,7 @@ G7ProbeWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
  * (strictly no raw captures).
  */
 static DWORD
-RunProbeWindowReadback(int w, int h, int bpp, DWORD *pointsPassed)
+RunProbeWindowReadback(int w, int h, int bpp, DWORD *pointsPassed, DWORD presentMs)
 {
     static const COLORREF probes[5] = {
         RGB(255u,   0u,   0u),
@@ -1708,6 +1717,33 @@ RunProbeWindowReadback(int w, int h, int bpp, DWORD *pointsPassed)
             goto cleanup;
         }
         okCount++;
+    }
+    /* Let the host independently check these pixels in the scanout before
+     * destroying the window. GetPixel alone could read a shadow surface. */
+    if (presentMs != 0u) {
+#ifdef _WIN32
+        /* Move the cyan center pixel right, down, left and up. Each blit
+         * overlaps its source. A forward-only copy smears the marker. */
+        static const int step[4][2] = { {1,0}, {0,1}, {-1,0}, {0,-1} };
+        int x = w / 2, y = h / 2;
+        for (i = 0; i < 4; i++) {
+            int dx = step[i][0], dy = step[i][1];
+            if (!BitBlt(hdc, x - 16 + dx, y - 16 + dy, 32, 32,
+                        hdc, x - 16, y - 16, SRCCOPY) || !GdiFlush() ||
+                GetPixel(hdc, x + dx, y + dy) != probes[4] ||
+                GetPixel(hdc, x, y) != PROBE_BG_COLOR ||
+                GetPixel(hdc, x + 2 * dx, y + 2 * dy) != PROBE_BG_COLOR) {
+                errCode = G7GFX_EX_PROBE_PIXEL_MISMATCH;
+                goto cleanup;
+            }
+            x += dx;
+            y += dy;
+        }
+        Sleep(presentMs);
+#else
+        /* The simulated Win32 harness cannot qualify a kernel display DLL. */
+        errCode = G7GFX_EX_PROBE_WRITE_FAIL;
+#endif
     }
 
 cleanup:
@@ -2210,7 +2246,7 @@ RunTestModeCommand(const AppConfig *cfg)
     BufPutKVI32(&sb, "LIVE_BPP", liveBpp);
 
     if (cfg->probe) {
-        DWORD prc = RunProbeWindowReadback(liveW, liveH, liveBpp, &probePts);
+        DWORD prc = RunProbeWindowReadback(liveW, liveH, liveBpp, &probePts, 0u);
         const char *curStr = RunCursorBoundsProbe(liveW, liveH, &cursorPass);
         BufPutKVU32(&sb, "READBACK_POINTS_PASSED", probePts);
         BufPutKVU32(&sb, "READBACK_POINTS_TOTAL", 5u);
@@ -2351,6 +2387,7 @@ RunExerciseCommand(const AppConfig *cfg)
     int holdW = 0, holdH = 0, holdBpp = 0, holdCx = 0, holdCy = 0;
     int postW = 0, postH = 0, postBpp = 0, postCx = 0, postCy = 0;
     DWORD pixelsPassed = 0u;
+    DWORD presentMs = 0u;
     ULONGLONG holdElapsed = 0ULL;
     DWORD exitCode = G7GFX_EXIT_PASS;
     LONG rc;
@@ -2551,7 +2588,13 @@ RunExerciseCommand(const AppConfig *cfg)
         goto revert_on_error;
     }
 
-    exitCode = RunProbeWindowReadback(liveW, liveH, liveBpp, &pixelsPassed);
+    if (StrEqIgnoreCaseA(st->display_driver_class, "GLASS7_VBE_XDDM") && cfg->hold_ms >= 250u) {
+        presentMs = 250u;
+    }
+    exitCode = RunProbeWindowReadback(liveW, liveH, liveBpp, &pixelsPassed, presentMs);
+    if (presentMs && exitCode == G7GFX_EXIT_PASS) {
+        BufPutKVU32(&sb, "READBACK_OVERLAP_MOVES", 4u);
+    }
     BufPutKVU32(&sb, "READBACK_POINTS_PASSED", pixelsPassed);
     BufPutKVU32(&sb, "READBACK_POINTS_TOTAL", 5u);
     if (exitCode != G7GFX_EXIT_PASS) {

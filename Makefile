@@ -42,3 +42,9 @@ desktop-x64: lab-x64 bridge-x64 smc-x64 wifi-x64 graphics-x64
 drivers-x64: desktop-x64 network-x64
 bridge-x64 smc-x64 wifi-x64 graphics-x64 network-x64:
 	$(MAKE) -C drivers/$(@:-x64=) all
+
+# XDDM is an opt-in Win7 VM test. Keep the shared NT6 bundle on inbox display.
+.PHONY: vbe-x64
+vbe-x64: graphics-x64
+	$(MAKE) -C drivers/graphics/vbe all
+	$(MAKE) -C drivers/graphics/vbe/dll all

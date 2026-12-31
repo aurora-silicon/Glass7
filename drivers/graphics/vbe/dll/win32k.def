@@ -1,0 +1,14 @@
+LIBRARY WIN32K.SYS
+EXPORTS
+CLIPOBJ_bEnum
+CLIPOBJ_cEnumStart
+EngAllocMem
+EngAssociateSurface
+EngBitBlt
+EngCopyBits
+EngCreateBitmap
+EngCreatePalette
+EngDeletePalette
+EngDeleteSurface
+EngDeviceIoControl
+EngFreeMem
