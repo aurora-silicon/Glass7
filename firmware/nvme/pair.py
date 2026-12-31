@@ -28,9 +28,11 @@ def header(args):
         raise ValueError("use a private build outside the source tree")
     with tempfile.TemporaryDirectory(dir=args.out.parent) as temp:
         base = Path(temp) / "composed"
-        subprocess.run([sys.executable, "-B", ROOT / "firmware/prepare.py", "--source",
-                        args.source, "--out", base, "--smp-jit", "--cpus", "16", "--persistent"],
-                       check=True)
+        prepare = [sys.executable, "-B", ROOT / "firmware/prepare.py", "--source",
+                   args.source, "--out", base, "--smp-jit", "--cpus", "16", "--persistent"]
+        if args.trial_timing:
+            prepare.append("--trial-timing")
+        subprocess.run(prepare, check=True)
         for source in (base / "overlay").iterdir():
             if digest(source) != digest(args.build_tree / CSM / source.name):
                 raise ValueError(f"Mu build differs in {source.name}")
@@ -55,4 +57,9 @@ if __name__ == "__main__":
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--trial-capture", action="store_true",
                         help="private development boot only, retain the last 64 KiB of guest UART")
-    header(parser.parse_args())
+    parser.add_argument("--trial-timing", action="store_true",
+                        help="verify Mu built with --trial-timing (requires --trial-capture)")
+    args = parser.parse_args()
+    if args.trial_timing and not args.trial_capture:
+        parser.error("--trial-timing requires --trial-capture")
+    header(args)

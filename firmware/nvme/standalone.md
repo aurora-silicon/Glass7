@@ -116,6 +116,49 @@ area on exit. A timed trial can interrupt NTFS. Use disposable data.
 Regular sessions omit both options. The menu in Apple's startup picker is
 unchanged.
 
+## Measure CPU states and scheduling pauses
+
+This optional diagnostic has been cross-built. The Explorer runs above
+predate it. A new hardware receipt is required to verify runtime states.
+
+Use a disposable test image. Add `--trial-timing` to both the preparation
+and pairing commands above, and `--trial-capture` to pairing. After copying
+the monitor includes and before compiling Aura, run the following command
+from the Glass7 root. Use the bounded trial option above.
+
+~~~sh
+git -C "$AURA" apply "$PWD/firmware/nvme/aura-j516c-dvfs.patch"
+~~~
+
+The monitor samples all three J516c clusters before guest entry and at
+valid temperature polls. It reads the command on both sides of the status
+register read. A busy or changing request counts as unstable. These reads
+do not set voltages, clocks or thermal policy. The first 512 bytes of the
+existing receipt hold the summary and the rest of that 4 KiB block holds
+up to 448 timestamped samples. Keep the [receipt](#check-two-real-boots)
+private and decode it locally.
+
+~~~sh
+python3.12 -B firmware/nvme/trial_timing.py "$LAB/boot1.bin" > "$LAB/timing.json"
+~~~
+
+Compare the command, current and target state distributions separately.
+T6031 uses the T8112 status layout. The J516c boot commands are P5 for
+ECPU0 and P14 for PCPU0 and PCPU1. The corresponding operating points
+are 2.484 and 3.516 GHz. Status samples can expose a lower operating
+state between requests. They cannot measure cycle rate or prove the
+clock stayed constant between samples. Treat zero, unknown, unstable
+or dropped samples as inconclusive.
+
+Mu emits cumulative `G7TIME` counters at the existing five-second
+interval. The decoder takes differences between the first and last
+complete reports retained in the UART ring. The maximum pause covers
+the session through the last report. Disk time excludes nested power
+polls. A late grant spans at least two 500 µs scheduler windows and can
+include a cooling pause. The remaining time includes guest idle time,
+interrupts and translation. Leave both trial options and this extra
+patch out of regular builds.
+
 ## Check two real boots
 
 Use the offline Windows 7 SP1 x64 desktop image and its existing lab startup

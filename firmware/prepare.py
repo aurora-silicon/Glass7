@@ -151,7 +151,11 @@ if __name__ == "__main__":
                         help="EL1 shadow paging (default with --smp-jit --cpus 16 only)")
     parser.add_argument("--persistent", action="store_true",
                         help="J516c standalone NVMe profile with a local power guard")
+    parser.add_argument("--trial-timing", action="store_true",
+                        help="report elapsed cooling, display and I/O time in standalone trials")
     args = parser.parse_args()
+    if args.trial_timing and not args.persistent:
+        parser.error("--trial-timing requires --persistent")
     if args.persistent and not (args.smp_jit and args.cpus == 16 and args.hw_mmu is not False):
         parser.error("--persistent requires --smp-jit --cpus 16 with hardware paging")
     output = args.out.resolve()
@@ -171,4 +175,7 @@ if __name__ == "__main__":
                        cwd=output / "overlay", check=True)
         subprocess.run(["git", "apply", "--whitespace=nowarn", HERE / "nvme/mu-persistent.patch"],
                        cwd=output / "overlay", check=True)
+        if args.trial_timing:
+            subprocess.run(["git", "apply", HERE / "nvme/mu-trial-timing.patch"],
+                           cwd=output / "overlay", check=True)
     print(output / "overlay")

@@ -614,6 +614,33 @@ also matched after the series.
 | Earlier start receipt | `5ee79e17ba4c3b08d5eb9cd8b643182d808794ec1b09a3dcb4a74dc38951127f` |
 | Revised cooling receipt | `d4c7a7db72cc668986c55f7b818bd97e17ec71d8f812198f9dc05910fd860b2f` |
 
+### J516c CPU frequency checks
+
+The standalone Aura build at `177da67` enables T6031 frequency setup
+before guest entry. It requests P5 on the efficiency cluster and checks
+that both performance cluster commands read back P14 with the busy bit
+clear. Two earlier USB-hosted NVMe sessions logged P5, P14 and P14 at
+boot. The regular standalone build does not capture runtime states.
+
+All eight five-second samples inside the revised first Explorer launch
+reported 16 CPUs online. The EFI timer reported ready and all 90 power
+reports requested a 2 ms delay. Firmware can park the workers during
+this delay after a 4 ms input interval. The reports cannot tell how
+long they actually slept. The monitor spent a total of 2.570 seconds
+on reads and 0.023 seconds on RAM writes across that session.
+
+The [optional timing profile](../firmware/nvme/standalone.md#measure-cpu-states-and-scheduling-pauses)
+was cross-built using the same Aura and Mu revisions. Both mismatched
+Mu profiles were rejected at pairing. The regular build reproduced
+byte for byte. Four older receipts lacked DVFS samples and the decoder
+rejected them. No diagnostic boot or measured clock rate is claimed.
+
+| Private artifact | SHA-256 |
+| --- | --- |
+| USB console 28 | `b396813910a7228ddc9008489d6ed1466464d64bd5892d28206695cbe0759e79` |
+| USB console 29 | `851c87960ed1d1f02b1aa8b2a4ca0594be9a410046f2da5a96843bdb71af19a6` |
+| Timing Mu | `56225e1abb98d6a55b6eefcb68961bef18260434c4a1c83359a2b893f3161afb` |
+
 ### Offline AGX checks
 
 The first render build stopped in UEFI PrePi before CSM, GPU or disk startup.
