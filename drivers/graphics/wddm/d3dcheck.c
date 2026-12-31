@@ -2205,6 +2205,21 @@ static void probe_d3d9_and_9ex(HWND hwnd) {
         lb_kv_u32("rts", rts);
         lb_emit();
 
+        /* A successful software VP draw can hide limits visible to 10Level9.
+         * Report the adapter caps before creating the software VP device.
+         * These observations never qualify composition or change the score. */
+        if (g_ctx.request_composition && caps_hr == (uint32_t)S_OK) {
+            const D3DCAPS9 *caps = &g_ctx.d3d_caps;
+            lb_reset("d3d9_limits");
+            lb_kv_u32("stages", caps->MaxTextureBlendStages);
+            lb_kv_u32("textures", caps->MaxSimultaneousTextures);
+            lb_kv_u32("volume", caps->MaxVolumeExtent);
+            lb_kv_u32("aniso", caps->MaxAnisotropy);
+            lb_kv_hex("zcmp", caps->ZCmpCaps);
+            lb_kv_hex("stencil", caps->StencilCaps);
+            lb_emit();
+        }
+
         if (d3d && adapters > 0u && hwnd) {
             D3DPRESENT_PARAMETERS pp;
             HRESULT hr;

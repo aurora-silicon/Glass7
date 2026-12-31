@@ -30,7 +30,7 @@ if the separate G7D3D program passes.
 | Unattempted status mistaken for `S_OK` | Zero-initialized `HRESULT`/`NTSTATUS` fields print `0x00000000` (`S_OK` / `STATUS_SUCCESS`) even when skipped. | Initialize every `*_hr` and `*_nt` field to `0xFFFFFFFF` and overwrite it only when the API is actually invoked. |
 | Aero Basic or opaque DWM mistaken for Aero Glass, or post-Present DWM crash | `aero.msstyles` works without DWM; DWM can run opaque (`opq=1`); a driver reset during `Present` can silently disable DWM; an overlapping window can occlude a glass check. | Check UxTheme (`aero.msstyles`), DWM composition, NC rendering, extended/caption bounds, colorization + `opq`, and timing/`DwmFlush` separately. When `en=1 && opq=0 && theme_active=1`, run a bounded non-activating two-window extended-frame glass check verifying `WindowFromPoint == front` (reporting `occ=1` if covered, never capturing desktop content) and Red->Blue->Red delta > 8. Re-query `DwmIsCompositionEnabled` after D3D9/9Ex Present (`dwm_post`). |
 | Mid-run crash, COM1 buffer overflow, or hung driver call | Buffered output loses every HRESULT on crash/hang; oversized logs overrun serial buffers; deadlocked UMD calls stall automated E2E runs. | Write and flush each line immediately as each step completes; enforce a hard 3,072-byte output cap (`<= 180` chars/line); run a `KERNEL32` watchdog thread (default 8,000 ms, bounded 1,000–15,000 ms) that logs `D3DCHECK timeout` with the active step name and terminates cleanly. |
-| Unintended system modification or private data leakage | Changing DWM/display/registry state contaminates the guest; emitting file paths, LUIDs, usernames, or desktop pixels leaks identifiers. | Strictly read-only (zero registry, file, or OS-setting changes); sanitize UMD/driver strings to basename/alphanumeric tokens only; compare LUIDs in memory without printing them; never sample outside our own window. |
+| Unintended system modification or private data leakage | Changing DWM/display/registry state contaminates the guest; emitting file paths, LUIDs, usernames, or desktop pixels leaks identifiers. | Keep the default probe read-only. Only the explicit lab flag may request composition. Sanitize driver names, compare LUIDs in memory and sample only our own windows. |
 
 ## Build (macOS host via MinGW-w64)
 
@@ -140,6 +140,11 @@ D3DCHECK <tag> <key>=<value>[ <key>=<value>...]
 11. `d3d9_id`: `obj=<0|1> n=<u32> mode_hr=0x<hex> mode=<w>x<h> fmt=<u32> id_hr=0x<hex> vid=0x<hex4> did=0x<hex4> sub=0x<hex> rev=0x<hex2>`
 12. `d3d9_drv`: `ver=0x<hi>.0x<lo> sw=<0|1> drv=<name> desc=<token>`
 13. `d3d9_caps`: `chk_hr=0x<hex> caps_hr=0x<hex> devcaps=0x<hex> hwrast=<0|1> hwtnl=<0|1> vs=<maj>.<min> ps=<maj>.<min> tex=<w>x<h> rts=<u32>`
+    * With `--request-composition`, a successful adapter caps query adds
+      `d3d9_limits`. It reports texture blend stages, simultaneous textures,
+      volume extent, maximum anisotropy and the depth comparison and stencil
+      masks before software vertex processing. Use it to investigate
+      feature-level failures. These six fields alone cannot qualify 9_1.
 14. `d3d9_dev`: `hw_hr=0x<hex> sw_hr=0x<hex> ok=<0|1> vp=<hw|sw|none>`
 15. `d3d9_draw`: `clr_hr=0x<hex> beg_hr=0x<hex> fvf_hr=0x<hex> draw_hr=0x<hex> end_hr=0x<hex>`
 16. `d3d9_rb`: `bb_hr=0x<hex> surf_hr=0x<hex> rtd_hr=0x<hex> lock_hr=0x<hex> fmt=<u32>`
