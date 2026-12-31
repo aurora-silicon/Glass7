@@ -401,6 +401,46 @@ Windows 7 Professional SP1 x64 build 7601 offline disk, 2 GiB of guest RAM,
 Mu revision and diagnostic Aura as above. The firmware SHA-256 was
 `b78a335acfab0aa4497b957b0c17d6c299400f1f852837fc798853bd5f46731c`.
 
+### Windows 7 built-in input on J516c, 31 December 2026
+
+Windows 7 Professional SP1 x64 build 7601 ran on 16 M3 Max cores with
+hardware shadow paging. Both boots used disposable copies of the same
+installation, with storage passthrough and networking disabled. A person
+used the Mac's keyboard and trackpad. The serial exit chord came after
+the interactive check.
+
+| Check | Original firmware | Paired AFE reset |
+| --- | --- | --- |
+| Trackpad ready | No | Yes, sensor dimensions 15600 × 9600 |
+| Space down and up | Passed | Passed |
+| Trackpad report increase | 0 | 428 |
+| Windows movement and left click | Timed out | Passed |
+| Windows held drag and release | No drag probe | Passed |
+| Temporary display mode change | CDS_TEST rejected all candidates | 1280 × 1024 and restored |
+
+The original firmware published a valid trackpad record even though the
+device never signaled ready. In the second boot, the monitor acknowledged
+both reset transitions and the device signaled ready before guest startup.
+The two initial status reports were excluded from the operator's counts.
+The Windows verifier observed a left-button press, movement with the
+button held, and release. The revised probe added the drag requirement.
+There was no wheel event. This run establishes basic input on this
+Windows 7 machine only. The separate display failure did not recur.
+
+The [physical input recipe](j516c.md#built-in-keyboard-and-trackpad)
+uses Glass7 `8c1bbf6` and Mu `f7f88f02b73211e4451894990981be99b3d84dab`.
+The hardware test used public Aura `04149b730ff4ec393541b5bcbbbebb3ef9db1e79`
+with the fan service change from `86311c2`, the SError diagnostic patch and
+the paired trackpad patch. All 15 workers parked and fan control returned
+to firmware. The peak chip reading during the patched boot was 75.3 °C.
+
+| Patched run artifact | SHA-256 |
+| --- | --- |
+| Aura | `1000ad3aa4fa04a9f80b2a28802f001d84dcd5eeb8741a7a086260e8ea530e5e` |
+| Mu | `d8c632de7337dbad404703eeb8fbfa3f1902ec0b771f9b19db0c79f648804989` |
+| G7INPUT.EXE | `20113a5310310665a157b2b0a7f78856618079479ce1ff736075c528e8a5a1fe` |
+| Guest serial | `cf4d1bafd3ef4279e5df4da3fc7a5e5918b6661ae7a4d50562b92c1d3b2f9c70` |
+
 ### Offline AGX checks
 
 The first render build stopped in UEFI PrePi before CSM, GPU or disk startup.
