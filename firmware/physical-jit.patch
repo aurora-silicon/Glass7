@@ -144,7 +144,48 @@
      } else {
        for (CSM_U32 i = 1u; i < M->NumVcpus; i++) {
          CSM_AP_VCPU *Ap = CsmGetApVcpu(M, i);
-@@ -829,16 +837,20 @@
+@@ -543,6 +551,16 @@
+   }
+ }
+ 
++#define GXP_WINDOW_NS 500000ULL
++
++// Reserve a quarter of one window across all workers so a newly woken
++// CPU can handle an interrupt even before the BSP sees its demand.
++static CSM_U32
++GxpWakeShareNs(const CSM_MACHINE *M)
++{
++  return (CSM_U32)(GXP_WINDOW_NS / (4u * M->GxpWorkers));
++}
++
+ // One physical owner per CPU. The BSP keeps device service on a P core.
+ // All APs can execute together. Limit the wall time of their work rather
+ // than delaying the one CPU holding a guest spin lock for an entire rotation.
+@@ -552,7 +570,7 @@
+ static void
+ GxpAdmitWorkers(CSM_MACHINE *M, CSM_U64 NowNs)
+ {
+-  const CSM_U64 WindowNs = 500000ULL;
++  const CSM_U64 WindowNs = GXP_WINDOW_NS;
+   if (!M->GxpWorkers || NowNs - M->GxpEpochNs < WindowNs) return;
+   M->GxpEpochNs = NowNs;
+   // Give every AP a minimum share, including newly woken cores. Lend
+@@ -567,8 +585,12 @@
+       ++Ready;
+     }
+   }
+-  CSM_U64 Floor = WindowNs / M->GxpWorkers;
+-  CSM_U64 Duration = Ready ? Floor + WindowNs * (M->GxpBudget - 1u) / Ready : Floor;
++  // Even at budget one, lend idle shares to busy CPUs. Charge every
++  // unmasked worker its wake share before splitting the remaining time.
++  // With all workers busy this reduces to the original equal split.
++  CSM_U64 Reserved = (M->GxpWorkers - Ready) * GxpWakeShareNs(M);
++  CSM_U64 Allowance = WindowNs * M->GxpBudget;
++  CSM_U64 Duration = Ready && Allowance > Reserved ? (Allowance - Reserved) / Ready : 0u;
+   if (Duration > WindowNs) Duration = WindowNs;
+   CSM_U64 Epoch = (__atomic_load_n(&M->GxpWindow, __ATOMIC_RELAXED) >> 40) + 1u;
+   // One coherent snapshot: 24-bit generation, 16-bit mask, 24-bit duration.
+@@ -829,16 +851,20 @@
      return;
    }
  
@@ -168,7 +209,7 @@
    __atomic_store_n(&Ap->HostOnline, 1u, __ATOMIC_RELEASE);
    while (__atomic_load_n(&M->Running, __ATOMIC_ACQUIRE)) {
      CSM_BOOL Busy = CSM_FALSE, Scheduled = CSM_FALSE;
-@@ -857,6 +869,7 @@
+@@ -857,6 +883,7 @@
        CsmSetVcpuId(I);
        CSM_U32 Sipi = __atomic_load_n(&Peer->SipiVector, __ATOMIC_ACQUIRE);
        if (SeenSipi[I] != Sipi) {
@@ -176,7 +217,16 @@
          CoreInitApForSipi(M, Peer, (CSM_U8)Sipi);
          __atomic_store_n(&Peer->GxpShort, 0u, __ATOMIC_RELEASE);
          SeenSipi[I] = Sipi;
-@@ -895,15 +908,19 @@
+@@ -869,7 +896,7 @@
+         StartNs = CoreNowNs(M);
+       }
+       CSM_U32 Duration = (Window & (1ULL << (I + 24u))) ?
+-                         (CSM_U32)(Window & 0xFFFFFFu) : 500000u / M->GxpWorkers;
++                         (CSM_U32)(Window & 0xFFFFFFu) : GxpWakeShareNs(M);
+       // Only wait outside emulated instructions and all device locks.
+       // A halted AP can still poll LAPIC/NMI/IPI without a work grant.
+       if (Cpu->Halted && LastTick == Window &&
+@@ -895,15 +922,19 @@
          while (Active > Peak && !__atomic_compare_exchange_n(&M->GxpPeakBurst, &Peak,
                 Active, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
          Busy = CSM_TRUE;
@@ -205,7 +255,7 @@
            if (!Cpu->InhibitIrq && (Cpu->Rflags & X86_FLAG_IF) &&
                __atomic_load_n(&Cpu->IrqCheckPending, __ATOMIC_ACQUIRE)) break;
          }
-@@ -942,5 +959,6 @@
+@@ -942,5 +973,6 @@
      }
    }
    CsmSetVcpuId(VcpuId);
