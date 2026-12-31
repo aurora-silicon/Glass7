@@ -273,6 +273,35 @@ used Mu `f7f88f02b73211e4451894990981be99b3d84dab` and the same diagnostic
 Aura build as the powered two-CPU retest. The Mu firmware SHA-256 was
 `7117e19daf7ec1dd5085e24a6b57aabebd15747e8f774ee5833387d3d76d45ce`.
 
+### Windows 7 scheduling on 16 cores, 31 December 2026
+
+Glass7 `9ebbf1e51344` shares unused secondary CPU time with busy workers
+even at the lowest thermal budget. Both fresh, powered J516c boots ran
+Windows 7 Professional SP1 x64 build 7601 with the same disk, 2 GiB RAM,
+Aura image and Mu revision as the original 16-core run. Only
+`AuroraCsmCore.c` changed in the firmware overlay. Fan thresholds and
+cooling pauses were unchanged.
+
+| 16-core run | Logon script | Shell report | Disk reads | Host read time | Peak chip |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Original | 340–345 s | 370–375 s | 19,837 | 75.89 s | 74.5 °C |
+| Revised | 215–220 s | 250–255 s | 13,852 | 57.64 s | 74.9 °C |
+| Repeat | 200–205 s | 235–240 s | 13,969 | 52.92 s | 77.0 °C |
+
+Times span consecutive firmware samples from guest start. The shell report
+includes time spent on the CPU and display checks. Host read time sums the
+USB disk read durations across the session. Read traffic varied, so these
+three boots cannot isolate the scheduler's contribution to the speedup.
+The two-CPU reference reached the shell in 105–110 s. It uses a separate
+worker loop without the physical profile's time slices.
+
+Both revised runs verified work on all 16 CPUs, 4,096 GDI pixels, five
+display readbacks, mode restoration, a live SMC and the trackpad record.
+All 15 workers parked, the SMC acknowledged close and Aura confirmed fan
+release. Follow the [16-core procedure](j516c.md#processor-and-display-checks)
+with the revised firmware SHA-256
+`2e48dbdc546d48fbdb1a9251bd9729d78a3bd92d7ceb1267b6ae1c9ed39a48f0`.
+
 ### Offline AGX checks
 
 The first render build stopped in UEFI PrePi before CSM, GPU or disk startup.

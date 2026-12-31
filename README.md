@@ -39,7 +39,7 @@ The default is one translated CPU. On a powered J516c, Windows 7 SP1 x64
 reached the desktop and verified work on all 16 M3 Max cores with the
 experimental [offline SMP translator](docs/j516c.md#processor-and-display-checks).
 The two-CPU translator reached the shell sooner on the same disk image.
-See the [hardware results](docs/hardware.md#all-16-cores-in-windows-7-31-december-2026)
+See the [hardware results](docs/hardware.md#windows-7-scheduling-on-16-cores-31-december-2026)
 for timing and test limits.
 
 ## Graphics on J516c
