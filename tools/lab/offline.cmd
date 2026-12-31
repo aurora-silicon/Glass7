@@ -41,6 +41,7 @@ set "work_rc=%errorlevel%"
 call :com1 "[G7LAB] step=work_done rc=%work_rc%"
 if "%bridge%"=="0" if exist "NETWORK.CMD" call :network_check
 if exist "display.flag" if not exist "NETWORK.CMD" call :display
+if exist "G7INPUT.EXE" if not exist "NETWORK.CMD" call :input
 call :com1 "[G7LAB] step=report_start"
 G7REPORT.EXE
 set "result=%errorlevel%"
@@ -70,6 +71,13 @@ set "gfx_rc=%errorlevel%"
 call :com1 "[G7LAB] gfx_exit=%gfx_rc%"
 2>nul (>\\.\COM1 "%SystemRoot%\System32\findstr.exe" /b /c:"LIVE_W=" /c:"LIVE_H=" /c:"LIVE_BPP=" /c:"READBACK_POINTS_PASSED=" /c:"RESTORED=" /c:"REGISTRY_UNCHANGED=" /c:"PERSISTED=" /c:"RESULT=" "gfx.txt")
 exit /b 0
+
+:input
+call :com1 "[G7LAB] step=input_start"
+G7INPUT.EXE
+set "input_rc=%errorlevel%"
+call :com1 "[G7LAB] input_exit=%input_rc%"
+exit /b %input_rc%
 
 :ctl_stop
 call :com1 "[G7LAB] step=ctl_stop_start"

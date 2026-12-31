@@ -123,6 +123,12 @@ def compose(source, out, interpreter=False, *, smp=False, smp_jit=False, cpus=No
             raise ValueError("ambiguous JIT setting")
         host.write_text(text.replace(flag, flag.replace("FALSE", "TRUE")))
 
+    # Only AuroraCsm gets the PM2 sequence. The same MTP source also
+    # builds firmware setup, which must keep the original implementation.
+    shutil.copyfile(source / CSM / "AuroraCsmBridgeDeps.c", out / "AuroraCsmBridgeDeps.c")
+    shutil.copyfile(source / PKG / "Application/AuroraBios/AuroraMtpInput.c", out / "Glass7Mtp.inc")
+    patch(HERE / "j516c-trackpad.patch")
+
 
 if __name__ == "__main__":
     os.umask(0o077)

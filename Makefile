@@ -16,9 +16,11 @@ build/g7pnp-x64.exe: tools/g7pnp.c
 	$(CC64) $(FLAGS) -Wl,--entry,entry -o $@ $< $(LIBS)
 
 .PHONY: lab-x64
-lab-x64: build/g7pnp-x64.exe build/x64/G7REPORT.EXE build/x64/G7WORK.EXE
+lab-x64: build/g7pnp-x64.exe build/x64/G7REPORT.EXE build/x64/G7WORK.EXE build/x64/G7INPUT.EXE
 
 build/x64/G7WORK.EXE: tools/g7work.c
+build/x64/G7INPUT.EXE: tools/g7input.c
+build/x64/G7WORK.EXE build/x64/G7INPUT.EXE:
 	mkdir -p build/x64
 	$(CC64) $(FLAGS) -Wl,--entry,entry -o $@ $< -lntdll -luser32 -lgdi32 -lkernel32
 

@@ -85,6 +85,48 @@ def work_result(s, target, count):
                 pixels_verified=4096 if display else 0)
 
 
+def input_result(s, target):
+    # Pair a single foreground test with native reports in this boot. The
+    # bridge's trackpad metadata alone says nothing about event delivery.
+    minor, build = BUILDS[target]
+    start = b"[G7LAB] step=input_start\n"
+    # The lab wrapper can replay buffered stdout after the report. Only
+    # accept the live COM1 sequence bracketed by the two batch markers.
+    before, _, section = s.partition(start)
+    window, _, tail = section.partition(b"[G7LAB] input_exit=")
+    tags = [line for line in window.splitlines() if line.startswith(b"[G7INPUT] ")]
+    key = b"[G7INPUT] KEY_OK key=SPACE"
+    move = b"[G7INPUT] MOVE_OK"
+    click = b"[G7INPUT] CLICK_OK button=LEFT"
+    drag = b"[G7INPUT] DRAG_OK button=LEFT"
+    wheel = b"[G7INPUT] WHEEL_OK optional=1"
+    ready = b"[G7INPUT] READY NT=6.%d build=%d arch=x64 timeout=150 move_px=32" % (minor, build)
+    end = rb"\[G7INPUT\] END pass=1 result=ok key=1 move=1 click=1 drag=1 wheel=%d ms=\d+" % (wheel in tags)
+    milestones = [key, move, click, drag] + ([wheel] if wheel in tags else [])
+    messages = (s.count(start) == 1 and len(tags) == len(milestones) + 2
+                and tags[0] == ready and sorted(tags[1:-1]) == sorted(milestones)
+                and tags.index(click) < tags.index(drag)
+                and re.fullmatch(end, tags[-1]) and tail.startswith(b"0\n")
+                and b"[G7LAB] NT=6.%d build=%d arch=x64 shell=1 " % (minor, build) in tail)
+    counters = rb"\[INPUT\] kb=(\d+) transitions=(\d+) tp=(\d+) moves=(\d+) ps2=1/1 mouse=1/1 "
+    # Use the samples bracketing the actions. The next five-second sample
+    # can land during the guard's six-second shutdown delay. Later clicks
+    # on the desktop should not inflate a successful window's counts.
+    initial = re.findall(counters, before + window.partition(ready)[0])
+    post = section.partition(b"[CSM] Guest exited:")[0]
+    if messages:
+        post = post.partition(tags[-2])[2]  # last milestone before END
+    final = re.findall(counters, post)
+    sample = final[0 if messages else -1] if final else ()
+    delta = [int(b) - int(a) for a, b in zip(initial[-1], sample)] if initial else []
+    native = bool(delta and all(d >= minimum for d, minimum in zip(delta, (2, 2, 3, 3))))
+    fw_ready = b"[AURORA MTP] TRACKPAD iface=1 bootstrap OK ready=1!" in before
+    return dict(passed=bool(messages and native), keyboard=key in tags, movement=move in tags,
+                click=click in tags, drag=drag in tags, wheel=wheel in tags, native_reports=native,
+                trackpad_ready=fw_ready,
+                counter_deltas=dict(zip(("keyboard", "transitions", "trackpad", "moves"), delta)))
+
+
 def display_result(s):
     # Restrict parsing to the bounded offline exercise. The serial log may
     # also contain unrelated firmware diagnostics and the final shell report.
@@ -213,7 +255,7 @@ def hw_mmu_result(s, count):
 
 def inspect(run, target, *, require_work=False, require_display=False,
             require_network=False, require_interpreter=False, require_smp_jit=False, cpus=None,
-            require_hw_mmu=False, require_serial_exit=False):
+            require_hw_mmu=False, require_serial_exit=False, require_input=False):
     def load(name):
         return json.loads((run / name).read_bytes())
 
@@ -383,7 +425,7 @@ def inspect(run, target, *, require_work=False, require_display=False,
         outcome = outcome and workers_ok and (target == "bootcheck" or all(instructions))
         extra["smp"] = dict(worker_started_and_parked=workers_ok, instructions=instructions,
                             physical_clock=b"[G7] shared physical clock=1" in s)
-    if require_work or require_display or require_network or b"[G7WORK]" in s:
+    if require_work or require_display or require_input or require_network or b"[G7WORK]" in s:
         require(target in BUILDS and image == "glass7.hdd", "expected a desktop workload")
         extra["work"] = work_result(s, target, count)
         outcome = outcome and extra["work"]["passed"]
@@ -393,6 +435,10 @@ def inspect(run, target, *, require_work=False, require_display=False,
         require(not radio and image == "glass7.hdd", "expected an offline display exercise")
         extra["display"] = display_result(s)
         outcome = outcome and extra["display"]["passed"]
+    if require_input or b"[G7LAB] step=input_start" in s or b"[G7INPUT] " in s:
+        require(not radio and target in BUILDS and image == "glass7.hdd", "expected an offline desktop")
+        extra["input"] = input_result(s, target)
+        outcome = outcome and extra["input"]["passed"]
     if require_network or b"[G7LAB] net_start " in s:
         require(radio and image == "glass7.hdd", "expected a radio desktop")
         done = re.search(rb"\[G7LAB\] net_done ready=1 code=0 reason=LEASED_(INITIAL|AFTER_WAIT|RECOVERED) "
@@ -421,6 +467,8 @@ if __name__ == "__main__":
     parser.add_argument("target", choices=[*BUILDS, "bootcheck"])
     parser.add_argument("--require-work", action="store_true", help="require CPU affinity and GDI readback")
     parser.add_argument("--require-display", action="store_true", help="also require a temporary mode round trip")
+    parser.add_argument("--require-input", action="store_true",
+                        help="require native reports and Windows Space, pointer travel and left-button drag")
     parser.add_argument("--require-network", action="store_true", help="also require Windows DHCP confirmation")
     engine = parser.add_mutually_exclusive_group()
     engine.add_argument("--require-interpreter", action="store_true",
@@ -438,6 +486,6 @@ if __name__ == "__main__":
                      require_display=args.require_display, require_network=args.require_network,
                      require_interpreter=args.require_interpreter, require_smp_jit=args.require_smp_jit,
                      cpus=args.cpus, require_hw_mmu=args.require_hw_mmu,
-                     require_serial_exit=args.require_serial_exit)
+                     require_serial_exit=args.require_serial_exit, require_input=args.require_input)
     print(json.dumps(result, indent=2))
     raise SystemExit(0 if result["passed"] else 1)
