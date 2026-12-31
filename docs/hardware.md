@@ -984,8 +984,8 @@ cannot inspect Windows processes.
 
 The person using the J516c confirmed that the desktop looked sharper
 and Explorer opened on this NVMe boot. Explorer launch time was not
-measured. The installed profile uses the CPU presenter and keeps Arch
-as the default boot volume.
+measured. That installation used CPU presentation and kept Arch as
+the default boot volume.
 
 ### Native GPU presentation with the XDDM lab image
 
@@ -1027,4 +1027,90 @@ Trial 2 Aura     29b8ff0c4a535702ca3cb3b847de65b5422a49785bcb8e3d80db588fc2a6a92
 Trial 2 Mu       a6c26f1538c612e04794cbeb5d8e2703d56697b58f7332619b248139c38386c2
 Trial 2 COM1     b7a759330332f194b32507ec0f47c33918223696a2a72413cf53a3fb6c8c94a6
 Trial 2 receipt  218798b80bbb512c1f7cf1b8dfad9e42886e57e902f25f30d801ef330d22e478
+~~~
+
+## Installed G15C desktop and USB maintenance on J516c, 31 December 2026
+
+Glass7 `62001da39f1c9fcce665383b13a57e22e7550e46` ran Windows 7
+Professional SP1 x64 build 7601 on the T6031 J516c. The Mu export was
+`f7f88f02b73211e4451894990981be99b3d84dab`. The existing guest-only
+test certificate and XDDM 1.0.0.0 installation were unchanged.
+
+### Repeating the test
+
+1. Follow [installed USB maintenance](../tools/console/README.md#installed-usb-maintenance)
+   on a copy. Use the installed IDE configuration and 16-CPU SMP JIT
+   build with `--trial-timing --adaptive-cooling --worker-wake --ide-only`,
+   `--live-status --live-control` and the [G15C presenter](../firmware/nvme/standalone.md#installed-g15c-presentation).
+   Pair the same feature set. Keep the trial timer and guest seed absent.
+2. Verify the original partition and paired firmware backup. Rehearse
+   the offline overlay update on a clone, check the full guest hash,
+   then verify the published overlay, sealed base, GPTs and boot files.
+   Run the existing one-shot launcher from Arch on AC power.
+3. Capture 110 samples with the installed GPU procedure. After the
+   reader exits, use the paired client to request `ping status display
+   system application storage load`. With no folder open, request
+   `folder status display` and then capture four more monitor samples.
+   Keep raw traces, guest media and pairing data private.
+
+### Windows on the J516c
+
+The offline update published 619 changed 64 KiB blocks across 46 map
+pages. All 8,067 live blocks verified. The 24 GiB base, both GPTs and
+Arch boot files matched the pre-update hashes. Arch remained the default.
+
+All 110 USB samples reported active GPU presentation and valid readings
+from all 16 core sensors. Windows changed from 1024×768 to 1728×1117 at
+sample 28. Across the 83 samples at that mode the guest committed 567
+writes and the GPU presented 264 additional frames. The capture ended
+at 429 frames, eight with extended checks. A later sample after the
+Explorer request showed 502 frames and nine extended checks.
+
+Windows reported 16 processors, one disk, a responsive shell and one
+started Glass7 display device with a trusted package and no pending
+restart. Both event queries read 256 records. Event 7026 was the newest
+System error. The numeric probe cannot identify the service involved.
+The authenticated `folder` request opened `C:\`. The first visible window
+took 1,469 ms and its child view responded after 2,156 ms according to
+the guest clock. The window remained open. This single observation
+cannot isolate how much GPU presentation changed launch time.
+
+The G15C scales and converts framebuffer updates to the panel format.
+Windows still draws through CPU GDI. Firmware copies the completed bands
+to the display. Direct3D and Aero remain unavailable.
+
+A separate cable test used the signed display package. The guest
+acknowledged all 32,298 bytes in memory in 55.97 seconds. To repeat
+without submitting an update, use the same authenticated `begin` and
+`part` operations as `Maintenance.update`. At the final offset send a
+new `begin` with four zero lengths instead of `install`. The guest
+clears the pending length and rejects the empty package. Compare
+`display` before and after. Both probes returned `stg=0`, `ok=1` and
+`reb=0`. The live driver stayed at 1.0.0.0.
+
+### Disposable Windows tests
+
+Two QEMU TCG runs used two vCPUs and snapshot writes. Windows ignored
+corrupt and stale messages, repeated a cached reply for an identical
+request and rejected an incomplete upload. A modified INF with an
+updated transport manifest failed Windows package verification at
+stage 8. Windows accepted the original signed 32,298-byte package for
+the same adapter and requested a restart. A separate authenticated
+restart exited QEMU. These were same-version reinstall tests.
+
+The original test signing key was discarded. A future build requires
+a signature Windows already trusts or separate guest trust provisioning.
+USB maintenance cannot enroll a new signer.
+
+SHA-256 digests identify the deployed firmware, helper and local evidence.
+
+~~~text
+Aura             d4d6c61b56e6fa597810f71e3b4277956247b9b5a8b541e52f178bd40b8c85c7
+Mu               1343e7fb14943434bcbdd70c7c0071044d28324b7722fdbf05798bff61d2e6b3
+Windows helper   a8490a4b7167af798afafc883dd8a98f2b3187c7ca5e09e4a4375a6c0f1f6519
+Boot monitor     c5832660726cc573a16ccb7b4370656b0fee7f3b58f4f38361cbaea2398569b3
+USB diagnostics  2d838e45d86ade411f6cf412818e7e23df30b6b8554abfde299b7ea91f7ee1c8
+Explorer         38de9d25b5394a657a1cdf3ed8ce8ab2b13dc49026177b94a51678b2709f8b17
+Transfer         92ef98006593cc2e223b63c74292f92c056f7be3b9b6849e8029d495b3688cef
+QEMU receipt     ff19c9a1a21ab211a4f1ed2f6db1aba5f8687bf9e6b3cb543526f1b4ca098ac2
 ~~~

@@ -155,7 +155,7 @@ shutdown, so confirm that the machine returns to Arch.
 
 ### Updating the installed display driver
 
-Use the package folder from the [VBE build](../../drivers/graphics/vbe/)
+Use the package folder from the [VBE build](../../drivers/graphics/vbe/qualification.md)
 with its original manifest. The guest must already trust the signed driver
 package. This operation can change the live display. Save work first.
 
