@@ -239,6 +239,40 @@ then failed to start any of the 15 secondary physical CPUs. Both fresh
 boots had started all 15. The reload trial never entered the Windows
 guest. The cause of the secondary CPU failures is still open.
 
+### All 16 cores in Windows 7, 31 December 2026
+
+Glass7 `1f01efc9ba14` passed one supervised, AC-powered run on the J516c
+M3 Max. Windows 7 Professional SP1 x64 (build 7601) used 2 GiB of guest
+RAM and the same 24 GiB offline disk as the powered two-CPU retest. The
+guest used a volatile write overlay with physical storage disabled.
+
+Mu reported 12 performance and 4 efficiency cores with distinct hardware
+IDs. All 15 secondary workers confirmed translation, TSO and the shared
+clock. Windows exposed 16 CPUs to the process. G7WORK pinned a calculation
+to each CPU and verified all 16 in 359 ms with zero mismatches or timeouts.
+The system, process and verified masks were all `000000000000FFFF`.
+Every CPU recorded a positive instruction count.
+
+The desktop reported a shell, live SMC data and a valid trackpad block.
+All 4,096 GDI pixels and five display readbacks passed. Windows restored
+800×600 after switching to 1280×1024 at 32 bpp. The peak sampled chip
+temperature was 74.5 °C. Aura verified fan release, all 15 workers parked
+and the SMC acknowledged close. The USB launcher recorded a proxy error
+when the operator interrupted firmware setup after the guest had exited.
+The hypervisor confirmed all CPUs exited before the machine reset.
+
+The shell report arrived between the 370 and 375 second firmware samples.
+The earlier two-CPU repeat reached it between 105 and 110 seconds.
+Work grants depend on fan speed and temperature. This run establishes
+per-core execution. Sustained throughput and repeatability remain untested.
+
+To reproduce, use a fresh boot and the [offline profile](j516c.md#processor-and-display-checks)
+with `--smp-jit --cpus 16` on both preparation and staging, an installed disk
+with `--display-check` and the 16-CPU receipt command in the guide. The test
+used Mu `f7f88f02b73211e4451894990981be99b3d84dab` and the same diagnostic
+Aura build as the powered two-CPU retest. The Mu firmware SHA-256 was
+`7117e19daf7ec1dd5085e24a6b57aabebd15747e8f774ee5833387d3d76d45ce`.
+
 ### Offline AGX checks
 
 The first render build stopped in UEFI PrePi before CSM, GPU or disk startup.

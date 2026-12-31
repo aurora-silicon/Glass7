@@ -35,9 +35,12 @@ The built-in radio joined before Windows started. Firmware exposed an Ethernet i
 
 Early runs exposed fan spin-up timing failures and CPU access faults. The [hardware results](docs/hardware.md) distinguish the original failures from retests with the updated firmware. See the [lab guide](docs/j516c.md) for the test conditions and disk checks.
 
-Use the single-CPU translator for desktop runs. The experimental two-CPU
-Windows 7 interpreter started both processors but timed out after 30 minutes
-before the desktop test reported.
+The default is one translated CPU. On a powered J516c, Windows 7 SP1 x64
+reached the desktop and verified work on all 16 M3 Max cores with the
+experimental [offline SMP translator](docs/j516c.md#processor-and-display-checks).
+The two-CPU translator reached the shell sooner on the same disk image.
+See the [hardware results](docs/hardware.md#all-16-cores-in-windows-7-31-december-2026)
+for timing and test limits.
 
 ## Graphics on J516c
 
