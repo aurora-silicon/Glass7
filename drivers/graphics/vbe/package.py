@@ -80,7 +80,11 @@ def main():
     parser.add_argument("--miniport", type=Path, default=ROOT / "build/x64/G7VBE.SYS")
     parser.add_argument("--display", type=Path, default=ROOT / "build/x64/G7DISP.DLL")
     parser.add_argument("--probe", type=Path, default=ROOT / "build/x64/G7GFX.EXE")
+    parser.add_argument("--guest-valid-days", type=int, default=10,
+                        help="lifetime of the guest-only signing certificate (1 to 1095 days)")
     args = parser.parse_args()
+    if not 1 <= args.guest_valid_days <= 1095:
+        parser.error("guest certificate lifetime must be 1 to 1095 days")
     os.umask(0o077)
     out = args.out.resolve()
     if any((parent / ".git").exists() for parent in out.parents):
@@ -89,7 +93,8 @@ def main():
         work = Path(tmp)
         subprocess.run(["openssl", "req", "-new", "-x509", "-newkey", "rsa:2048", "-nodes",
                         "-keyout", work / "test.key", "-out", work / "test.pem",
-                        "-subj", "/CN=Glass7 disposable lab display test", "-days", "10",
+                        "-subj", "/CN=Glass7 isolated guest display test",
+                        "-days", str(args.guest_valid_days),
                         "-sha1", "-addext", "basicConstraints=critical,CA:FALSE",
                         "-addext", "keyUsage=critical,digitalSignature", "-addext",
                         "extendedKeyUsage=codeSigning"], check=True)

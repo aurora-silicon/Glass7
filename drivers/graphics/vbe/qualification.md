@@ -101,3 +101,47 @@ the framebuffer and a full Metal output comparison for each live mode.
 The guest checks five pixels and moves a marker through four overlapping
 copies before restoring the previous display mode. All drawing is confined
 to its test window. COM logs and disk images can contain guest identifiers.
+
+## Rehearsing an installed guest update
+
+A persistent test guest needs a backup of the entire Glass7 slice, the
+matched Aura/Mu pair and its launcher manifest. A guest overlay can hold
+files that are absent from the original disk. Reconstruct and validate a
+powered-off clone before changing trust. Never use a fresh lab image in
+place of the user's disk. Require matching board, GPT, seal, base, map
+generations, individual block checksums and logon hook. Refuse a dirty
+NTFS volume. A failure must leave the pre-update snapshot recoverable.
+
+Verify signing and PnP on the isolated clone, then check G7VBE, G7DISP,
+current and registry modes across a subsequent clean restart. Keep the
+installer off the finished boot path. Verify the unmodified logon hook and
+the guest's saved files before switching over. A resolution reported by the
+hypervisor is additional evidence, not proof that Explorer is responsive.
+
+Use `--guest-valid-days 1095` with `package.py` for the three-year
+isolated guest package. The default remains ten days. The locally signed
+driver is for an offline test machine. Only that Windows guest may trust
+the new code-signing leaf. Test mode reduces driver signature enforcement.
+Never put the signing key, the guest certificate or the disk in Git. Track
+the expiry date and prepare a replacement package before it expires.
+
+For a rehearsal, give a disposable QEMU clone of the existing installation
+a read-only CD with the public certificate, INF, catalog, miniport, display
+DLL and probe. Use standard VGA, the IDE disk and no network. Confirm the
+guest certificate thumbprint against the package manifest before importing
+it into the guest's Root and TrustedPublisher stores. Check
+`bcdedit /enum {current}` and only enable guest test signing with explicit
+approval. Restart if that setting changes. Use
+`pnputil -i -a D:\g7vbe.inf` with the actual CD letter. After a restart,
+require the active service, adapter and display checks above. Use Display
+Settings to select 1728×1117 at 32 bpp, confirm the change, then restart
+again. Check both current and registry settings and the Explorer shell.
+Compare both installed driver binaries with the signed package. Detach
+the CD. Never deploy the automated qualification script to the running
+installation.
+
+Keep the sealed 24 GiB base and original logon hook. See the
+[offline overlay update](../../../firmware/nvme/standalone.md#offline-update-planning)
+for how to prepare and verify the update. A matched firmware pair must
+include both VBE patches from `firmware/prepare.py`. An older PCI model
+without the DISPI BAR can leave the guest on VgaSave.

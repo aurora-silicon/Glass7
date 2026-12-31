@@ -337,3 +337,39 @@ the Windows shell on build 7601, verified work on all 16 cores, SMC
 acknowledgement and all 15 workers parked. Compare independent full hashes
 of the base image, the GPT snapshot and original EFI boot files before
 and after the test. Keep only the regular pair installed for daily use.
+
+## Offline update planning
+
+The planner accepts files only. Start with an independent backup of the
+whole Glass7 partition, the boot pair and the launcher manifest. Check
+their hashes. Use a powered-off disk. Reconstruct its 24 GiB logical image
+from the original sealed base and the newest valid page of each map pair.
+For each nonzero entry, verify the first four bytes of SHA-256 of its
+64 KiB slot, then substitute that slot for the logical line. Compute the
+live digest by feeding SHA-256 a little-endian pair of 32-bit integers
+(zero-based line number and one-based slot) followed by the complete
+line, in ascending logical line order. Use the same snapshot for the
+8 MiB maps file and the original image. Apply the guest changes to a
+separate clone and shut Windows down cleanly before planning.
+
+~~~sh
+python3.12 -B firmware/nvme/overlay_update.py --base "$SEALED_IMAGE" \
+    --before "$SNAPSHOT" --after "$UPDATED_CLONE" --seal "$BINDING/seal.bin" \
+    --maps "$SNAPSHOT_MAPS" --live-sha256 "$LIVE_SHA256" --out "$PRIVATE/plan"
+~~~
+
+The output has a contiguous run of new slots in `lines.bin`, the proposed
+pair of banks in `maps.bin`, and the hashes and one-based starting slot in
+`plan.json`. The tool leaves the sealed image and current slots intact.
+It rejects a different base, a bad line, ambiguous generations, a change
+to the boot line or insufficient contiguous tail space.
+
+Rehearse against a separate full backup copy. Exclude launchers and
+writers. Reject a changed board, GPT, seal, input map or logical image.
+Verify that every changed slot is free and every revised page is inactive
+and advances exactly one generation. Flush and verify new data before
+publishing changed pages. Flush again and reconstruct the entire logical
+image independently. Its SHA-256 must match the powered-off updated clone.
+A multi-page change is not atomic. On interruption, keep Windows stopped
+and recover from the backup. Never write a blank map or rely on a saved
+map alone once the guest has resumed writing.
