@@ -317,6 +317,47 @@ were confined to build paths and debug IDs. The rebuilt image SHA-256 was
 `8e1e73667d1bba799a93568ba38f67dccd40bb5d44192c59f8f34b69d55d04c8`.
 The timings above come from the two boots before that rebuild.
 
+### Windows 7 shadow paging on 16 cores, 31 December 2026
+
+Glass7 `7c1ad7099211` enabled Arm EL1 shadow paging for two powered
+J516c boots of Windows 7 Professional SP1 x64 build 7601. Both used
+the same disposable disk, 2 GiB guest RAM, diagnostic Aura, TSO and
+thermal scheduler as the two revised SoftTLB boots above. The guest
+had no access to internal storage. Of 96 EFI modules, only AuroraCsm
+had different executable code.
+
+| Translation | Logon script | Shell report | Disk reads | Host read time | Peak chip |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| SoftTLB | 215–220 s | 250–255 s | 13,852 | 57.64 s | 74.9 °C |
+| SoftTLB repeat | 200–205 s | 235–240 s | 13,969 | 52.92 s | 77.0 °C |
+| Arm shadow paging | 145–150 s | 165–170 s | 13,619 | 50.10 s | 79.5 °C |
+| Arm shadow paging repeat | 175–180 s | 195–200 s | 13,829 | 71.13 s | 80.6 °C |
+
+The mean of the shell interval midpoints fell from 245 to 182.5 seconds
+(25.5%). These times include the startup checks. USB read times and fan
+response varied. Two boots per profile measure this workload only.
+
+Both shadow paging runs verified the Windows affinity mask `000000000000FFFF`,
+4,096 GDI pixels, five display readbacks, mode restoration, the live SMC
+and the trackpad record. Every core reported page fills and restored
+TCR, TTBR1 and VBAR. All secondary workers parked, the SMC acknowledged
+close and Aura verified fan release.
+
+An earlier trial reached the shell but missed the serial exit command.
+The operator stopped the hypervisor after fan release. That trial lacked
+a firmware close acknowledgment and is excluded. Both completed runs
+used the new 12-second fallback after the lab completion marker. The
+reason the serial exit was missed remains open. A separate fix tags
+concurrent notifications about newly translated code pages so workers
+can detect incomplete or overwritten entries and invalidate mappings.
+
+To reproduce, follow the [offline lab guide](j516c.md#processor-and-display-checks)
+with `--smp-jit --cpus 16 --hw-mmu` for preparation and staging. Require
+`--require-hw-mmu --cpus 16 --require-display` on the Windows 7 receipt.
+Mu was `f7f88f02b73211e4451894990981be99b3d84dab` and the experimental
+firmware SHA-256 was
+`c4e5536c8a69883c29a1bfc136350e283945f8dce1d53ee59dbb7f7f22a3d67f`.
+
 ### Offline AGX checks
 
 The first render build stopped in UEFI PrePi before CSM, GPU or disk startup.
