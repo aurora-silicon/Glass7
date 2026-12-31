@@ -1506,14 +1506,6 @@ static void umd_write_pixel(const G7_RASTER_CTX *rc, const G7_PIPELINE_STATE *st
     *dst_px = px;
 }
 
-#ifdef G7_LAB_PS20
-static void umd_write_pixel(const G7_RASTER_CTX *rc, const G7_PIPELINE_STATE *st,
-                            LONG x, LONG y, UINT32 diffuse, FLOAT u, FLOAT v, FLOAT fog) {
-    umd_write_pixel_ex(rc, st, x, y, diffuse, u, v, fog, 0.0f, FALSE, NULL);
-}
-
-#endif
-
 static void umd_raster_point(const G7_RASTER_CTX *rc, const G7_PIPELINE_STATE *st,
                              const G7_SW_VERT *v) {
     LONG x = (LONG)umd_floor_to_int(v->x + 0.5f);

@@ -49,8 +49,9 @@ static BOOLEAN umd_encode_triangle(G7_DEVICE *dev, const G7_RASTER_CTX *rc,
     sample.rt_pitch = sizeof(t.color);
     sample.rt_is_xrgb = FALSE;
     sample.clip = (RECT){ 0, 0, 1, 1 };
-    umd_write_pixel(&sample, st, 0, 0, umd_pack_color(v->r, v->g, v->b, v->a),
-                    v->u, v->v, 0.0f);
+    G7_TEX_DERIV td = { .valid = TRUE, .u1 = v->u1, .v1 = v->v1 };
+    umd_write_pixel_ex(&sample, st, 0, 0, umd_pack_color(v->r, v->g, v->b, v->a),
+                       v->u, v->v, v->fog, v->z, FALSE, &td);
     if ((t.color >> 24) != 255u) return FALSE;
     t.count = 1;
     *out = t;

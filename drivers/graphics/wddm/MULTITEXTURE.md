@@ -15,6 +15,9 @@ Failure cases to exclude before raising the PS20 profile's texture limits
   Reject feedback from an active render target.
 * Textured work or varying shader inputs must never enter the opaque
   flat-color queue. Keep the CPU fallback and native receipts independent.
+* An untextured pixel shader can still read t1. Put the grid's red and
+  green channels only in TEXCOORD1. A missing coordinate must fail the
+  readback even when the queue returns valid coverage.
 * A missing COM1 tail can hide the 9Ex result. Keep the completion marker
   mandatory and leave time to drain the bridge between groups of lines.
 * The queue peak is sampled at retirement. Later submissions from the

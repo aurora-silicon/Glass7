@@ -120,7 +120,20 @@ cleanup:
 }
 
 static void verify_ring(IDirect3DDevice9 *dev) {
-    static CHECK_VERT v[3 * 2048];
+    /* No texture is bound. Constant t1 per triangle is still a shader
+     * input, and losing it on the opaque path changes every stripe. */
+    static const DWORD grid_ps[] = {
+        0xffff0200,
+        0x0200001f, 0x80000000, 0x900f0000, /* dcl v0 */
+        0x0200001f, 0x80000000, 0xb0030001, /* dcl t1.xy */
+        0x02000001, 0x800f0000, 0x90e40000, /* mov r0,v0 */
+        0x02000001, 0x80030000, 0xb0e40001, /* mov r0.xy,t1 */
+        0x02000001, 0x800f0800, 0x80e40000, /* mov oC0,r0 */
+        0x0000ffff
+    };
+    typedef struct { float x, y, z, rhw; DWORD color; float u, v, u1, v1; } GridVertex;
+    static GridVertex v[3 * 2048];
+    IDirect3DPixelShader9 *ps = NULL;
     static const UINT corner[6] = {0, 1, 3, 0, 3, 2};
     UINT matched = 0;
     HRESULT hr;
@@ -128,7 +141,7 @@ static void verify_ring(IDirect3DDevice9 *dev) {
     setup_d3d_states(dev);
     for (UINT tile = 0; tile < 1024; ++tile) {
         for (UINT i = 0; i < 6; ++i) {
-            CHECK_VERT *p = &v[tile * 6 + i];
+            GridVertex *p = &v[tile * 6 + i];
             p->x = (float)(4 * (tile % 32 + (corner[i] & 1))) - 0.5f;
             p->y = (float)(4 * (tile / 32 + (corner[i] >> 1))) - 0.5f;
             /* Negative XY makes Win7 software VP clip and split the first
@@ -139,11 +152,16 @@ static void verify_ring(IDirect3DDevice9 *dev) {
             if (p->y < 0) p->y = 0;
             p->z = 0.5f;
             p->rhw = 1;
-            p->color = stripe_color(tile / 8);
+            DWORD stripe = stripe_color(tile / 8);
+            p->color = stripe & 0xff0000ffu;
+            p->u1 = ((stripe >> 16) & 255u) / 255.0f;
+            p->v1 = ((stripe >> 8) & 255u) / 255.0f;
         }
     }
     VERIFY_DRAW(IDirect3DDevice9_Clear(dev, 0, NULL, D3DCLEAR_TARGET, 0xff080808u, 1, 0));
-    VERIFY_DRAW(IDirect3DDevice9_SetFVF(dev, D3DFVF_XYZRHW | D3DFVF_DIFFUSE));
+    VERIFY_DRAW(IDirect3DDevice9_SetFVF(dev, D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_TEX2));
+    VERIFY_DRAW(IDirect3DDevice9_CreatePixelShader(dev, grid_ps, &ps));
+    VERIFY_DRAW(IDirect3DDevice9_SetPixelShader(dev, ps));
     VERIFY_DRAW(IDirect3DDevice9_BeginScene(dev));
     /* Two complete rows per call, below the runtime's UP scratch limit. */
     for (UINT start = 0; start < 2048; start += 128) {
@@ -157,6 +175,8 @@ static void verify_ring(IDirect3DDevice9 *dev) {
     }
     if (SUCCEEDED(hr)) hr = verify_surface(dev, 1, &matched);
 cleanup:
+    IDirect3DDevice9_SetPixelShader(dev, NULL);
+    if (ps) IDirect3DPixelShader9_Release(ps);
     lb_reset("grid");
     lb_kv_hex("hr", (DWORD)hr);
     lb_kv_u32("matched", matched);
