@@ -599,7 +599,11 @@ int g7_render_encode_frame(const struct g7_render_program_meta *meta,
                                   &frame->depth, &zls_pkt))
         return G7R_ENCODE_ERR_DEPTH;
 
-    if (frame->vertex_count > G7R_MAX_VERTICES || frame->draw_count > G7R_MAX_DRAWS)
+    if (frame->texcoord_bits[1] && !frame->texcoord_bits[0])
+        return G7R_ENCODE_ERR_STRIDE;
+    const uint32_t planes = (frame->texcoord_bits[0] != NULL) + (frame->texcoord_bits[1] != NULL);
+    const size_t vertex_bytes = sizeof(struct g7_render_vertex) + planes * 16u;
+    if (frame->vertex_count > G7R_VERTEX_BUF_SIZE / vertex_bytes || frame->draw_count > G7R_MAX_DRAWS)
         return G7R_ENCODE_ERR_OVERFLOW;
     if (frame->vertex_count > 0u && frame->vertices == NULL)
         return G7R_ENCODE_ERR_ARGUMENT;
@@ -611,6 +615,9 @@ int g7_render_encode_frame(const struct g7_render_program_meta *meta,
         for (c = 0u; c < 4u; ++c) {
             if (!g7r_f32_bits_is_finite(frame->vertices[i].pos_bits[c]) ||
                 !g7r_f32_bits_is_finite(frame->vertices[i].color_bits[c]))
+                return G7R_ENCODE_ERR_DRAW;
+            if ((planes >= 1 && !g7r_f32_bits_is_finite(frame->texcoord_bits[0][i][c])) ||
+                (planes >= 2 && !g7r_f32_bits_is_finite(frame->texcoord_bits[1][i][c])))
                 return G7R_ENCODE_ERR_DRAW;
         }
     }
@@ -655,8 +662,17 @@ int g7_render_encode_frame(const struct g7_render_program_meta *meta,
         st_le32(data + G7R_CLEAR_COLOR_OFF + 4u * i, frame->clear_rgba_bits[i]);
     memcpy(data + G7R_PBE_OFF, pbe_desc, sizeof(pbe_desc));
     if (frame->vertex_count > 0u) {
-        memcpy(data + G7R_VERTEX_BUF_OFF, frame->vertices,
-               (size_t)frame->vertex_count * sizeof(struct g7_render_vertex));
+        uint8_t *dst = data + G7R_VERTEX_BUF_OFF;
+        if (!planes) {
+            memcpy(dst, frame->vertices, frame->vertex_count * vertex_bytes);
+        } else {
+            for (i = 0; i < frame->vertex_count; ++i, dst += vertex_bytes) {
+                memcpy(dst, &frame->vertices[i], sizeof(struct g7_render_vertex));
+                for (uint32_t t = 0; t < planes; ++t)
+                    memcpy(dst + sizeof(struct g7_render_vertex) + 16u * t,
+                           frame->texcoord_bits[t][i], 16u);
+            }
+        }
     }
 
     if (frame->draw_count == 0u) {

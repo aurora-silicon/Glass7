@@ -219,6 +219,9 @@ struct g7_render_frame {
     uint32_t draw_count;
     uint32_t no_vertex_clustering;
     struct g7_depth_frame_state depth;
+    /* Optional vertex input planes. The program determines whether each
+     * vertex is pos/color only, or appends one or two float4 varyings. */
+    const uint32_t (*texcoord_bits[2])[4];
 };
 
 enum g7_render_encode_result {
