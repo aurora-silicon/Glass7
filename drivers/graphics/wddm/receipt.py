@@ -191,6 +191,20 @@ def check(guest, bench=None, board=None, previous=None, *, native=False):
             require(len(matches) == 1 and matches[0], "invalid feature level probe")
             details["d3d10_1_fl91_hr"], details["d3d10_1_level"] = matches[0].groups()
 
+        display = [row for row in lines if row.startswith("D3DCHECK dwm_display ")]
+        if display:
+            match = re.fullmatch(r"D3DCHECK dwm_display matched=(?:0|1 flags=(0x[0-9A-F]{8}))", display[0])
+            require(len(display) == 1 and match, "invalid compositor display probe")
+            details["dwm_display_flags"] = match[1]
+        devices = [row for row in lines if row.startswith("D3DCHECK dwm_device ")]
+        if devices:
+            keys = ("flags", "fl101", "fl100", "fl93", "fl92", "fl91", "level")
+            pattern = "D3DCHECK dwm_device" + "".join(f" {k}=(0x[0-9A-F]{{8}})" for k in keys)
+            match = re.fullmatch(pattern, devices[0])
+            require(len(devices) == 1 and match and match[1] == "0x00000099",
+                    "invalid compositor device probe")
+            details["dwm_device"] = dict(zip(keys, match.groups()))
+
         details["shader_verified"] = False
         if any(line.startswith("d3d9_vs_hr=") for line in lines):
             created = [hr("d3d9_" + stage + "_hr") for stage in ("vdecl", "vs", "ps")]

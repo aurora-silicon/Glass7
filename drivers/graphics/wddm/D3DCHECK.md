@@ -102,7 +102,7 @@ Optional CLI flags (accept `--flag` or `/flag`, case-insensitive):
 
 Every emitted line is strictly printable ASCII, terminated by `\r\n`,
 `<= 180` bytes per line, total output strictly capped at `<= 3072` bytes
-(typical run ~2,000–2,400 bytes across 25 lines). Each line is flushed
+(the PS20 composition run uses about 2,900 bytes). Each line is flushed
 immediately upon step completion so partial runs preserve all prior results.
 
 Grammar:
@@ -121,6 +121,10 @@ D3DCHECK <tag> <key>=<value>[ <key>=<value>...]
 
 1. `begin`: `ver=1 budget_ms=<u32>`
 2. `env`: `os=<maj>.<min>.<bld> sp=<u32> arch=<64|0> rdp=<0|1> safe=<u32> desk=<0|1> disp=<w>x<h>x<bpp>@<hz> flg=0x<hex>`
+   * On Windows 7, `--request-composition` adds `dwm_display`. It repeats
+     enumeration with the SP1 compositor's flags. `matched=1` and `flags`
+     describe the same primary adapter. `matched=0` means the alternate
+     enumeration failed or named a different display.
 3. `kmt`: `api=<0|1> via=<0|1|2> open_nt=0x<hex> ok=<0|1> ver_nt=0x<hex> wddm=<u32> pci=0x<hex> vram_mb=<i32> umd_mask=<u32> umd9=<name>`
    * `via`: `0`=failed, `1`=`D3DKMTOpenAdapterFromGdiDisplayName`, `2`=`D3DKMTOpenAdapterFromHdc`
    * `wddm`: `1000`=WDDM 1.0, `1102`=1.1 prerelease, `1105`=1.1 release, `1200`=1.2
@@ -130,6 +134,12 @@ D3DCHECK <tag> <key>=<value>[ <key>=<value>...]
      creating a BGRA-capable device at feature level 9_1. `level` is zero
      if no device was returned. This is an independent compatibility
      probe and does not establish why DWM did or did not start.
+   * On Windows 7, `dwm_device` records the SP1 compositor's device flags
+     and the HRESULTs from hardware device creation at feature levels
+     10_1, 10_0, 9_3, 9_2 and 9_1. `level` identifies the first returned
+     device. A zero level means none was returned. Lower levels after
+     success stay at `0xFFFFFFFF`. This diagnostic never falls back to
+     WARP or changes the composition verdict.
 4. `dxgi`: `dll=<0|1> fac_hr=0x<hex> n=<u32> vid=0x<hex4> did=0x<hex4> vram_mb=<u32> luid_match=<0|1>`
 5. `wnd`: `ok=<0|1> client=<w>x<h> frame=<w>x<h> dpi=<0|1>`
 6. `theme`: `dll=<0|1> active=<0|1> app=<0|1> name_hr=0x<hex> aero=<0|1>`

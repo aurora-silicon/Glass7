@@ -127,7 +127,10 @@ profile is for disposable testing and cannot claim full Shader Model 2
 or Direct3D 10 support.
 
 The extra probe attempts D3D10CreateDevice1 with BGRA support at feature
-level 9_1 on the DXGI adapter matching KMT. It also asks Windows 7 to enable
+level 9_1 on the DXGI adapter matching KMT. On Windows 7 it also tests
+the device flags used by SP1 dwmcore across feature levels 10_1 through
+9_1 and records the primary display state seen with the compositor's
+enumeration flags. The probe asks Windows 7 to enable
 composition if it is off. Check the HRESULT, the subsequent composition
 state and both live glass tests independently. The trial leaves theme and
 Windows assessment settings alone.

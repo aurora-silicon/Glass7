@@ -981,6 +981,25 @@ static void probe_env(void) {
     lb_u64((uint64_t)disp_hz);
     lb_kv_hex("flg", disp_flg);
     lb_emit();
+
+    /* Windows 7 SP1's GDI composition check enumerates with a different
+     * flag from standard display discovery. Record the same adapter's
+     * raw state separately. This never changes the qualification result. */
+    if (g_ctx.request_composition && found_primary &&
+        g_ctx.os_ver.dwMajorVersion == 6 && g_ctx.os_ver.dwMinorVersion == 1) {
+        DISPLAY_DEVICEW *dev = &g_ctx.disp_dev;
+        zero_bytes(dev, sizeof(*dev));
+        dev->cb = sizeof(*dev);
+        lb_reset("dwm_display");
+        if (EnumDisplayDevicesW(NULL, idx, dev, 2u) &&
+            !lstrcmpiW(dev->DeviceName, g_ctx.primary_dev)) {
+            lb_kv_u32("matched", 1);
+            lb_kv_hex("flags", dev->StateFlags);
+        } else {
+            lb_kv_u32("matched", 0);
+        }
+        lb_emit();
+    }
 }
 
 /* ---- Step 2: Kernel WDDM (D3DKMT) & System32 DXGI Identity ---- */
@@ -1023,6 +1042,44 @@ static void probe_compositor_device(IDXGIAdapter *adapter) {
                 if (SUCCEEDED(hr) && dev) {
                     level = (uint32_t)ID3D10Device1_GetFeatureLevel(dev);
                     ID3D10Device1_Release(dev);
+                }
+
+                /* SP1 dwmcore tries D3D10.1 on the display adapter with
+                 * different flags from the BGRA test. Check each level
+                 * independently of registry policy or DWM's driver list.
+                 * Do not use a successful Create as evidence of Glass. */
+                if (g_ctx.os_ver.dwMajorVersion == 6 && g_ctx.os_ver.dwMinorVersion == 1) {
+                    static const D3D10_FEATURE_LEVEL1 levels[] = {
+                        D3D10_FEATURE_LEVEL_10_1, D3D10_FEATURE_LEVEL_10_0,
+                        D3D10_FEATURE_LEVEL_9_3, D3D10_FEATURE_LEVEL_9_2,
+                        D3D10_FEATURE_LEVEL_9_1
+                    };
+                    const UINT flags = D3D10_CREATE_DEVICE_SINGLETHREADED |
+                        D3D10_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS |
+                        D3D10_CREATE_DEVICE_ALLOW_NULL_FROM_MAP |
+                        D3D10_CREATE_DEVICE_PREVENT_ALTERING_LAYER_SETTINGS_FROM_REGISTRY;
+                    static const char *const keys[] = {"fl101", "fl100", "fl93", "fl92", "fl91"};
+                    UINT actual = 0;
+                    g_step = "dwm_device";
+                    /* Preserve room for the summary in the 3 KiB serial budget. */
+                    lb_reset("dwm_device");
+                    lb_kv_hex("flags", flags);
+                    for (UINT i = 0; i < sizeof(levels) / sizeof(*levels); ++i) {
+                        if (actual) {
+                            lb_kv_hex(keys[i], CHK_UNATTEMPTED);
+                            continue;
+                        }
+                        dev = NULL;
+                        hr = create(adapter, D3D10_DRIVER_TYPE_HARDWARE, NULL, flags,
+                                    levels[i], D3D10_1_SDK_VERSION, &dev);
+                        if (SUCCEEDED(hr) && dev) {
+                            actual = ID3D10Device1_GetFeatureLevel(dev);
+                            ID3D10Device1_Release(dev);
+                        }
+                        lb_kv_hex(keys[i], (uint32_t)hr);
+                    }
+                    lb_kv_hex("level", actual);
+                    lb_emit();
                 }
             }
             FreeLibrary(mod);

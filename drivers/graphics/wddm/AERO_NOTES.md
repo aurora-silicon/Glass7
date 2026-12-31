@@ -52,3 +52,43 @@ off and zero color deltas. The same run passed ten Metal triangle
 checks and seven software texture samples. This reproduces the event
 without relying on QEMU's interrupt limitations. The service restart
 was confined to disposable snapshots.
+
+## Reproducing hardware device creation on Windows 7 SP1
+
+The original feature-level 9_1 request used BGRA support. The installed
+SP1 build of dwmcore uses a different set of flags. Using matching
+public symbols, we identified two separate checks that can report event
+9007. The GDI check tests bit 23 of the display flags when enumerating
+with argument 2. The media integration layer checks the capabilities
+returned by the composition engine. That engine looks up the adapter
+by LUID and queries device capabilities using a Direct3D 10.1 device.
+An event number alone cannot distinguish the two failures.
+
+Run `D3DCHECK.EXE --request-composition` on disposable PS20 media and
+capture the entire serial log. The new `dwm_display` line compares the
+primary display name from both enumerations. The new `dwm_device` line
+reports the results of calling D3D10CreateDevice1 on the adapter whose
+LUID matches KMT. The probe uses hardware devices and the observed SP1
+flags (0x99). It tries every candidate from 10_1 down to 9_1 until one
+succeeds. This probes the API independently of DWM's driver policy.
+The compositor itself can skip levels based on that policy.
+
+Both QEMU and Aurora CSM reported ordinary display flags 0x00000005
+and alternate flags 0x00900005 on the same primary adapter. Bit 23
+was present. The expanded diagnostic ran in emulator snapshots only.
+
+| Feature level | QEMU | Aurora CSM |
+| --- | --- | --- |
+| 10_1 and 10_0 | 0x887A0004 | 0x887A0004 |
+| 9_3, 9_2 and 9_1 | 0x8007000E | 0x80004002 |
+
+Neither emulator could create a hardware device at any of the five
+levels. This rules out changing just the BGRA request flags as a fix
+on these builds. The results do not prove which call failed inside the
+live DWM process. On J516c the original BGRA request and live glass
+checks failed. Its capture predates this expanded diagnostic.
+
+Track `direct3d.dwm_device` in the JSON receipt as the driver gains
+multiple texture stages, volume textures, depth and stencil support.
+Keep the display and API checks separate from `--require-aero`. Only
+actual composition and a changing background qualify the glass path.
