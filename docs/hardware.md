@@ -560,6 +560,60 @@ the J516c and that movement felt smoother. Opening Windows Explorer took
 an estimated 15–60 seconds. This was a visual observation. The earlier
 shell and off-screen GDI checks do not measure folder launch latency.
 
+### Explorer launches on J516c
+
+On 31 December 2026, three AC-powered boots used the direct display path
+at `53601bf`, the Aura and Mu revisions above, and the same disposable
+Windows 7 Professional SP1 x64 image (7601). All 16 CPUs used hardware
+shadow paging and TSO. Each boot used a fresh write layer in RAM over the
+same NVMe base and startup probe. The test excludes persistent write
+latency. Starting temperatures differed by up to 1.8 °C and Windows
+startup work overlapped the probe. Each row represents one boot.
+
+| Fan policy | First responsive folder | Second | Third | Peak sampled temperature |
+| --- | ---: | ---: | ---: | ---: |
+| Original | 66.750 s | 15.704 s | 6.406 s | 75.7 °C |
+| Earlier start only | 28.484 s | 26.157 s | 24.859 s | 74.2 °C |
+| Earlier start and lower release temperature | 35.656 s | 8.906 s | 11.578 s | 71.8 °C |
+
+The first window became visible after 38.485, 13.578 and 21.500 seconds
+respectively. The original first launch ran while the 15 workers shared
+one CPU's worth of time. The boot CPU has a separate budget. Starting
+cooling earlier helped, but with the original release temperature the
+fans stopped again and the worker budget dropped from five to one.
+With the revised release temperature all samples during the three
+launches showed a budget of five. The third launch still took longer
+than on the original run. Substantial latency remains even with the
+higher worker budget and all guest writes in RAM.
+
+The [standalone cooling patch](../firmware/nvme/aura-j516c-cooling.patch)
+changes the AC start thresholds from 74/75 °C to 68/69 °C (confirmed
+stopped rotors / other eligible states). It cancels a pending wake below
+62 °C instead of 70 °C. The final version also lowers the 20-second
+release threshold from 65 °C to 59 °C. Fan speed verification, thermal
+limits, scheduler settings and disk flushes are unchanged.
+
+To repeat on a disposable image, start the probe at logon with no folder
+windows open. Wait six seconds, then wait for the shell and a responsive
+taskbar. Exclude those waits. Time `explorer.exe C:\` with `GetTickCount`,
+polling every 35 ms for a visible `CabinetWClass` and its visible
+`SHELLDLL_DefView`. Require both to answer `WM_NULL` within 150 ms each.
+Fail after 90 seconds. Close the test window, wait two seconds and repeat
+twice. Thumbnail loading may continue after the window responds.
+Record the guest times and worker budget samples before restarting.
+
+All three runs exited through Windows, parked 15 workers and acknowledged
+SMC closure. Both saved map banks and all 3,007 live data blocks matched
+before and after each boot. The full base, GPT and original boot files
+also matched after the series.
+
+| Private artifact | SHA-256 |
+| --- | --- |
+| Explorer probe | `92a14e9666ef6fbf2a08dc795d6b171c1064f7a3294c15ba57a8246c191c0f69` |
+| Original receipt | `655a955257e54f6398269b866d2c4ec42f970651f18c900b0c44b3aed306005a` |
+| Earlier start receipt | `5ee79e17ba4c3b08d5eb9cd8b643182d808794ec1b09a3dcb4a74dc38951127f` |
+| Revised cooling receipt | `d4c7a7db72cc668986c55f7b818bd97e17ec71d8f812198f9dc05910fd860b2f` |
+
 ### Offline AGX checks
 
 The first render build stopped in UEFI PrePi before CSM, GPU or disk startup.
