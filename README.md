@@ -86,7 +86,14 @@ Qualify it on a [disposable disk with XDDM](firmware/agx/present/#repeating-the-
 before enabling [installed GPU presentation](firmware/nvme/standalone.md#installed-g15c-presentation).
 [Paired USB maintenance](tools/console/README.md#installed-usb-maintenance)
 is a separate opt-in for Windows diagnostics and signed display updates.
-It provides no Direct3D, Aero or guest GPU interface.
+The standalone XDDM driver has no guest GPU interface.
+
+The [Windows 7 graphics lab](tools/aero/) has two separate configurations.
+The standalone guest can run an x64 application with software Direct3D.
+On an Apple Silicon Mac running macOS, a separate Windows disk can use
+a VMware SVGA 3D adapter for hardware-backed Direct3D 9Ex and Aero Glass.
+Build the guest checks with `make aero-x64`. Neither configuration changes
+the installed Glass7 display package.
 
 ## Build
 

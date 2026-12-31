@@ -58,3 +58,15 @@ bridge-x64 smc-x64 wifi-x64 graphics-x64 network-x64:
 vbe-x64: graphics-x64
 	$(MAKE) -C drivers/graphics/vbe all
 	$(MAKE) -C drivers/graphics/vbe/dll all
+
+.PHONY: glass-x64
+glass-x64: build/x64/G7GLASS.EXE
+
+build/x64/G7GLASS.EXE: tools/aero/glass.c
+	mkdir -p build/x64
+	$(CC64) $(FLAGS) -Wl,--entry,entry -o $@ $< -ldwmapi -luxtheme -lgdi32 -luser32 -lkernel32
+
+.PHONY: aero-x64
+aero-x64: glass-x64
+	$(MAKE) -C tools/d3dprobe CC="$(CC64)" all
+	$(MAKE) -C tools/d3d11 CC64="$(CC64)" all
