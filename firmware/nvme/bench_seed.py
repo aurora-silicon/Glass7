@@ -1,6 +1,5 @@
 """Encode a small disposable guest delta, bound to an existing Glass7 seal."""
 import argparse
-import gzip
 from hashlib import sha256
 import os
 from pathlib import Path
@@ -17,10 +16,9 @@ def array(name, data):
     return "static const u8 " + name + "[] = {\n" + ",\n".join(rows) + "\n};\n"
 
 
-def generate(base, bench, seal_file, output, chunks=None, compress=False):
-    require(not compress or chunks is not None, "compression requires external chunks")
-    # The compressed lab profile has 320 MiB of RAM, split evenly with COW.
-    max_lines = 2560 if compress else 2048
+def generate(base, bench, seal_file, output, chunks=None, sparse=False):
+    require(not sparse or chunks is not None, "sparse pages require external chunks")
+    pages = []
     for path, size in ((base, IMAGE), (bench, IMAGE), (seal_file, SECTOR)):
         require(not path.is_symlink() and path.is_file() and path.stat().st_size == size,
                 "expected regular inputs with exact sizes")
@@ -44,9 +42,20 @@ def generate(base, bench, seal_file, output, chunks=None, compress=False):
             if old == new:
                 continue
             require(offset > 0, "changed boot line")
+            if sparse:
+                mask = 0
+                start = len(data) // 4096
+                for i in range(0, LINE, 4096):
+                    if old[i:i+4096] != new[i:i+4096]:
+                        require(len(data) < 128 << 20, "reserve half the RAM for guest writes")
+                        mask |= 1 << (i // 4096)
+                        data.extend(new[i:i+4096])
+                indices.append(offset // LINE)
+                pages.append((start, mask))
+                continue
             changed.update(new)
             if chunks is not None:
-                require(len(indices) < max_lines, "reserve half the RAM for guest writes")
+                require(len(indices) < 2048, "leave at least 128 MiB for RAM writes")
                 indices.append(offset // LINE)
                 data.extend(new)
                 continue
@@ -56,6 +65,10 @@ def generate(base, bench, seal_file, output, chunks=None, compress=False):
                     require(len(indices) <= 512, "image delta exceeds 256 KiB")
                     data.extend(new[i:i+UNIT])
     require(indices and original.digest() == seal[48:80], "empty delta or wrong base image")
+    if sparse:
+        require(len(indices) < 32768, "too many sparse lines")
+        data.extend(bytes(-len(data) % LINE))
+        changed.update(data)
     os.umask(0o077)
     with output.open("x") as dst:
         dst.write(array("g7_seed_seal", sha256(seal).digest()))
@@ -64,17 +77,15 @@ def generate(base, bench, seal_file, output, chunks=None, compress=False):
             # Read only the paired disposable image. Never export the user's overlay.
             chunks.mkdir(mode=0o700)
             stride = 8 << 20
-            digests = bytearray()
             for i in range(0, len(data), stride):
-                payload = data[i:i+stride]
-                if compress:
-                    payload = gzip.compress(payload, compresslevel=1, mtime=0)
-                    digests.extend(sha256(payload).digest())
                 with (chunks / f"G7S{i // stride:02d}.BIN").open("xb") as chunk:
-                    chunk.write(payload)
-            if compress:
-                dst.write("#define G7_GZIP_SEED\n")
-                dst.write(array("g7_chunk_hash", digests))
+                    chunk.write(data[i:i+stride])
+            if sparse:
+                dst.write(f"#define G7_SPARSE_SLOTS {len(data) // LINE}U\n")
+                dst.write("static const struct { u16 first, mask; } g7_pages[] = {\n")
+                for start, mask in pages:
+                    dst.write(f"{{{start},0x{mask:04x}}},\n")
+                dst.write("};\n")
             dst.write("#define G7_CHUNK_SEED\n")
             dst.write("static const u32 g7_line[] = {\n")
             for i in range(0, len(indices), 16):
@@ -92,6 +103,6 @@ if __name__ == "__main__":
     for key in ("base", "bench", "seal", "out"):
         p.add_argument("--" + key, type=Path, required=True)
     p.add_argument("--chunks", type=Path, help="external RAM seed for a preinstalled lab driver")
-    p.add_argument("--gzip", action="store_true", help="compress chunks for the 320 MiB RAM trial")
+    p.add_argument("--sparse", action="store_true", help="pack changed 4 KiB pages in the RAM seed")
     args = p.parse_args()
-    generate(args.base, args.bench, args.seal, args.out, args.chunks, args.gzip)
+    generate(args.base, args.bench, args.seal, args.out, args.chunks, args.sparse)
