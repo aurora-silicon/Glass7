@@ -6,7 +6,14 @@
 #include "g7_bench.h"
 #define G7_RAM_ONLY
 #define G7_TRACE (G7_LAST + 1)
+#ifdef G7_GZIP_SEED
+#include "tinf/tinf.h"
+#define G7_RAM_SLOTS 5120U
+_Static_assert(sizeof(g7_chunk_hash) == 32 * ((ARRAY_SIZE(g7_line) + 127) / 128),
+               "each packed 8 MiB seed chunk needs a digest");
+#else
 #define G7_RAM_SLOTS 4096U
+#endif
 #define G7_UNIT 512U
 
 static u8 *g7_tmp;
@@ -22,6 +29,28 @@ _Static_assert(ARRAY_SIZE(g7_line) > 0 && ARRAY_SIZE(g7_line) <= G7_RAM_SLOTS / 
 extern int rust_load_image(const char *, void **, size_t *, bool *, char *, size_t);
 extern void rust_free_image(void *, size_t);
 static bool g7_seed_ready;
+
+static bool g7_unpack_chunk(u32 index, u8 *dest, size_t want, const void *image, size_t bytes)
+{
+#ifdef G7_GZIP_SEED
+    /* Authenticate the packed data before decoding it. The full, unpacked
+     * seed is checked independently in g7_recover before Windows reads it. */
+    if (index >= sizeof(g7_chunk_hash) / 32 || !bytes || bytes > (9U << 20))
+        return false;
+    u8 digest[32];
+    aura_sha256(image, bytes, digest);
+    if (memcmp(digest, g7_chunk_hash + index * 32, 32))
+        return false;
+    unsigned int in = bytes, out = want;
+    return tinf_gzip_uncompress(dest, &out, image, &in) == TINF_OK && in == bytes && out == want;
+#else
+    (void)index;
+    if (bytes != want)
+        return false;
+    memcpy(dest, image, bytes);
+    return true;
+#endif
+}
 
 bool hv_g7_stage_seed(const char *spec)
 {
@@ -45,10 +74,9 @@ bool hv_g7_stage_seed(const char *spec)
         if (len <= 0 || (size_t)len >= sizeof(path) ||
             rust_load_image(path, &image, &bytes, NULL, NULL, 0) || !image)
             return false;
-        if (bytes == want)
-            memcpy(g7_tmp + done, image, bytes);
+        bool loaded = g7_unpack_chunk((u32)i, g7_tmp + done, want, image, bytes);
         rust_free_image(image, bytes);
-        if (bytes != want)
+        if (!loaded)
             return false;
         done += bytes;
     }

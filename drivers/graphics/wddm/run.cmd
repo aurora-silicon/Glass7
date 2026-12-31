@@ -1,0 +1,65 @@
+@echo off
+setlocal EnableExtensions DisableDelayedExpansion
+if /i not "%~dp0"=="C:\Glass7\" exit /b 64
+if /i not "%PROCESSOR_ARCHITECTURE%"=="AMD64" exit /b 64
+cd /d C:\Glass7\G7LAB || exit /b 64
+if not exist disposable.nt6 exit /b 65
+ver | findstr /l /c:"6.1.7601" >nul || exit /b 64
+if exist wddm.done exit /b 65
+if exist wddm.ready goto verify
+if exist wddm.attempt exit /b 65
+if not exist D:\g7w11.inf exit /b 65
+bcdedit /enum {current} | findstr /i /r /c:"testsigning *Yes" >nul || exit /b 65
+> wddm.attempt echo 1
+certutil -dump D:\lab.cer >cert.txt 2>&1 || goto failed
+set "fp="
+for /f "tokens=1,* delims=:" %%A in ('findstr /i /c:"Cert Hash(sha1):" cert.txt') do set "fp=%%B"
+if /i not "%fp: =%"=="@CERT@" goto failed
+certutil -f -addstore Root D:\lab.cer >>cert.txt 2>&1 || goto failed
+certutil -f -addstore TrustedPublisher D:\lab.cer >>cert.txt 2>&1 || goto failed
+pnputil -i -a D:\g7w11.inf >pnp.txt 2>&1
+set "rc=%errorlevel%"
+echo G7W11 install=%rc% >\\.\COM1
+if not "%rc%"=="0" if not "%rc%"=="3010" goto failed
+copy /y D:\G7WDDM.EXE . >nul || goto failed
+copy /y D:\G7D3D.EXE . >nul || goto failed
+copy /y D:\G7GFX.EXE . >nul || goto failed
+copy /y D:\G7GLASS.EXE . >nul || goto failed
+> wddm.ready echo 1
+rem Clean shutdown, then boot the installed lab copy with writes discarded.
+shutdown.exe /s /t 2
+exit /b
+:verify
+> wddm.done echo 1
+echo G7W11 begin >\\.\COM1
+sc.exe query G7W11 >svc.txt
+findstr /c:"STATE" svc.txt >\\.\COM1
+G7WDDM.EXE >kmt.txt
+set "rc=%errorlevel%"
+type kmt.txt >\\.\COM1
+set "attempt=0"
+:wait
+set /a attempt+=1 >nul
+tasklist /fi "IMAGENAME eq explorer.exe" /nh | findstr /i /b "explorer.exe" >nul && goto draw
+if %attempt% geq 12 goto no_shell
+ping -n 2 127.0.0.1 >nul
+goto wait
+:no_shell
+echo G7W11 shell=0 >\\.\COM1
+goto end
+:draw
+echo G7W11 shell=1 >\\.\COM1
+G7GFX.EXE surface /hold:2200 >screen.txt 2>&1
+findstr /b /l "LIVE_ READBACK_ RESTORED= RESULT= REASON=" screen.txt >\\.\COM1
+G7GLASS.EXE >glass.txt 2>&1
+findstr /b /l "G7GLASS" glass.txt >\\.\COM1
+G7D3D.EXE >graphics.txt 2>&1
+findstr /b /l "wddm_ver= wddm_detected= d3d9_hal_ok= d3d9ex_ok= probe_complete=" graphics.txt >\\.\COM1
+:end
+echo G7W11 end kmt_exit=%rc% >\\.\COM1
+shutdown.exe /r /t 4
+exit /b
+:failed
+echo G7W11 install_failed >\\.\COM1
+shutdown.exe /s /t 2
+exit /b 1

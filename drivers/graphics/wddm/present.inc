@@ -1,0 +1,340 @@
+/* One ordered software queue and optional virtual PCI interrupt. */
+static BOOLEAN G7InterruptRoutine(IN_CONST_PVOID ctx, IN_ULONG message) {
+    ADAPTER *a = ctx;
+    if (!a->irq || !a->regs)
+        return FALSE;
+    volatile ULONG *io = (volatile ULONG *)((PUCHAR)a->regs + 0x600);
+    ULONG mask = READ_REGISTER_ULONG(io + 1) & READ_REGISTER_ULONG(io + 2) & 3;
+    if (!mask)
+        return FALSE;
+    UINT fence = READ_REGISTER_ULONG(io + 3);
+    WRITE_REGISTER_ULONG(io + 1, mask);
+    if (mask & 1) {
+        DXGKARGCB_NOTIFY_INTERRUPT_DATA n = {0};
+        n.InterruptType = DXGK_INTERRUPT_DMA_COMPLETED;
+        n.DmaCompleted.SubmissionFenceId = fence;
+        a->completed = fence;
+        a->k.DxgkCbNotifyInterrupt(a->k.DeviceHandle, &n);
+    }
+    if (mask & 2) {
+        DXGKARGCB_NOTIFY_INTERRUPT_DATA n = {0};
+        n.InterruptType = DXGK_INTERRUPT_CRTC_VSYNC;
+        n.CrtcVsync.VidPnTargetId = 0;
+        n.CrtcVsync.PhysicalAddress.QuadPart = a->offset;
+        n.CrtcVsync.PhysicalAdapterMask = 1;
+        a->k.DxgkCbNotifyInterrupt(a->k.DeviceHandle, &n);
+    }
+    a->k.DxgkCbQueueDpc(a->k.DeviceHandle);
+    return TRUE;
+}
+static void G7DpcRoutine(IN_CONST_PVOID ctx) {
+    ADAPTER *a = ctx;
+    a->k.DxgkCbNotifyDpc(a->k.DeviceHandle);
+}
+static NTSTATUS G7ControlInterrupt(IN_CONST_HANDLE ctx, IN_CONST_DXGK_INTERRUPT_TYPE type,
+                                   IN_BOOLEAN on) {
+    ADAPTER *a = ctx;
+    trace("ControlInterrupt", type);
+    if (type != DXGK_INTERRUPT_CRTC_VSYNC)
+        return STATUS_NOT_SUPPORTED;
+    if (!a->irq || !a->regs)
+        return STATUS_NOT_SUPPORTED;
+    volatile ULONG *io = (volatile ULONG *)((PUCHAR)a->regs + 0x600);
+    WRITE_REGISTER_ULONG(io + 2, on ? 3 : 1);
+    return STATUS_SUCCESS;
+}
+
+/* Command records are kernel private. No user pointers survive submission. */
+typedef struct {
+    UINT dst, src, dst_pitch, src_pitch, width, height, color;
+    BOOLEAN fill;
+} BLIT;
+typedef struct {
+    UINT count, src_base, dst_base, src_index, dst_index;
+    BLIT rects[256];
+} BATCH;
+static BOOLEAN inside(RECT r, UINT width, UINT height) {
+    return r.left >= 0 && r.top >= 0 && r.right > r.left && r.bottom > r.top &&
+           (UINT)r.right <= width && (UINT)r.bottom <= height;
+}
+// The runtime may skip Patch for already resident allocations. Always initialize
+// the current GPU offsets, then ask VidMm for relocation if residency changes.
+static void references(BATCH *batch, const DXGK_ALLOCATIONLIST *list, UINT src, UINT dst,
+                       ULONG *words, D3DDDI_PATCHLOCATIONLIST **patch) {
+    batch->src_index = src;
+    batch->dst_index = dst;
+    batch->src_base = 0;
+    if (src != MAXULONG) {
+        batch->src_base = list[src].SegmentId ? list[src].PhysicalAddress.LowPart : MAXULONG;
+        *(*patch)++ =
+            (D3DDDI_PATCHLOCATIONLIST){.AllocationIndex = src, .SlotId = 0, .PatchOffset = 0};
+    }
+    batch->dst_base = list[dst].SegmentId ? list[dst].PhysicalAddress.LowPart : MAXULONG;
+    *(*patch)++ = (D3DDDI_PATCHLOCATIONLIST){.AllocationIndex = dst, .SlotId = 1, .PatchOffset = 4};
+    words[0] = batch->src_base;
+    words[1] = batch->dst_base;
+}
+static NTSTATUS G7RenderKm(IN_CONST_HANDLE ctx, INOUT_PDXGKARG_RENDER q) {
+    trace("RenderKm", q->CommandLength);
+    if (!q->pDmaBufferPrivateData || q->DmaBufferPrivateDataSize < sizeof(BATCH) ||
+        q->DmaSize < 8 || !q->pDmaBuffer || !q->pAllocationList || !q->pCommand ||
+        !q->pPatchLocationListOut || q->PatchLocationListOutSize < 2 ||
+        q->MultipassOffset >= q->CommandLength)
+        return STATUS_INVALID_PARAMETER;
+    UINT left = q->CommandLength - q->MultipassOffset;
+    if (left < 8)
+        return STATUS_INVALID_USER_BUFFER;
+    const DXGK_RENDERKM_COMMAND *cmd =
+        (const DXGK_RENDERKM_COMMAND *)((const UCHAR *)q->pCommand + q->MultipassOffset);
+    if (cmd->CommandSize > left || cmd->CommandSize < 8)
+        return STATUS_INVALID_USER_BUFFER;
+    trace("Opcode", cmd->OpCode);
+    trace("commandBytes", cmd->CommandSize);
+    UINT src = MAXULONG, dst = MAXULONG, count = 0, color = 0;
+    RECT dr = {0}, sr = {0};
+    const RECT *clips = NULL;
+    if (cmd->OpCode == DXGK_GDIOP_BITBLT) {
+        if (cmd->CommandSize < 8 + sizeof(DXGK_GDIARG_BITBLT))
+            return STATUS_INVALID_USER_BUFFER;
+        const DXGK_GDIARG_BITBLT *b = &cmd->Command.BitBlt;
+        if (b->Rop != DXGK_GDIROP_SRCCOPY)
+            return STATUS_INVALID_PARAMETER;
+        src = b->SrcAllocationIndex;
+        dst = b->DstAllocationIndex;
+        sr = b->SrcRect;
+        dr = b->DstRect;
+        count = b->NumSubRects;
+        clips = b->pSubRects;
+    } else if (cmd->OpCode == DXGK_GDIOP_COLORFILL) {
+        if (cmd->CommandSize < 8 + sizeof(DXGK_GDIARG_COLORFILL))
+            return STATUS_INVALID_USER_BUFFER;
+        const DXGK_GDIARG_COLORFILL *f = &cmd->Command.ColorFill;
+        if (f->Rop != DXGK_GDIROPCF_PATCOPY)
+            return STATUS_INVALID_PARAMETER;
+        dst = f->DstAllocationIndex;
+        dr = f->DstRect;
+        count = f->NumSubRects;
+        clips = f->pSubRects;
+        color = f->Color;
+    } else
+        return STATUS_INVALID_PARAMETER;
+    if (dst >= q->AllocationListSize || (src != MAXULONG && src >= q->AllocationListSize))
+        return STATUS_INVALID_HANDLE;
+    const SURFACE *d = q->pAllocationList[dst].hDeviceSpecificAllocation;
+    const SURFACE *s = src == MAXULONG ? NULL : q->pAllocationList[src].hDeviceSpecificAllocation;
+    if (!d || (src != MAXULONG && !s))
+        return STATUS_INVALID_HANDLE;
+    BATCH *batch = q->pDmaBufferPrivateData;
+    if (count > RTL_NUMBER_OF(batch->rects))
+        return STATUS_INVALID_PARAMETER;
+    if (count) {
+        ULONG_PTR offset = (ULONG_PTR)clips - (ULONG_PTR)cmd;
+        if (offset > cmd->CommandSize || count * sizeof(RECT) > cmd->CommandSize - offset)
+            return STATUS_INVALID_USER_BUFFER;
+    } else {
+        clips = &dr;
+        count = 1;
+    }
+    batch->count = count;
+    for (UINT i = 0; i < count; i++) {
+        const RECT *r = clips + i;
+        if (!inside(*r, d->width, d->height))
+            return STATUS_INVALID_PARAMETER;
+        BLIT *b = batch->rects + i;
+        b->dst = r->top * d->pitch + r->left * 4;
+        b->dst_pitch = d->pitch;
+        b->width = r->right - r->left;
+        b->height = r->bottom - r->top;
+        b->fill = !s;
+        b->color = color;
+        if (s) {
+            INT64 x = (INT64)r->left - dr.left + sr.left, y = (INT64)r->top - dr.top + sr.top;
+            if (x < 0 || y < 0 || x + b->width > s->width || y + b->height > s->height)
+                return STATUS_INVALID_PARAMETER;
+            b->src_pitch = s->pitch;
+            b->src = (UINT)y * s->pitch + (UINT)x * 4;
+        }
+    }
+    references(batch, q->pAllocationList, src, dst, q->pDmaBuffer, &q->pPatchLocationListOut);
+    q->pDmaBuffer = (PUCHAR)q->pDmaBuffer + 8;
+    q->pDmaBufferPrivateData = batch + 1;
+    if (cmd->CommandSize == left)
+        return STATUS_SUCCESS;
+    q->MultipassOffset += cmd->CommandSize;
+    return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
+}
+static NTSTATUS G7Present(IN_CONST_HANDLE ctx, INOUT_PDXGKARG_PRESENT p) {
+    trace("Present", p->Flags.Value);
+    if (!p->pDmaBufferPrivateData || p->DmaBufferPrivateDataSize < sizeof(BATCH) ||
+        p->DmaSize < 8 || !p->pDmaBuffer || !p->pAllocationList)
+        return STATUS_INVALID_PARAMETER;
+    if (p->Flags.Value != 1 && p->Flags.Value != 2)
+        return STATUS_NOT_SUPPORTED;
+    const SURFACE *dst =
+        p->pAllocationList[DXGK_PRESENT_DESTINATION_INDEX].hDeviceSpecificAllocation;
+    const SURFACE *src =
+        p->Flags.Blt ? p->pAllocationList[DXGK_PRESENT_SOURCE_INDEX].hDeviceSpecificAllocation
+                     : NULL;
+    if (!dst || !inside(p->DstRect, dst->width, dst->height))
+        return STATUS_INVALID_PARAMETER;
+    if (p->Flags.Blt && (!src || !inside(p->SrcRect, src->width, src->height) ||
+                         p->DstRect.right - p->DstRect.left != p->SrcRect.right - p->SrcRect.left ||
+                         p->DstRect.bottom - p->DstRect.top != p->SrcRect.bottom - p->SrcRect.top))
+        return STATUS_NOT_SUPPORTED;
+    BATCH *batch = p->pDmaBufferPrivateData;
+    UINT total = p->SubRectCnt ? p->SubRectCnt : 1;
+    if (p->MultipassOffset >= total || (p->SubRectCnt && !p->pDstSubRects))
+        return STATUS_INVALID_PARAMETER;
+    batch->count = 0;
+    UINT i = p->MultipassOffset;
+    for (; i < total && batch->count < RTL_NUMBER_OF(batch->rects); i++) {
+        RECT r = p->SubRectCnt ? p->pDstSubRects[i] : p->DstRect;
+        if (!inside(r, dst->width, dst->height) || r.left < p->DstRect.left ||
+            r.top < p->DstRect.top || r.right > p->DstRect.right || r.bottom > p->DstRect.bottom)
+            return STATUS_INVALID_PARAMETER;
+        BLIT *b = &batch->rects[batch->count++];
+        b->dst_pitch = dst->pitch;
+        b->dst = r.top * dst->pitch + r.left * 4;
+        b->height = r.bottom - r.top;
+        b->width = r.right - r.left;
+        b->fill = p->Flags.ColorFill;
+        b->color = p->Color;
+        if (src) {
+            b->src_pitch = src->pitch;
+            b->src = (p->SrcRect.top + r.top - p->DstRect.top) * src->pitch +
+                     (p->SrcRect.left + r.left - p->DstRect.left) * 4;
+        }
+    }
+    // VidMm uses these references to make both surfaces resident before Patch.
+    if (!p->pPatchLocationListOut || p->PatchLocationListOutSize < (src ? 2u : 1u))
+        return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
+    references(batch, p->pAllocationList, src ? DXGK_PRESENT_SOURCE_INDEX : MAXULONG,
+               DXGK_PRESENT_DESTINATION_INDEX, p->pDmaBuffer, &p->pPatchLocationListOut);
+    p->pDmaBuffer = (PUCHAR)p->pDmaBuffer + 8;
+    p->pDmaBufferPrivateData = batch + 1;
+    if (i == total)
+        return STATUS_SUCCESS;
+    p->MultipassOffset = i;
+    return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
+}
+static NTSTATUS G7Patch(IN_CONST_HANDLE ctx, IN_CONST_PDXGKARG_PATCH p) {
+    trace("Patch", p->Flags.Value);
+    if (p->Flags.Paging || p->Flags.NullRendering)
+        return STATUS_SUCCESS;
+    if (!p->pAllocationList || !p->pDmaBufferPrivateData ||
+        p->DmaBufferPrivateDataSize < sizeof(BATCH) || !p->pDmaBuffer || p->DmaBufferSize < 8)
+        return STATUS_INVALID_PARAMETER;
+    BATCH *b = p->pDmaBufferPrivateData;
+    if (b->dst_index >= p->AllocationListSize ||
+        (b->src_index != MAXULONG && b->src_index >= p->AllocationListSize))
+        return STATUS_INVALID_HANDLE;
+    const DXGK_ALLOCATIONLIST *d = p->pAllocationList + b->dst_index;
+    if (d->PhysicalAddress.HighPart || !d->SegmentId)
+        return STATUS_INVALID_PARAMETER;
+    b->dst_base = d->PhysicalAddress.LowPart;
+    if (b->src_index != MAXULONG) {
+        const DXGK_ALLOCATIONLIST *s = p->pAllocationList + b->src_index;
+        if (s->PhysicalAddress.HighPart || !s->SegmentId)
+            return STATUS_INVALID_PARAMETER;
+        b->src_base = s->PhysicalAddress.LowPart;
+    }
+    ((ULONG *)p->pDmaBuffer)[0] = b->src_base;
+    ((ULONG *)p->pDmaBuffer)[1] = b->dst_base;
+    return STATUS_SUCCESS;
+}
+// Translate a row through the guest's own coherent MDL mappings. A row that
+// crosses a page boundary must remain contiguous in the locked MDL.
+static PUCHAR row_address(ADAPTER *a, UINT64 off, SIZE_T bytes) {
+    if (off < a->bytes && bytes <= a->bytes - off)
+        return a->fb + off;
+    if (off < APERTURE_BASE || off >= APERTURE_BASE + APERTURE_BYTES ||
+        bytes > APERTURE_BASE + APERTURE_BYTES - off)
+        return NULL;
+    off -= APERTURE_BASE;
+    UINT page = (UINT)(off >> PAGE_SHIFT);
+    PUCHAR first = a->aperture[page];
+    if (!first)
+        return NULL;
+    UINT last = (UINT)((off + bytes - 1) >> PAGE_SHIFT);
+    for (UINT j = page + 1; j <= last; j++)
+        if (a->aperture[j] != first + ((SIZE_T)(j - page) << PAGE_SHIFT))
+            return NULL;
+    return first + (off & (PAGE_SIZE - 1));
+}
+static NTSTATUS blit(ADAPTER *a, const BATCH *batch) {
+    if (!batch->count || batch->count > RTL_NUMBER_OF(batch->rects) || !a->fb)
+        return STATUS_INVALID_PARAMETER;
+    for (UINT i = 0; i < batch->count; i++) {
+        const BLIT *b = batch->rects + i;
+        if (!b->height || b->height > 4096 || !b->width || b->width > 4096)
+            return STATUS_INVALID_PARAMETER;
+        UINT64 dst = (UINT64)batch->dst_base + b->dst;
+        UINT64 src = b->fill ? 0 : (UINT64)batch->src_base + b->src;
+        SIZE_T row = b->width * 4;
+        for (UINT line = 0; line < b->height; line++) {
+            UINT y = dst > src && !b->fill ? b->height - 1 - line : line;
+            PUCHAR d = row_address(a, dst + (UINT64)y * b->dst_pitch, row);
+            if (!d)
+                return STATUS_INVALID_PARAMETER;
+            if (b->fill) {
+                for (UINT x = 0; x < b->width; x++)
+                    ((ULONG *)d)[x] = b->color;
+            } else {
+                PUCHAR from = row_address(a, src + (UINT64)y * b->src_pitch, row);
+                if (!from)
+                    return STATUS_INVALID_PARAMETER;
+                RtlMoveMemory(d, from, row);
+            }
+        }
+    }
+    KeMemoryBarrier();
+    return STATUS_SUCCESS;
+}
+typedef struct {
+    ADAPTER *a;
+    UINT fence;
+    BOOLEAN preempt;
+} FINISH;
+static BOOLEAN notify(PVOID ctx) {
+    FINISH *f = ctx;
+    ADAPTER *a = f->a;
+    DXGKARGCB_NOTIFY_INTERRUPT_DATA n = {0};
+    if (f->preempt) {
+        n.InterruptType = DXGK_INTERRUPT_DMA_PREEMPTED;
+        n.DmaPreempted.PreemptionFenceId = f->fence;
+        n.DmaPreempted.LastCompletedFenceId = a->completed;
+    } else {
+        n.InterruptType = DXGK_INTERRUPT_DMA_COMPLETED;
+        n.DmaCompleted.SubmissionFenceId = f->fence;
+        a->completed = f->fence;
+    }
+    a->k.DxgkCbNotifyInterrupt(a->k.DeviceHandle, &n);
+    a->k.DxgkCbQueueDpc(a->k.DeviceHandle);
+    return TRUE;
+}
+static NTSTATUS finish(ADAPTER *a, UINT fence, BOOLEAN preempt) {
+    if (!preempt && a->irq && a->regs) {
+        WRITE_REGISTER_ULONG((PULONG)((PUCHAR)a->regs + 0x60c), fence);
+        return STATUS_SUCCESS;
+    }
+    FINISH f = {a, fence, preempt};
+    BOOLEAN done = FALSE;
+    NTSTATUS s = a->k.DxgkCbSynchronizeExecution(a->k.DeviceHandle, notify, &f, 0, &done);
+    return NT_SUCCESS(s) && !done ? STATUS_UNSUCCESSFUL : s;
+}
+static NTSTATUS G7SubmitCommand(IN_CONST_HANDLE ctx, IN_CONST_PDXGKARG_SUBMITCOMMAND q) {
+    ADAPTER *a = ctx;
+    trace("Submit", q->Flags.Value);
+    if (!q->Flags.NullRendering && !q->Flags.Paging) {
+        if (!q->pDmaBufferPrivateData || q->DmaBufferPrivateDataSize < sizeof(BATCH))
+            return STATUS_NOT_SUPPORTED;
+        NTSTATUS s = blit(a, q->pDmaBufferPrivateData);
+        if (!NT_SUCCESS(s))
+            return s;
+    }
+    return finish(a, q->SubmissionFenceId, FALSE);
+}
+static NTSTATUS G7PreemptCommand(IN_CONST_HANDLE ctx, IN_CONST_PDXGKARG_PREEMPTCOMMAND q) {
+    trace("Preempt", q->PreemptionFenceId);
+    return finish(ctx, q->PreemptionFenceId, TRUE);
+}

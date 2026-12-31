@@ -158,6 +158,7 @@ typedef enum {
     CMD_MODES,
     CMD_TEST,
     CMD_EXERCISE,
+    CMD_SURFACE,
     CMD_AGX,
     CMD_VERSION,
     CMD_HELP
@@ -788,7 +789,8 @@ ParseCommandLine(AppConfig *cfg)
             }
             if (posCount == 0u &&
                 (StrEqIgnoreCaseA(arg, "status") || StrEqIgnoreCaseA(arg, "modes") ||
-                 StrEqIgnoreCaseA(arg, "exercise") || StrEqIgnoreCaseA(arg, "agx"))) {
+                 StrEqIgnoreCaseA(arg, "exercise") || StrEqIgnoreCaseA(arg, "surface") ||
+                 StrEqIgnoreCaseA(arg, "agx"))) {
                 CopyStrSafe(pos[posCount++], (DWORD)sizeof(pos[0]), arg);
                 continue;
             }
@@ -845,6 +847,13 @@ ParseCommandLine(AppConfig *cfg)
             cfg->bad_args = 1;
         } else {
             cfg->cmd = CMD_AGX;
+        }
+    } else if (StrEqIgnoreCaseA(pos[0], "surface")) {
+        if (posCount != 1u || cfg->dryrun || cfg->probe || cfg->persist || cfg->require_accel ||
+            cfg->allow_safemode || set_timeout || set_max_w || set_max_h) {
+            cfg->bad_args = 1;
+        } else {
+            cfg->cmd = CMD_SURFACE;
         }
     } else if (StrEqIgnoreCaseA(pos[0], "exercise")) {
         if (posCount != 1u || cfg->dryrun || cfg->probe || cfg->persist ||
@@ -2738,6 +2747,35 @@ RunVersionCommand(const AppConfig *cfg)
     return (int)G7GFX_EXIT_PASS;
 }
 
+/* Fixed-mode adapters can draw even when ChangeDisplaySettings rejects a mode test. */
+static int
+RunSurfaceCommand(const AppConfig *cfg)
+{
+    StrBuf sb;
+    int w = 0, h = 0, bpp = 0, cx = 0, cy = 0;
+    DWORD points = 0;
+    DWORD rc;
+    if (GetSystemMetrics(SM_CLEANBOOT) || GetSystemMetrics(SM_REMOTESESSION))
+        return (int)G7GFX_EXIT_UNSUPPORTED_OS;
+    if (!ReadLiveGdiGeometry(&w, &h, &bpp, &cx, &cy))
+        return (int)G7GFX_EX_LIVE_GDI_QUERY;
+    if (w != cx || h != cy || w < 64 || h < 64 || (DWORD)w > G7GFX_MAX_WIDTH ||
+        (DWORD)h > G7GFX_MAX_HEIGHT || !g7gfx_bpp_rank((DWORD)bpp))
+        return (int)G7GFX_EX_LIVE_GDI_MISMATCH;
+    rc = RunProbeWindowReadback(w, h, bpp, &points, cfg->hold_ms);
+    BufInit(&sb, g_report_buf, (DWORD)sizeof(g_report_buf));
+    BufPutKVU32(&sb, "LIVE_W", (DWORD)w);
+    BufPutKVU32(&sb, "LIVE_H", (DWORD)h);
+    BufPutKVU32(&sb, "LIVE_BPP", (DWORD)bpp);
+    BufPutKVU32(&sb, "READBACK_POINTS_PASSED", points);
+    BufPutKVU32(&sb, "READBACK_POINTS_TOTAL", 5u);
+    BufPutKVU32(&sb, "READBACK_EXIT", rc);
+    BufPutKVStr(&sb, "RESULT", rc == G7GFX_EXIT_PASS ? "PASS" : "FAIL");
+    if (!EmitBuffer(&sb, cfg->out_path))
+        return (int)G7GFX_EXIT_USAGE_OR_IO;
+    return (int)rc;
+}
+
 static int
 RunHelpCommand(const AppConfig *cfg)
 {
@@ -2749,6 +2787,7 @@ RunHelpCommand(const AppConfig *cfg)
     BufPutStr(&sb, "  G7GFX.EXE modes [/out:PATH]\r\n");
     BufPutStr(&sb, "  G7GFX.EXE test <W> <H> <BPP> [HZ] [/dryrun | /probe /persist /timeout:3..60] [/allow-safemode] [/out:PATH]\r\n");
     BufPutStr(&sb, "  G7GFX.EXE exercise [/hold:0..10000] [/max-w:640..4096] [/max-h:480..2400] [/allow-safemode] [/out:PATH]\r\n");
+    BufPutStr(&sb, "  G7GFX.EXE surface [/hold:MS] [/out:PATH]\r\n");
     BufPutStr(&sb, "  G7GFX.EXE agx [/require-accel] [/out:PATH]\r\n");
     BufPutStr(&sb, "  G7GFX.EXE version [/out:PATH]\r\n");
     BufPutStr(&sb, "  G7GFX.EXE help\r\n");
@@ -2771,6 +2810,7 @@ RunApp(void)
     case CMD_STATUS:   return RunStatusCommand(&g_app_cfg);
     case CMD_MODES:    return RunModesCommand(&g_app_cfg);
     case CMD_TEST:     return RunTestModeCommand(&g_app_cfg);
+    case CMD_SURFACE:  return RunSurfaceCommand(&g_app_cfg);
     case CMD_EXERCISE: return RunExerciseCommand(&g_app_cfg);
     case CMD_AGX:      return RunAgxCommand(&g_app_cfg);
     case CMD_VERSION:  return RunVersionCommand(&g_app_cfg);

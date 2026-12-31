@@ -14,11 +14,11 @@ sys.path.insert(0, str(FW))
 from prepare import CSM, compose
 
 
-def build(source, out):
+def build(source, out, *, wddm_irq=False):
     if out.is_relative_to(ROOT) or out.is_relative_to(source):
         raise ValueError("choose a new private directory outside the repositories")
     out.mkdir(mode=0o700)
-    compose(source, out / "overlay", smp_jit=True, cpus=16)
+    compose(source, out / "overlay", smp_jit=True, cpus=16, wddm_irq=wddm_irq)
     host = out / "host"
     shutil.copytree(source / CSM, host)
     shutil.copytree(out / "overlay", host, dirs_exist_ok=True)
@@ -64,5 +64,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--wddm-irq", action="store_true",
+                        help="experimental VGA BAR2 WDDM interrupt and fence registers on IRQ 10")
     args = parser.parse_args()
-    build(args.source.resolve(), args.out.resolve())
+    build(args.source.resolve(), args.out.resolve(), wddm_irq=args.wddm_irq)

@@ -33,6 +33,8 @@ def header(args):
         prepare = [sys.executable, "-B", ROOT / "firmware/prepare.py", "--source",
                    args.source, "--out", base, "--smp-jit", "--cpus", "16", "--persistent"]
         prepare.extend(profiles.flags(args))
+        if args.wddm_irq:
+            prepare.append("--wddm-irq")
         subprocess.run(prepare, check=True)
         for source in (base / "overlay").iterdir():
             if digest(source) != digest(args.build_tree / CSM / source.name):
@@ -66,9 +68,13 @@ if __name__ == "__main__":
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--trial-capture", action="store_true",
                         help="private development boot only, retain the last 64 KiB of guest UART")
+    parser.add_argument("--wddm-irq", action="store_true",
+                        help="verify the experimental VGA IRQ profile for a RAM-only driver trial")
     profiles.add_options(parser)
     args = parser.parse_args()
     profiles.validate_options(parser, args)
+    if args.wddm_irq and not (args.trial_console and args.trial_capture):
+        parser.error("--wddm-irq requires --trial-console and --trial-capture")
     if args.live_status and args.trial_capture:
         parser.error("--live-status excludes --trial-capture")
     if args.trial_timing and not (args.trial_capture or args.live_status):

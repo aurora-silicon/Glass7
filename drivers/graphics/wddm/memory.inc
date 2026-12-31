@@ -1,0 +1,222 @@
+/* Video-memory manager allocations and synchronous transfers. */
+typedef struct {
+    UINT type, width, height, pitch, usage;
+    D3DDDIFORMAT format;
+    D3DDDI_RATIONAL refresh;
+} SURFACE;
+static BOOLEAN valid_surface(const SURFACE *s) {
+    if (s->type < 1 || s->type > 4 || !s->width || s->width > 4096 || !s->height ||
+        s->height > 4096)
+        return FALSE;
+    if (s->format != D3DDDIFMT_X8R8G8B8 && s->format != D3DDDIFMT_A8R8G8B8)
+        return FALSE;
+    return s->pitch == s->width * 4 && (UINT64)s->height * s->pitch <= 16u * 1024 * 1024;
+}
+static NTSTATUS
+G7GetStandardAllocationDriverData(IN_CONST_HANDLE ctx,
+                                  INOUT_PDXGKARG_GETSTANDARDALLOCATIONDRIVERDATA q) {
+    SURFACE s = {.type = q->StandardAllocationType};
+    trace("Standard", s.type);
+    if (!q->pAllocationPrivateDriverData) {
+        q->AllocationPrivateDriverDataSize = sizeof(s);
+        q->ResourcePrivateDriverDataSize = 0;
+        return STATUS_SUCCESS;
+    }
+    if (q->AllocationPrivateDriverDataSize < sizeof(s))
+        return STATUS_BUFFER_TOO_SMALL;
+    if (!q->pCreateSharedPrimarySurfaceData)
+        return STATUS_INVALID_PARAMETER;
+    switch (s.type) {
+    case D3DKMDT_STANDARDALLOCATION_SHAREDPRIMARYSURFACE: {
+        D3DKMDT_SHAREDPRIMARYSURFACEDATA *p = q->pCreateSharedPrimarySurfaceData;
+        s.width = p->Width;
+        s.height = p->Height;
+        s.format = p->Format;
+        s.refresh = p->RefreshRate;
+        break;
+    }
+    case D3DKMDT_STANDARDALLOCATION_SHADOWSURFACE: {
+        D3DKMDT_SHADOWSURFACEDATA *p = q->pCreateShadowSurfaceData;
+        s.width = p->Width;
+        s.height = p->Height;
+        s.format = p->Format;
+        p->Pitch = s.width * 4;
+        break;
+    }
+    case D3DKMDT_STANDARDALLOCATION_STAGINGSURFACE: {
+        D3DKMDT_STAGINGSURFACEDATA *p = q->pCreateStagingSurfaceData;
+        s.width = p->Width;
+        s.height = p->Height;
+        s.format = D3DDDIFMT_X8R8G8B8;
+        p->Pitch = s.width * 4;
+        break;
+    }
+    case D3DKMDT_STANDARDALLOCATION_GDISURFACE: {
+        D3DKMDT_GDISURFACEDATA *p = q->pCreateGdiSurfaceData;
+        s.width = p->Width;
+        s.height = p->Height;
+        s.format = p->Format;
+        p->Pitch = s.width * 4;
+        s.usage = p->Type;
+        trace("GdiType", p->Type);
+        break;
+    }
+    default:
+        return STATUS_NOT_SUPPORTED;
+    }
+    trace("Width", s.width);
+    trace("Height", s.height);
+    trace("Format", s.format);
+    s.pitch = s.width * 4;
+    if (!valid_surface(&s))
+        return STATUS_NOT_SUPPORTED;
+    RtlCopyMemory(q->pAllocationPrivateDriverData, &s, sizeof(s));
+    return STATUS_SUCCESS;
+}
+static NTSTATUS G7CreateAllocation(IN_CONST_HANDLE ctx, INOUT_PDXGKARG_CREATEALLOCATION q) {
+    trace("Allocate", q->NumAllocations);
+    if (q->NumAllocations != 1)
+        return STATUS_NOT_SUPPORTED;
+    DXGK_ALLOCATIONINFO *i = q->pAllocationInfo;
+    if (!i || !i->pPrivateDriverData || i->PrivateDriverDataSize != sizeof(SURFACE))
+        return STATUS_INVALID_PARAMETER;
+    SURFACE s;
+    RtlCopyMemory(&s, i->pPrivateDriverData, sizeof(s));
+    if (!valid_surface(&s))
+        return STATUS_INVALID_PARAMETER;
+    SURFACE *record = ExAllocatePoolWithTag(NonPagedPool, sizeof(s), 'sW7G');
+    if (!record)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    *record = s;
+    i->Alignment = PAGE_SIZE;
+    i->Size = (SIZE_T)s.pitch * s.height;
+    i->PitchAlignedSize = i->Size;
+    i->PreferredSegment.Value = 1;
+    i->SupportedReadSegmentSet = 1;
+    i->SupportedWriteSegmentSet = 1;
+    i->EvictionSegmentSet = 0;
+    i->Flags.CpuVisible = 1;
+    i->Flags.SynchronousPaging = 1;
+    if (s.type == D3DKMDT_STANDARDALLOCATION_GDISURFACE ||
+        s.type == D3DKMDT_STANDARDALLOCATION_SHADOWSURFACE) {
+        i->PreferredSegment.Value = 2;
+        i->SupportedReadSegmentSet = 2;
+        i->SupportedWriteSegmentSet = 2;
+        i->Flags.Cached = 1;
+        if (s.type == D3DKMDT_STANDARDALLOCATION_GDISURFACE &&
+            s.usage == D3DKMDT_GDISURFACE_EXISTINGSYSMEM)
+            i->Flags.ExistingSysMem = 1;
+    }
+    i->hAllocation = record;
+    return STATUS_SUCCESS;
+}
+static NTSTATUS G7DestroyAllocation(IN_CONST_HANDLE ctx, IN_CONST_PDXGKARG_DESTROYALLOCATION q) {
+    trace("DestroyAllocation", q->NumAllocations);
+    for (UINT j = 0; j < q->NumAllocations; j++)
+        if (q->pAllocationList[j])
+            ExFreePoolWithTag(q->pAllocationList[j], 'sW7G');
+    return STATUS_SUCCESS;
+}
+static NTSTATUS G7DescribeAllocation(IN_CONST_HANDLE ctx, INOUT_PDXGKARG_DESCRIBEALLOCATION q) {
+    SURFACE *s = q->hAllocation;
+    trace("Describe", s->type);
+    q->Width = s->width;
+    q->Height = s->height;
+    q->Format = s->format;
+    q->RefreshRate = s->refresh;
+    q->MultisampleMethod = (D3DDDI_MULTISAMPLINGMETHOD){1, 0};
+    q->PrivateDriverFormatAttribute = 0;
+    return STATUS_SUCCESS;
+}
+static NTSTATUS G7OpenAllocation(IN_CONST_HANDLE ctx, IN_CONST_PDXGKARG_OPENALLOCATION q) {
+    ADAPTER *a = ctx;
+    trace("Open", q->NumAllocations);
+    for (UINT j = 0; j < q->NumAllocations; j++) {
+        DXGK_OPENALLOCATIONINFO *p = q->pOpenAllocation + j;
+        DXGKARGCB_GETHANDLEDATA get = {.hObject = p->hAllocation, .Type = DXGK_HANDLE_ALLOCATION};
+        p->hDeviceSpecificAllocation = a->k.DxgkCbGetHandleData(&get);
+        if (!p->hDeviceSpecificAllocation)
+            return STATUS_INVALID_PARAMETER;
+    }
+    return STATUS_SUCCESS;
+}
+static NTSTATUS G7CloseAllocation(IN_CONST_HANDLE ctx, IN_CONST_PDXGKARG_CLOSEALLOCATION q) {
+    trace("Close", q->NumAllocations);
+    return STATUS_SUCCESS;
+}
+
+static PUCHAR segment(ADAPTER *a, PHYSICAL_ADDRESS address, SIZE_T bytes) {
+    if (!a->fb || address.HighPart || address.LowPart >= a->bytes ||
+        bytes > a->bytes - address.LowPart)
+        return NULL;
+    return a->fb + address.LowPart;
+}
+static PUCHAR pages(PMDL mdl, UINT start, SIZE_T length) {
+    if (!mdl || start > MmGetMdlByteCount(mdl) / PAGE_SIZE)
+        return NULL;
+    SIZE_T skip = (SIZE_T)start * PAGE_SIZE;
+    if (length > MmGetMdlByteCount(mdl) - skip)
+        return NULL;
+    PUCHAR p = MmGetSystemAddressForMdlSafe(mdl, NormalPagePriority);
+    return p ? p + skip : NULL;
+}
+static NTSTATUS G7BuildPagingBuffer(IN_CONST_HANDLE ctx, IN_PDXGKARG_BUILDPAGINGBUFFER q) {
+    ADAPTER *a = ctx;
+    trace("Paging", q->Operation);
+    if (q->Operation == DXGK_OPERATION_MAP_APERTURE_SEGMENT) {
+        SIZE_T start = q->MapApertureSegment.OffsetInPages,
+               count = q->MapApertureSegment.NumberOfPages;
+        if (q->MapApertureSegment.SegmentId != 2 || start >= APERTURE_PAGES ||
+            count > APERTURE_PAGES - start)
+            return STATUS_INVALID_PARAMETER;
+        PUCHAR map =
+            pages(q->MapApertureSegment.pMdl, q->MapApertureSegment.MdlOffset, count * PAGE_SIZE);
+        if (!map)
+            return STATUS_INSUFFICIENT_RESOURCES;
+        for (SIZE_T i = 0; i < count; i++)
+            a->aperture[start + i] = map + i * PAGE_SIZE;
+        return STATUS_SUCCESS;
+    }
+    if (q->Operation == DXGK_OPERATION_UNMAP_APERTURE_SEGMENT) {
+        SIZE_T start = q->UnmapApertureSegment.OffsetInPages,
+               count = q->UnmapApertureSegment.NumberOfPages;
+        if (q->UnmapApertureSegment.SegmentId != 2 || start >= APERTURE_PAGES ||
+            count > APERTURE_PAGES - start)
+            return STATUS_INVALID_PARAMETER;
+        RtlZeroMemory(a->aperture + start, sizeof(PUCHAR) * count);
+        return STATUS_SUCCESS;
+    }
+    if (q->Operation == DXGK_OPERATION_DISCARD_CONTENT)
+        return STATUS_SUCCESS;
+    if (q->Operation == DXGK_OPERATION_FILL) {
+        SIZE_T n = q->Fill.FillSize;
+        if (q->Fill.Destination.SegmentId != 1 || n % 4 ||
+            q->Fill.Destination.SegmentAddress.LowPart % 4)
+            return STATUS_INVALID_PARAMETER;
+        ULONG *p = (ULONG *)segment(a, q->Fill.Destination.SegmentAddress, n);
+        if (!p)
+            return STATUS_INVALID_PARAMETER;
+        for (SIZE_T i = 0; i < n / 4; i++)
+            p[i] = q->Fill.FillPattern;
+        KeMemoryBarrier();
+        return STATUS_SUCCESS;
+    }
+    if (q->Operation == DXGK_OPERATION_TRANSFER) {
+        SIZE_T n = q->Transfer.TransferSize;
+        if (q->Transfer.Source.SegmentId > 1 || q->Transfer.Destination.SegmentId > 1 ||
+            n > a->bytes)
+            return STATUS_INVALID_PARAMETER;
+        PUCHAR src = q->Transfer.Source.SegmentId
+                         ? segment(a, q->Transfer.Source.SegmentAddress, n)
+                         : pages(q->Transfer.Source.pMdl, q->Transfer.MdlOffset, n);
+        PUCHAR dst = q->Transfer.Destination.SegmentId
+                         ? segment(a, q->Transfer.Destination.SegmentAddress, n)
+                         : pages(q->Transfer.Destination.pMdl, q->Transfer.MdlOffset, n);
+        if (!src || !dst)
+            return STATUS_INVALID_PARAMETER;
+        RtlMoveMemory(dst, src, n);
+        KeMemoryBarrier();
+        return STATUS_SUCCESS;
+    }
+    return STATUS_NOT_SUPPORTED;
+}

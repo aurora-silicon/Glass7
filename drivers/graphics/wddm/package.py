@@ -1,0 +1,96 @@
+"""Create signed media locally for a disposable, test-mode Win7 SP1 x64 guest."""
+import argparse
+from datetime import datetime, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[2]
+sys.path.insert(0, str(ROOT / "tools/netpackage"))
+import mkcat_nt6 as cat
+
+FILES = ("g7w11.sys", "g7umd.dll")
+OS_ATTR = "2:6.1"
+
+
+def catalog(folder):
+    members = []
+    identifier = hashlib.sha256(b"Glass7-WDDM-Lab")
+    for name in (*FILES, "g7w11.inf"):
+        data = (folder / name).read_bytes()
+        if name.endswith(".inf"):
+            digest = hashlib.sha1(data).digest()
+            indirect = cat.build_spc_flat_indirect(digest, cat.OID_SHA1)
+            guid = cat.GUID_SIP_FLAT
+        else:
+            digest = cat.compute_pe_authenticode_digest(data, "sha1")
+            indirect = cat.build_spc_pe_indirect(digest, cat.OID_SHA1)
+            guid = cat.GUID_SIP_PE
+        identifier.update(digest)
+        members.append(cat.build_ctl_member(digest, indirect, guid, name, 1, OS_ATTR))
+    return cat.encode_catalog(
+        members, identifier.digest()[:16], datetime.now(timezone.utc).strftime("%y%m%d%H%M%SZ"),
+        cat.OID_CATALOG_LIST_MEMBER_V1, [r"pci\ven_1234&dev_1111"], "g7w11.inf", "7X64", OS_ATTR,
+    )
+
+
+def sign_media(out, work):
+    # The isolated SP1 image lacks the SHA-2 servicing update. Only public
+    # material goes on the CD. Do not retain a reusable signing key.
+    pem, key, cert = work / "lab.pem", work / "lab.key", out / "lab.cer"
+    subprocess.run([
+        "openssl", "req", "-new", "-x509", "-newkey", "rsa:2048", "-nodes",
+        "-keyout", key, "-out", pem, "-subj", "/CN=Glass7 disposable WDDM lab",
+        "-days", "3", "-sha1", "-addext", "basicConstraints=critical,CA:FALSE",
+        "-addext", "keyUsage=critical,digitalSignature", "-addext", "extendedKeyUsage=codeSigning",
+    ], check=True)
+    subprocess.run(["openssl", "x509", "-in", pem, "-outform", "DER", "-out", cert], check=True)
+    sign = ["osslsigncode", "sign", "-certs", pem, "-key", key, "-h", "sha1"]
+    binaries = ROOT / "build/x64"
+    for name in FILES:
+        subprocess.run([*sign, "-ph", "-in", binaries / "wddm" / name, "-out", out / name], check=True)
+    for name in ("g7w11.inf", "run.cmd"):
+        text = (HERE / name).read_text(encoding="ascii")
+        text = text.replace("@CERT@", hashlib.sha1(cert.read_bytes()).hexdigest().upper())
+        (out / name).write_bytes(text.replace("\n", "\r\n").encode("ascii"))
+    unsigned, signed = work / "unsigned.cat", out / "g7w11.cat"
+    unsigned.write_bytes(catalog(out))
+    subprocess.run([*sign, "-in", unsigned, "-out", signed], check=True)
+    leaf = hashlib.sha256(cert.read_bytes()).hexdigest()
+    cat.run_osslsigncode_verify("osslsigncode", signed, pem, leaf)
+    for name in FILES:
+        cat.run_osslsigncode_verify("osslsigncode", out / name, pem, leaf)
+        cat.run_osslsigncode_verify("osslsigncode", out / name, pem, leaf, signed)
+    for name in ("G7WDDM.EXE", "G7D3D.EXE", "G7GLASS.EXE", "G7GFX.EXE"):
+        shutil.copyfile(binaries / name, out / name)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--out", required=True, type=Path)
+    args = parser.parse_args()
+    dest = args.out.resolve()
+    if dest.is_relative_to(ROOT):
+        parser.error("use a new private directory outside the source tree")
+    os.umask(0o077)
+    dest.mkdir(mode=0o700)
+    cd = dest / "media"
+    cd.mkdir()
+    with tempfile.TemporaryDirectory(dir=dest) as temp:
+        sign_media(cd, Path(temp))
+    image = dest / "wddm.iso"
+    subprocess.run(["xorriso", "-as", "mkisofs", "-quiet", "-iso-level", "3", "-J",
+                    "-o", image, cd], check=True)
+    manifest = {str(p.relative_to(dest)): hashlib.sha256(p.read_bytes()).hexdigest()
+                for p in sorted([*cd.iterdir(), image])}
+    (dest / "sha256.json").write_text(json.dumps(manifest, indent=2) + "\n")
+
+
+if __name__ == "__main__":
+    main()

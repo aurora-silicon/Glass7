@@ -62,7 +62,8 @@ def export(mu, out, guest):
         tree.rename(out)
 
 
-def compose(source, out, interpreter=False, *, smp=False, smp_jit=False, cpus=None, hw_mmu=None):
+def compose(source, out, interpreter=False, *, smp=False, smp_jit=False, cpus=None, hw_mmu=None,
+            wddm_irq=False):
     """Apply NT6 changes to a private copy with Mu's own restart and cooling policy."""
     if hw_mmu is None:
         hw_mmu = smp_jit and cpus == 16
@@ -131,6 +132,8 @@ def compose(source, out, interpreter=False, *, smp=False, smp_jit=False, cpus=No
     patch(HERE / "ps2-wheel.patch")
     patch(HERE / "vbe.patch")
     patch(HERE / "vbe-bar.patch")
+    if wddm_irq:
+        patch(HERE / "wddm-irq.patch")
 
 
 if __name__ == "__main__":
@@ -153,6 +156,8 @@ if __name__ == "__main__":
                         help="EL1 shadow paging (default with --smp-jit --cpus 16 only)")
     parser.add_argument("--persistent", action="store_true",
                         help="J516c standalone NVMe profile with a local power guard")
+    parser.add_argument("--wddm-irq", action="store_true",
+                        help="experimental VGA BAR2 WDDM interrupt and fence registers on IRQ 10")
     from nvme.profiles import add_options, validate_options
     add_options(parser)
     args = parser.parse_args()
@@ -171,7 +176,7 @@ if __name__ == "__main__":
     if args.mu:
         export(args.mu.resolve(), source, "nt5")
     compose(source, output / "overlay", args.interpreter, smp=args.smp, smp_jit=args.smp_jit,
-            cpus=args.cpus, hw_mmu=args.hw_mmu)
+            cpus=args.cpus, hw_mmu=args.hw_mmu, wddm_irq=args.wddm_irq)
     if args.persistent:
         shutil.copyfile(source / CSM / "AuroraCsmStorage.c", output / "overlay/AuroraCsmStorage.c")
         subprocess.run(["git", "apply", "--whitespace=nowarn", HERE / "nvme/mu-storage.patch"],

@@ -1,0 +1,28 @@
+#include <winver.h>
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION 8,15,1,1
+PRODUCTVERSION 8,15,1,1
+FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
+FILEFLAGS 0
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_DRV
+FILESUBTYPE VFT2_DRV_DISPLAY
+BEGIN
+ BLOCK "StringFileInfo"
+ BEGIN
+  BLOCK "040904B0"
+  BEGIN
+   VALUE "CompanyName", "Glass7\0"
+   VALUE "FileDescription", "Glass7 experimental virtual display miniport\0"
+   VALUE "FileVersion", "8.15.1.1\0"
+   VALUE "InternalName", "G7W11\0"
+   VALUE "OriginalFilename", "g7w11.sys\0"
+   VALUE "ProductName", "Glass7\0"
+   VALUE "ProductVersion", "8.15.1.1\0"
+  END
+ END
+ BLOCK "VarFileInfo"
+ BEGIN
+  VALUE "Translation", 0x0409, 1200
+ END
+END

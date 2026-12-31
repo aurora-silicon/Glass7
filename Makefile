@@ -70,3 +70,9 @@ build/x64/G7GLASS.EXE: tools/aero/glass.c
 aero-x64: glass-x64
 	$(MAKE) -C tools/d3dprobe CC="$(CC64)" all
 	$(MAKE) -C tools/d3d11 CC64="$(CC64)" all
+
+# Keep the experimental Win7 KMD and its WDK dependency out of the NT6 bundle.
+.PHONY: wddm-x64
+wddm-x64: graphics-x64 aero-x64
+	$(MAKE) -C tools/wddmcheck CC="$(CC64)" all
+	$(MAKE) -C drivers/graphics/wddm all
