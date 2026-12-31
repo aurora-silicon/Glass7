@@ -554,6 +554,12 @@ lines were unchanged on return. Receipt SHA-256
 The storage and display changed together. This boot does not establish
 an isolated speedup or verify the image seen on the panel.
 
+The regular build at `e7a86f7` combined native output with persistent
+storage. The operator confirmed that the Windows desktop was visible on
+the J516c and that movement felt smoother. Opening Windows Explorer took
+an estimated 15–60 seconds. This was a visual observation. The earlier
+shell and off-screen GDI checks do not measure folder launch latency.
+
 ### Offline AGX checks
 
 The first render build stopped in UEFI PrePi before CSM, GPU or disk startup.
