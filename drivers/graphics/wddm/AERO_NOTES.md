@@ -42,3 +42,13 @@ Track the D3D10.1 BGRA feature-level 9_1 probe independently of event
 that request. These observations identify missing functionality but
 do not establish which check stopped the compositor. Keep unsupported
 capabilities disabled and retain the live glass check.
+
+A second diagnostic used Aurora CSM with the WDDM interrupt extension,
+the expanded aperture and the PS20 package. The driver and API checks
+ran before a UxSms restart. The guest recorded event 9007 at 21:46:08,
+the restart began at 21:46:52, event 9009 followed at 21:46:55, and a
+new 9007 followed at 21:46:59. Both live probes returned composition
+off and zero color deltas. The same run passed ten Metal triangle
+checks and seven software texture samples. This reproduces the event
+without relying on QEMU's interrupt limitations. The service restart
+was confined to disposable snapshots.

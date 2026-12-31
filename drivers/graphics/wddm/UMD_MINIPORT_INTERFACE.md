@@ -48,7 +48,7 @@ Constraints enforced by `G7CreateAllocation` (`memory.inc`):
     CPU-visible write-combined VRAM BAR). Used by UMD for `Flags.Primary == 1`
     allocations (with `D3DDDI_ALLOCATIONINFO.Flags.Primary = 1` and
     `VidPnSourceId` copied from `D3DDDIARG_CREATERESOURCE`).
-  * `2` (`D3DKMDT_STANDARDALLOCATION_SHADOWSURFACE`) -> Segment 2 (32 MiB
+  * `2` (`D3DKMDT_STANDARDALLOCATION_SHADOWSURFACE`) -> Segment 2 (128 MiB
     cache-coherent aperture, `Flags.CpuVisible = 1`, `Flags.Cached = 1`,
     `Flags.SynchronousPaging = 1`). Used by UMD for all non-primary video-memory
     2D surfaces (render targets, swapchain backbuffers, textures, offscreen
@@ -127,7 +127,13 @@ Three Aurora implementations show how to separate these operations.
   preflight step validates command and private data before reserving,
   materializing and arming a transaction. The host owns firmware IDs.
 
-For a first Windows 7 trial, use a versioned, bounded operation such as
+The [RAM-only triangle path](../../../firmware/agx/TRIANGLE.md) uses
+`pfnEscapeCb` and a bounded mailbox. Firmware validates the inputs and
+renders into a private surface. Windows retains its render-target lock
+until the UMD expands the completed coverage mask. The GPU never needs
+a pointer into guest memory.
+
+For asynchronous rendering, use a versioned, bounded operation such as
 a solid fill through `pfnRenderCb` and `G7Render`. Resolve the target from
 a validated allocation and patch list. Keep the allocation resident
 through device completion, then signal the corresponding Windows fence.

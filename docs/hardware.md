@@ -1377,3 +1377,69 @@ Fixed JSON      3bde16c8e390e845ef2a37c54a6b0bf01b763876553f016d6440109cea0b53f6
 PS20 UMD        3c5e362068c14b215b2d0fb3babed78a371e596283c69573573587cc94a9ea66
 PS20 JSON       9fca56304ff8f2f565713b5f5e9147f01d8a9f612f96274e3854f340fda622d6
 ~~~
+
+## J516c native Windows triangle trial, 2026-12-31
+
+The M3 Max (T6031, G15C, firmware identity 26B123) completed ten solid
+triangles requested by Windows 7 Professional SP1 x64 build 7601. This
+was a timed 16-vCPU RAM boot at 800×600×32 with WDDM 1105. See the
+[trial procedure](../firmware/agx/TRIANGLE.md) to replay the guest and
+firmware captures. The device used the render implementation from
+`568553e` and an intermediate signed PS20 package that already included
+the software sampler from `0ba666c`. The exact binaries are identified
+below. The later aperture and scanout changes were tested separately
+in emulators.
+
+Two preflight renders matched all 32,768 pixels before Windows started.
+The ten subsequent firmware retirements (3 through 12) matched the
+expected color, pixel count and coverage hash at every step. D3DCHECK
+read back 4/4 samples for each API before presenting. G7D3D independently
+matched 5/5 fixed-function samples, 2/2 shader samples and 2/2 9Ex
+samples. GDI passed 5/5. The native verifier rejects the earlier CPU
+trial even though its Windows pixel checks pass.
+
+| Windows draw | GPU sequence | Color | Covered pixels | Mask hash |
+| --- | ---: | --- | ---: | --- |
+| D3D9 | 1 | FFE03020 | 3,240 | 34B8AF5C |
+| D3D9Ex | 2 | FFE0A020 | 3,160 | DC1A710C |
+
+Firmware measured 318–380 µs per submission (median 326 µs). These
+times exclude Windows, coverage transfer and presentation. The driver
+still uses software vertex processing and computes constant shader
+colors on the CPU. The Apple GPU performs triangle setup, rasterization
+and the fixed fragment pass. This path handles small opaque triangles
+on a private 128×128 target and uses CPU scanout. It does not accelerate
+ordinary desktop windows or execute general Windows shader programs.
+
+Composition stayed off. The D3D10.1 BGRA feature-level 9_1 probe
+returned `0x80004002`. Both transparency deltas were zero.
+`--require-native --require-shader` passed and adding `--require-aero`
+failed. See the [composition notes](../drivers/graphics/wddm/AERO_NOTES.md).
+
+All 3,523 guest writes stayed in RAM. The 15 secondary CPUs parked,
+GPU power-off and power close succeeded, and the guest exited normally.
+The 24 GiB base, 46,354 live blocks, overlay map, both GPTs and installed
+boot files matched their preflight hashes. The trial boot files were
+removed before starting the installed system.
+
+SHA-256 digests
+
+~~~
+Trial Mu        7186e6beadd27b7c5e7017f8553a1a6cf1d0c5232b73104772c3a6ccbde17476
+Signed miniport 8af8d97b22b502a7120edb49f5b6d0d2c332c9c60672e4088c054b01e12c4bcf
+Signed UMD      677058a0e7c51bde1015499cea0e71ebce9990737b1760e00f0406fcb2594b35
+Guest serial    b6ad8a226df4f73b8310867d54e2e1280e392d82ef1a9fe0bbca6d5bcf8be724
+Firmware record 818f7913f1170cbb7bb95e4e0c977a44beab8268e9d48a461c48887158d1f518
+Trial JSON      e55ba39333f3bdc3a2a239e2a3b97cc9da80f22ce83a4d7b99fb9823e8f9b798
+~~~
+
+The installed desktop returned at 1728×1117×32. USB reported Explorer,
+16 CPUs, no pending restart and display problem code zero. The 80-sample
+monitor saw 271 additional desktop conversion frames and three checks
+after the panel switched modes. This verifies restoration of the regular
+driver. Its desktop uses the existing conversion path.
+
+In separate disposable tests the updated WDDM adapter reported 128 MiB
+of shared memory and 16 MiB of VRAM. Windows returned all seven expected
+samples from the software-filtered texture. Restarting UxSms under Aurora
+CSM produced another DWM event 9007 and no visible transparency.

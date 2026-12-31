@@ -7,7 +7,7 @@ devices and alone does not identify the interrupt extension.
 
 The adapter drives one fixed 32-bit display at a nominal 60 Hz. The
 default build uses 800×600. The optional J516c profile uses 1728×1117. It uses a
-16 MiB linear VRAM BAR, a 32 MiB aperture backed by locked guest pages,
+16 MiB linear VRAM BAR, a 128 MiB aperture backed by locked guest pages,
 synchronous software paging, and a CPU blitter. The [GDI raster operations](RASTER_FAILURE_MODES.md)
 cover one-to-one blits, fills, color keys and alpha blending. The guest programs DISPI.
 With the G15C presentation profile, the Mac GPU converts and scales the
@@ -131,3 +131,14 @@ level 9_1 on the DXGI adapter matching KMT. It also asks Windows 7 to enable
 composition if it is off. Check the HRESULT, the subsequent composition
 state and both live glass tests independently. The trial leaves theme and
 Windows assessment settings alone.
+
+
+## Bounded native triangle trial
+
+The [RAM-only J516c trial](../../../firmware/agx/TRIANGLE.md) adds a
+synchronous escape to the PS20 build. Use `--require-native` on a
+matching guest and host capture to verify the ten solid triangles.
+The regular driver retains its existing CPU rendering path. Use
+`--require-linear` to verify the separate software texture sampler.
+See the [composition findings](AERO_NOTES.md) for the remaining DWM
+limitations.
