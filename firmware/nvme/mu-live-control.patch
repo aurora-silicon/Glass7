@@ -1,0 +1,34 @@
+--- a/AuroraCsmUefiHost.c
++++ b/AuroraCsmUefiHost.c
+@@ -2433,4 +2433,6 @@
+ }
+ 
++#include "Glass7Console.inc"
++
+ STATIC CSM_U32 G7PollFirmwareInput (void *Ctx, CSM_INPUT_EVENT *Events, CSM_U32 MaxEvents) {
+   UEFI_CSM_HOST_CTX  *H = (UEFI_CSM_HOST_CTX *)Ctx;
+@@ -2441,4 +2443,5 @@
+   // the device lock while a peer waits for the BSP to finish I/O.
+   PollLegacyPower (H, NowNs, TRUE);
++  if (CsmGetVcpuId () == 0u && !G7Stop) G7PumpConsole ();
+   if ((G7Stop || H->PowerReleased) && MaxEvents) {
+     Events[0].Kind = CSM_INPUT_EXIT_REQUEST;
+@@ -2667,18 +2670,3 @@
+   __asm__ volatile ("msr vbar_el1, %0\n\tisb" : : "r" (SavedVbar) : "memory");
+   return Count;
+-}
+-
+-STATIC void UefiSerialOut (void *Ctx, CSM_U8 Byte) {
+-  (void)Ctx;
+-  if (CsmGetVcpuId () != 0u) {
+-    return;
+-  }
+-  if (Byte == '\r' || Byte == '\n' || (Byte >= 0x20 && Byte <= 0x7E)) {
+-    DEBUG ((DEBUG_ERROR, "%c", (char)Byte));
+-  }
+-}
+-
+-STATIC CSM_BOOL UefiSerialIn (void *Ctx, CSM_U8 *OutByte) {
+-  (void)Ctx; (void)OutByte;
+-  return CSM_FALSE;
+ }

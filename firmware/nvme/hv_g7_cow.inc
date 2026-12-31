@@ -83,7 +83,12 @@ static u32 g7_checksum(void)
 /* Only this range can be written. Never accept a guest-supplied LBA or DMA address. */
 static bool g7_publish(u64 lba, const void *data, u32 count)
 {
-    return count && lba >= G7_TRACE && lba <= G7_END && count - 1 <= G7_END - lba &&
+#ifdef G7_TRIAL_CAPTURE
+    const u64 first = G7_TRACE;
+#else
+    const u64 first = G7_MAP;
+#endif
+    return count && lba >= first && lba <= G7_END && count - 1 <= G7_END - lba &&
            nvme_write_blocks(1, lba, data, count) && nvme_flush(1);
 }
 

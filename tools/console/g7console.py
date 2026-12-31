@@ -15,17 +15,29 @@ import tty
 import zlib
 
 COMMANDS = ("ping", "status", "load", "storage", "system", "application", "folder", "done")
+MONITOR_V1_LABELS = (
+    "insns", "width", "height", "pause_us", "reads", "writes",
+    "mask", "hot", "pack", "fan0", "fan1", "cores",
+)
+MONITOR_V2_LABELS = MONITOR_V1_LABELS + ("gpu", "frames", "checked")
+MONITOR_MAX_LINE = 384
+_MONITOR_V1_BODY = b"".join(b" " + key.encode() + rb"=(\d{1,20})" for key in MONITOR_V1_LABELS)
+_MONITOR_V1_SCHEMA = re.compile(b"G7MON1" + _MONITOR_V1_BODY)
+_MONITOR_V2_SCHEMA = re.compile(
+    b"G7MON2" + _MONITOR_V1_BODY + rb" gpu=([012]) frames=(0|[1-9]\d{0,9}) checked=(0|[1-9]\d{0,9})"
+)
 
 
 @contextlib.contextmanager
-def connect(device, unix):
+def connect(device, unix, *, readonly=False):
     if unix:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
             sock.connect(unix)
             sock.setblocking(False)
             yield sock.fileno()
         return
-    fd = os.open(device, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+    flags = (os.O_RDONLY if readonly else os.O_RDWR) | os.O_NOCTTY | os.O_NONBLOCK
+    fd = os.open(device, flags)
     try:
         saved = termios.tcgetattr(fd)
         try:
@@ -91,10 +103,30 @@ def request(fd, command, timeout, *, include_id=False):
     raise TimeoutError(f"no valid {command} reply in {timeout:g}s")
 
 
+def parse_monitor_line(line):
+    """Parse one strict G7MON1 or G7MON2 status line, or return None."""
+    if len(line) > MONITOR_MAX_LINE:
+        return None
+    if line.startswith(b"G7MON1 "):
+        match = _MONITOR_V1_SCHEMA.fullmatch(line)
+        if not match:
+            return None
+        return dict(zip(MONITOR_V1_LABELS, map(int, match.groups())))
+    if line.startswith(b"G7MON2 "):
+        match = _MONITOR_V2_SCHEMA.fullmatch(line)
+        if not match:
+            return None
+        fields = dict(zip(MONITOR_V2_LABELS, map(int, match.groups())))
+        if fields["frames"] > 0xFFFFFFFF or fields["checked"] > 0xFFFFFFFF:
+            return None
+        return fields
+    return None
+
+
 def monitor(fd, samples):
     """Receive only the numeric status schema. Never send bytes on this path."""
-    labels = "insns width height pause_us reads writes mask hot pack fan0 fan1 cores".split()
-    schema = re.compile(b"G7MON1" + b"".join(b" " + key.encode() + rb"=(\d{1,20})" for key in labels))
+    if samples <= 0:
+        raise ValueError("sample count must be positive")
     data = bytearray()
     previous = None
     last = time.monotonic()
@@ -103,28 +135,32 @@ def monitor(fd, samples):
         timeout = stop - time.monotonic()
         if timeout <= 0 or not select.select([fd], [], [], timeout)[0]:
             raise TimeoutError("no monitor update for 20s")
-        chunk = os.read(fd, 4096)
+        try:
+            chunk = os.read(fd, 4096)
+        except BlockingIOError:
+            continue
         if not chunk:
             raise ConnectionError("monitor closed")
         data.extend(chunk)
-        while b"\n" in data:
-            line, _, data = data.partition(b"\n")
-            match = schema.fullmatch(line)
-            if not match:
-                continue
-            now = time.monotonic()
-            stop = now + 20
-            fields = dict(zip(labels, map(int, match.groups())))
-            record = dict(fields=fields)
-            if previous and now - last >= 0.5 and fields["insns"] > previous["insns"]:
-                record["mips"] = round((fields["insns"] - previous["insns"]) / (now - last) / 1e6, 1)
-            print(json.dumps(record), flush=True)
-            previous, last = fields, now
-            samples -= 1
-            if not samples:
-                return
-        if len(data) > 288:
-            data.clear()
+        if b"\n" in data:
+            lines = bytes(data).split(b"\n")
+            data = bytearray(lines.pop())
+            for line in lines:
+                fields = parse_monitor_line(line)
+                if fields is None:
+                    continue
+                now = time.monotonic()
+                stop = now + 20
+                record = dict(fields=fields)
+                if previous and now - last >= 0.5 and fields["insns"] > previous["insns"]:
+                    record["mips"] = round((fields["insns"] - previous["insns"]) / (now - last) / 1e6, 1)
+                print(json.dumps(record), flush=True)
+                previous, last = fields, now
+                samples -= 1
+                if not samples:
+                    return
+        if len(data) > MONITOR_MAX_LINE:
+            data = bytearray(b"?")
 
 
 def main():
@@ -141,7 +177,7 @@ def main():
     elif not args.commands or any(cmd not in COMMANDS for cmd in args.commands):
         p.error("provide diagnostic commands or --monitor")
     try:
-        with connect(args.device, args.unix) as fd:
+        with connect(args.device, args.unix, readonly=args.monitor is not None) as fd:
             if args.monitor:
                 return monitor(fd, args.monitor)
             for command in args.commands:

@@ -97,11 +97,88 @@ frames without saving their contents. Each run writes a filtered
 `receipt.json` only after live round trips, normal guest completion and
 a second full disk hash. Keep `private.log` local.
 
-For an installed guest the separate status monitor must never forward
+For an installed guest the default status monitor must never forward
 COM1, debug logs, guest addresses or input from USB. Use a single secondary
 endpoint. Missing host, cable removal, a stalled reader or a failed gadget
 must not stop Windows, its cooling controller or its disk. Check for increasing
 instruction, I/O and thermal counters without a driver in the installed image.
+
+## Installed USB maintenance
+
+This is a separate, opt-in COM1 client for the offline Windows 7 SP1 x64
+lab. It needs [paired firmware](../../firmware/nvme/standalone.md#installed-status),
+a provisioned Windows desktop and the existing elevated lab logon hook.
+It exposes fixed requests over the debug cable. There is no network
+listener, shell, arbitrary path, keystroke injection or certificate import.
+The physical link is authenticated but unencrypted. Keep it private.
+
+1. Back up the partition, firmware pair and launcher. Work on a private
+   copy of the recovered Windows disk. Run `make maintenance-x64` on the
+   host. Create a fresh, private 32-byte binary key per installation with
+   `(umask 077; openssl rand 32 > "$LAB/pair.bin")` in a new directory.
+   Keep that file outside the repository. Anyone with the key and cable
+   can issue maintenance requests.
+2. On a private read-only ISO put `build/x64/G7MAINT.EXE`, the key as
+   `PAIR.BIN` and an empty `G7CTRL.TAG` in the root. Attach only that
+   medium to the disposable guest. Save the original `C:\Glass7\RUN.CMD`,
+   temporarily replace it with [install-control.cmd](install-control.cmd)
+   using CRLF, boot and wait for `[G7CTL] installed` and clean shutdown.
+   Check the two files against the originals and remove the ISO. The
+   directory and its Display subdirectory grant SYSTEM and Administrators
+   access. Restore the original script and insert this line immediately
+   before its `if exist G7DONE.OK exit /b 0` guard.
+
+~~~bat
+if exist G7DONE.OK if exist "C:\Program Files\Glass7 Control\G7MAINT.EXE" start "Glass7 USB maintenance" /min "C:\Program Files\Glass7 Control\G7MAINT.EXE"
+~~~
+
+3. Boot the resulting image in QEMU with snapshot writes, no networking,
+   `-no-reboot` and a private COM1 socket. Use `--unix "$LAB/uart"` in
+   place of `--device "$CDC"` below. Check the signed display package
+   on the snapshot first. Save the JSON replies, executable and package
+   hashes. Verify that a normal restart exits QEMU and the source image
+   is unchanged. Deploy only the powered-off, verified image. Treat
+   copies, deltas, ISO and backups containing the key as secrets.
+4. On hardware verify the board and use the secondary CDC endpoint.
+   Stop any monitor on this port first. The command line does not accept
+   the key itself.
+
+~~~sh
+client=(python3.12 -B tools/console/maintenance.py --device "$CDC" --key-file "$LAB/pair.bin")
+"${client[@]}" ping status display system application storage load > "$LAB/maintenance.jsonl"
+~~~
+
+`folder` opens a test Explorer window and leaves it open on the installed
+desktop. After saving work, `restart` requests a normal Windows reboot.
+Applications can delay or cancel it. An acknowledgment is sent before
+shutdown, so confirm that the machine returns to Arch.
+
+### Updating the installed display driver
+
+Use the package folder from the [VBE build](../../drivers/graphics/vbe/)
+with its original manifest. The guest must already trust the signed driver
+package. This operation can change the live display. Save work first.
+
+~~~sh
+"${client[@]}" --update-display "$PACKAGE" > "$LAB/display-update.json"
+"${client[@]}" display
+~~~
+
+Only the fixed INF, catalog, SYS and DLL are transferred, up to 1 MiB
+combined. Windows checks the one existing Glass7 adapter, installed
+package, staging directory, INF scope, catalog and member signatures
+before a noninteractive PnP update. Check `ok`, `stage` and `err` against
+[the stage definitions](display_update.h). A successful request can
+report `reb=1`. Reboot separately and check `display` again for the new
+version, the running service and zero PnP problems. Reinstalling the
+same version exercises the path without proving a version upgrade.
+
+The host and guest use HMAC-SHA256 and fresh challenges. A retry of the
+last authenticated request returns its cached reply. After a lost link,
+inspect status before retrying a change. Close the minimized maintenance
+window to stop the helper. Remove the launcher line and private directory
+to unpair permanently, then return to a status-only firmware pair.
+Do not reuse the key on another installation.
 
 ## Reading Windows events
 

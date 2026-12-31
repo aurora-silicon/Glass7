@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Bench only. COM1 is independent of ConIn, UEFI debug output and the exit chord.
+// COM1 is independent of ConIn, UEFI debug output and the exit chord.
 // Producers on any vCPU already hold CsmDevLock. Only the BSP pumps USB, outside
 // that lock, in the same firmware context as input polling.
 STATIC UINT8  G7Tx[1024];

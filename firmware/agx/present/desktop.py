@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: MIT
-"""Compose only the 16-vCPU offline J516c RAM console with a BSP presenter."""
+"""Compose the 16-vCPU offline J516c desktop presenter for RAM console or --live-status."""
 from pathlib import Path
 import json
+import re
 import shutil
 import tempfile
 
@@ -12,12 +13,49 @@ HERE = Path(__file__).resolve().parent
 # A receipt beside the header cannot on its own authenticate executable data.
 BUNDLE_SHA256 = "df8f91d0ef26444fa0f332198c21bed1f707fcabd046f1964244c7ec0cce803d"
 
+INERT_AGX_CAP = (
+    "STATIC\n"
+    "BOOLEAN\n"
+    "GxpAgxCapabilityLive (\n"
+    "  VOID\n"
+    "  )\n"
+    "{\n"
+    "  return (BOOLEAN)(FALSE);\n"
+    "}\n"
+)
+
+INERT_SERIAL_IN = (
+    "STATIC CSM_BOOL UefiSerialIn (void *Ctx, CSM_U8 *OutByte) {\n"
+    "  (void)Ctx; (void)OutByte;\n"
+    "  return CSM_FALSE;\n"
+    "}\n"
+)
+
+POWER_HVC_HEAD = (
+    "  Args.Arg0 = AURORA_CSM_CTL_MAGIC;\n"
+    "  Args.Arg1 = AURORA_CSM_CTL_OP_POWER;\n"
+)
+
+LIVE_IDLE_ANCHOR = (
+    "  // A read-only HVC lets Aura reflect an already pending timer on return.\n"
+    "  (VOID)QueryAuraCsmCaps (NULL, NULL, NULL);\n"
+    "  CSM_U32 Count = G7PollFirmwareInput (Ctx, Events, MaxEvents);\n"
+)
+
+STOP_ANCHOR = (
+    "  if (((H->AuraCaps & AURORA_CSM_CTL_CAP_POWER) == 0ULL) ||\n"
+    "      (!Force && !H->PowerSessionOpen)) {"
+)
+
 
 def verify_bundle(folder):
     bundle = folder / "g7_present_bundle.h"
+    receipt_path = folder / "present_shader.json"
     if bundle.is_symlink() or not bundle.is_file() or agx.sha256_file(bundle) != BUNDLE_SHA256:
         agx.fail("unexpected desktop shader bundle")
-    receipt = json.loads((folder / "present_shader.json").read_bytes())
+    if receipt_path.is_symlink() or not receipt_path.is_file():
+        agx.fail("missing desktop shader receipt")
+    receipt = json.loads(receipt_path.read_bytes())
     if (receipt.get("schema") != "glass7.agx.present-compute-shader.v1" or
             receipt.get("chip") != "G15C" or receipt.get("isa_encoding") != "AGX3B" or
             receipt.get("outputs", {}).get(bundle.name) != BUNDLE_SHA256 or
@@ -27,12 +65,82 @@ def verify_bundle(folder):
     return receipt
 
 
+def detect_profile(overlay, text):
+    if (any(tok in text for tok in (
+            "G7AgxHost.inc", "G7AgxSelfTest", "G7PresentFrame.inc",
+            "#define G7_AGX_MODE_ID")) or
+            any((overlay / name).exists() or (overlay / name).is_symlink()
+                for name in ("G7AgxHost.inc", "G7Agx.lib", "g7_present.h",
+                             "G7PresentFrame.inc", "G7PresentBench.inc"))):
+        agx.fail("overlay already contains AGX presentation hooks")
+    disk = overlay / "Glass7Disk.inc"
+    if disk.is_symlink() or not disk.is_file():
+        agx.fail("missing standalone persistent Glass7Disk.inc")
+    disk_text = disk.read_text(encoding="utf-8")
+    if ('_Static_assert (GXP_NCPU == 16, "J516c standalone profile");' not in disk_text or
+            "G7Commit (" not in disk_text or
+            "AURORA_XFER_REG_FEATURES) & BIT30" not in disk_text or
+            "PollLegacyPower (H, UefiNowNs (H), FALSE);" not in disk_text):
+        agx.fail("need the 16-vCPU standalone persistent disk overlay")
+    if ("#define GXP_BUILD_CAPS       0x3u" not in text or
+            INERT_AGX_CAP not in text or
+            "G9Radio.inc" in text or "G9Wifi" in text or
+            "ScaleDstToSrc" in text or "PackSpan30BitNeon" in text or
+            "cooling reliability patch v1" not in text or
+            "STATIC BOOLEAN CaptureOff = TRUE;" not in text or
+            "CaptureOff = FALSE;" in text or
+            "STATIC BOOLEAN G9Private = TRUE;" not in text):
+        agx.fail("need a fresh offline J516c overlay with guest GPU access and fast-display disabled")
+
+    if text.count(POWER_HVC_HEAD) != 1:
+        agx.fail("missing unique power HVC block in AuroraCsmUefiHost.c")
+    hvc_start = text.index(POWER_HVC_HEAD) + len(POWER_HVC_HEAD)
+    hvc_end = text.find("  ArmCallHvc (&Args);\n", hvc_start)
+    if hvc_end < 0 or hvc_end - hvc_start > 1024:
+        agx.fail("malformed power HVC block in AuroraCsmUefiHost.c")
+    power_body = text[hvc_start:hvc_end]
+
+    console_file = overlay / "Glass7Console.inc"
+    has_console_file = console_file.exists() or console_file.is_symlink()
+    has_console_inc = '#include "Glass7Console.inc"' in text
+    has_console_pump = "G7PumpConsole" in text
+    has_any_console = has_console_file or has_console_inc or has_console_pump
+
+    has_live_power = (
+        "  Args.Arg2 = CsmTotalInsnCount (H->Machine);\n" in power_body and
+        "  Args.Arg3 = H->LastPresentW | ((UINT64)H->LastPresentH << 32);\n" in power_body and
+        "  Args.Arg4 = G7PauseNs / 1000ULL;\n" in power_body
+    )
+    has_any_power_args = bool(power_body.strip())
+
+    if has_any_console and (has_live_power or has_any_power_args):
+        agx.fail("conflicting RAM console and --live-status overlays")
+    if has_any_console:
+        if (not has_console_file or console_file.is_symlink() or not console_file.is_file() or
+                '#include "Glass7Console.inc"\n' not in text or
+                "  G7PumpConsole ();\n" not in text):
+            agx.fail("incomplete RAM console overlay")
+        return "trial-console"
+    if has_live_power:
+        if "G7PresentBench" in text:
+            agx.fail("benchmark receipt hooks are forbidden in --live-status overlay")
+        if text.count(INERT_SERIAL_IN) != 1:
+            agx.fail("--live-status overlay must keep guest serial input disabled")
+        if text.count(LIVE_IDLE_ANCHOR) != 1:
+            agx.fail("missing unique UefiPollInput read-only HVC anchor for --live-status")
+        return "live-status"
+    if has_any_power_args:
+        agx.fail("unrecognized power HVC overlay; expected --live-status")
+    agx.fail("need either the RAM bench console or the --live-status installed overlay")
+
+
 def patch_host(overlay):
     host = overlay / "AuroraCsmUefiHost.c"
-    text = host.read_text()
-    if ("#define GXP_BUILD_CAPS       0x3u" not in text or "G9Radio.inc" in text or
-            "G7PumpConsole ();" not in text or "G7AgxHost.inc" in text):
-        agx.fail("need a fresh offline bench console with guest GPU access disabled")
+    if host.is_symlink() or not host.is_file():
+        agx.fail("missing AuroraCsmUefiHost.c in overlay")
+    orig = host.read_text(encoding="utf-8")
+    profile = detect_profile(overlay, orig)
+    text = orig
     replace = agx.replace_exact
     text = replace(text, '#include "Glass7Disk.inc"\n',
                    '#include "Glass7Disk.inc"\n#define G7_AGX_MODE_ID 4u\n'
@@ -44,43 +152,107 @@ def patch_host(overlay):
     text = replace(text, anchor,
                    "  if (G7PresentFrame (Host, Pixels, W, H, Pitch)) return;\n\n" + anchor,
                    "desktop fallback")
-    # Run before AP startup, with the final BSP MMIO guard already in place.
-    # g7_agx_map probes access to *every* SGX/ASC page before the first read.
+    # Run before AP TTBR0 cloning and startup, with the final BSP MMIO guard
+    # already in place. g7_agx_map probes access to *every* SGX/ASC page before
+    # the first read, and APs then inherit a DRAM-only table excluding WC/MMIO.
     anchor = "    M->GxpBudget = 2u;\n"
     text = replace(text, anchor, anchor +
                    "    PollLegacyPower (H, UefiNowNs (H), FALSE);\n"
                    "    G7AgxSelfTest (H);\n", "start desktop")
-    if not text.index("MinGuardBase") < text.index("G7AgxSelfTest (H);") < text.index("ExitReason = CsmMachineRun (M);"):
+    # Manual power release, AP park failure, and every CloseLegacyPower path
+    # share ReleaseLegacyPowerSession. Stop the GPU unconditionally before any
+    # early return or fan session release.
+    text = replace(text, STOP_ANCHOR, "  G7PresentAbort ();\n" + STOP_ANCHOR, "stop desktop")
+    if profile == "trial-console":
+        text = replace(text, "  G7PumpConsole ();\n",
+                       "  G7PresentService ();\n  G7PumpConsole ();\n",
+                       "service idle firmware")
+    else:
+        text = replace(text, LIVE_IDLE_ANCHOR,
+                       "  // A read-only HVC lets Aura reflect an already pending timer on return.\n"
+                       "  G7PresentService ();\n"
+                       "  (VOID)QueryAuraCsmCaps (NULL, NULL, NULL);\n"
+                       "  CSM_U32 Count = G7PollFirmwareInput (Ctx, Events, MaxEvents);\n",
+                       "service idle firmware")
+
+    # Post-transform fail-closed safety audits.
+    if text.count("{") - text.count("}") != orig.count("{") - orig.count("}"):
+        agx.fail("internal check failed: brace balance changed in AuroraCsmUefiHost.c")
+    for token in agx.FORBIDDEN_SMC_TOKENS:
+        if token in text and token not in orig:
+            agx.fail(f"safety check failed: forbidden SMC token {token!r} introduced")
+    if "#define GXP_BUILD_CAPS       0x3u" not in text or INERT_AGX_CAP not in text:
+        agx.fail("safety check failed: guest GPU capability must remain disabled")
+    for func in ("TempSave", "TempSend"):
+        if re.search(rf"(?<!STATIC BOOLEAN )\b{func}\s*\(", text):
+            agx.fail(f"upload safety check failed: live {func}() call remained")
+    if (text.count("G7AgxSelfTest (H);") != 1 or
+            text.count("G7PresentFrame (Host, Pixels, W, H, Pitch)") != 1 or
+            text.count("G7PresentService ();") != 1 or
+            text.count("G7PresentAbort ();") != 1):
+        agx.fail("safety check failed: unexpected desktop hook count")
+    if not (text.index("MinGuardBase") <
+            text.index("G7AgxSelfTest (H);") <
+            text.index("ApTtbr0El1 = UefiBuildApDramOnlyTtbr0 (") <
+            text.index("ExitReason = CsmMachineRun (M);")):
         agx.fail("unexpected desktop launch order")
-    # The manual power release key and the worker-park exit share this
-    # function. Stop the GPU before either can release the fan session.
-    anchor = "  ZeroMem (&CloseArgs, sizeof (CloseArgs));"
-    text = replace(text, anchor, "  G7PresentAbort ();\n" + anchor, "stop desktop")
-    text = replace(text, "  G7PumpConsole ();",
-                   "  G7PresentService ();\n  G7PumpConsole ();",
-                   "service idle firmware")
-    host.write_text(text)
-    # Correlate the private bench stream with completed desktop copies.
-    console = overlay / "Glass7Console.inc"
-    hook = "      G7Rx = Args.Arg3;"
-    console.write_text('#include "G7PresentBench.inc"\n' + replace(
-        console.read_text(), hook, "      G7PresentBench (Args.Arg3, (UINT32)Args.Arg2);\n" + hook,
-        "console correlation"))
+    if not (text.index('#include "G7AgxHost.inc"') <
+            text.index('#include "G7PresentFrame.inc"') <
+            text.index("PollLegacyPower (")):
+        agx.fail("unexpected desktop declaration order before PollLegacyPower")
+    if not (text.index("STATIC void UefiPresentFb (") <
+            text.index("STATIC CSM_U32 UefiPollInput (") <
+            text.index("G7PresentService ();") <
+            text.index("STATIC CSM_U64 UefiGetTicksNs (")):
+        agx.fail("idle firmware service must run inside UefiPollInput outside UefiPresentFb")
+    if profile == "live-status":
+        if ("Glass7Console.inc" in text or "G7PumpConsole" in text or
+                "G7PresentBench" in text or text.count(INERT_SERIAL_IN) != 1):
+            agx.fail("safety check failed: console or guest input leaked into --live-status")
+
+    host.write_text(text, encoding="utf-8")
+    if profile == "trial-console":
+        # Correlate the private bench stream with completed desktop copies.
+        console = overlay / "Glass7Console.inc"
+        hook = "      G7Rx = Args.Arg3;"
+        console.write_text('#include "G7PresentBench.inc"\n' + replace(
+            console.read_text(encoding="utf-8"), hook,
+            "      G7PresentBench (Args.Arg3, (UINT32)Args.Arg2);\n" + hook,
+            "console correlation"), encoding="utf-8")
+    return profile
 
 
 def compose_desktop(source, output, glass, shaders):
     overlay = output / "overlay"
     agx.verify_mu_export(source)
+    agx.ensure_no_symlinks(overlay, "overlay")
+    agx.ensure_no_symlinks(shaders, "shaders")
     receipt = verify_bundle(shaders)
-    patch_host(overlay)
+    profile = patch_host(overlay)
     agx.patch_inf(source / agx.CSM_REL / "AuroraCsm.inf", overlay / "AuroraCsm.inf")
-    for path in (HERE.parent / "host/G7AgxHost.inc", HERE / "g7_present.h",
-                 HERE / "G7PresentFrame.inc", HERE / "G7PresentBench.inc"):
+    includes = [
+        HERE.parent / "host/G7AgxHost.inc",
+        HERE / "g7_present.h",
+        HERE / "G7PresentFrame.inc",
+    ]
+    if profile == "trial-console":
+        includes.append(HERE / "G7PresentBench.inc")
+    for path in includes:
         shutil.copyfile(path, overlay / path.name)
     with tempfile.TemporaryDirectory(dir=output) as tmp:
         lib, probe, inputs = agx.build_agx_library(
             glass_root=glass.resolve(), mode="present", shader_dir=shaders,
             work_dir=Path(tmp), overlay_dir=overlay, tools=agx.resolve_tools())
-    audit = dict(target="j516c", firmware=agx.MU_PIN, shader=receipt, library=lib,
-                 link=probe, core_inputs=inputs, guest_writes="RAM", hardware_tested=False)
+    audit = dict(
+        target="j516c",
+        profile=profile,
+        firmware=agx.MU_PIN,
+        shader=receipt,
+        library=lib,
+        link=probe,
+        core_inputs=inputs,
+        guest_writes="persistent" if profile == "live-status" else "RAM",
+        guest_gpu_caps=0,
+        hardware_tested=False,
+    )
     (output / "desktop.json").write_text(json.dumps(audit, indent=2) + "\n")

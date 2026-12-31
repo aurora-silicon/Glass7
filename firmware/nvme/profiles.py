@@ -6,6 +6,7 @@ OPTIONS = {
     "--trial-console": "use the dedicated USB COM1 console and RAM-only guest writes",
     "--fine-timer": "experimental 1 ms EFI timer tick during Windows",
     "--adaptive-cooling": "use a 1 ms minimum wait on verified cool samples",
+    "--live-control": "connect the paired maintenance client to the installed Windows COM1 port",
     "--live-status": "publish transmit-only USB counters on the installed desktop",
     "--worker-wake": "reserve idle CPU grants for a mid-window wakeup",
     "--ide-only": "present the Windows disk only on its PIIX IDE controller",
@@ -28,8 +29,10 @@ def flags(args):
 
 
 def validate_options(parser, args):
-    if args.agx_present and (not args.trial_console or args.fast_display or not args.adaptive_cooling):
-        parser.error("--agx-present requires --trial-console --adaptive-cooling and excludes --fast-display")
+    if args.agx_present and (args.fast_display or not args.adaptive_cooling):
+        parser.error("--agx-present requires --adaptive-cooling and excludes --fast-display")
+    if args.live_control and not args.live_status:
+        parser.error("--live-control requires --live-status")
     if args.live_status and args.trial_console:
         parser.error("--live-status excludes --trial-console")
     if args.adaptive_cooling and not (args.trial_console or args.live_status):

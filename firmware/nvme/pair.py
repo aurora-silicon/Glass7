@@ -45,6 +45,8 @@ def header(args):
             dst.write("#define G7_AGX_PRESENT\n")
         if args.live_status:
             dst.write("#define G7_LIVE_STATUS\n")
+        if args.live_control:
+            dst.write("#define G7_LIVE_CONTROL\n")
         if args.trial_capture:
             dst.write("#define G7_TRIAL_CAPTURE\n")
         if args.trial_console:

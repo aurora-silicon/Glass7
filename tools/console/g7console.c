@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Finite, foreground COM1 diagnostics for disposable x64 NT 6 desktops.
+// COM1 diagnostics. Installed maintenance uses a separate, authenticated binary.
 #define WINVER 0x0600
 #define _WIN32_WINNT 0x0600
 #define WIN32_LEAN_AND_MEAN
@@ -10,6 +10,7 @@ __declspec(dllimport) LONG NTAPI RtlGetVersion(OSVERSIONINFOW *);
 static HANDLE port;
 static DWORD build;
 
+#ifndef G7_CONTROL
 static DWORD checksum(const char *p, unsigned n)
 {
     DWORD crc = ~0u;
@@ -20,6 +21,8 @@ static DWORD checksum(const char *p, unsigned n)
     }
     return ~crc;
 }
+
+#endif
 
 static BOOL responsive(HWND w)
 {
@@ -44,7 +47,7 @@ static BOOL CALLBACK find_view(HWND w, LPARAM found)
     return TRUE;
 }
 
-// The image is disposable, with no other interactive users during this test.
+// Only the disposable bench closes the window. Leave an installed desktop intact.
 static void folder(char *out)
 {
     WCHAR command[] = L"explorer.exe C:\\";
@@ -76,11 +79,13 @@ static void folder(char *out)
         if (!found || !responsive(w))
             continue;
         DWORD elapsed = GetTickCount() - start;
+#ifndef G7_CONTROL
         if (!FindWindowExA(NULL, w, "CabinetWClass", NULL))
             PostMessageW(w, WM_CLOSE, 0, 0);
         start = GetTickCount();
         while (IsWindow(w) && GetTickCount() - start < 10000)
-            Sleep(50);
+            Sleep(10);
+#endif
         wsprintfA(out, "visible_ms=%lu view_ms=%lu closed=%u", visible, elapsed, !IsWindow(w));
         return;
     }
@@ -204,6 +209,30 @@ static void events(char *out, BOOL system_log)
                   checked, errors, warnings, number, id, when, level);
 }
 
+static BOOL diagnostic(const char *cmd, char *result)
+{
+    if (!lstrcmpA(cmd, "ping"))
+        wsprintfA(result, "protocol=1 build=%lu", build);
+    else if (!lstrcmpA(cmd, "status"))
+        status(result);
+    else if (!lstrcmpA(cmd, "load"))
+        load(result);
+    else if (!lstrcmpA(cmd, "storage"))
+        storage(result);
+    else if (!lstrcmpA(cmd, "system"))
+        events(result, TRUE);
+    else if (!lstrcmpA(cmd, "application"))
+        events(result, FALSE);
+    else if (!lstrcmpA(cmd, "folder"))
+        folder(result);
+    else
+        return FALSE;
+    return TRUE;
+}
+
+#ifdef G7_CONTROL
+#include "control.inc"
+#else
 static BOOL dispatch(char *line, unsigned n)
 {
     // G7?0123ABCD verb CRC32. Validate the entire line before taking any action.
@@ -219,24 +248,10 @@ static BOOL dispatch(char *line, unsigned n)
     line[n - 9] = line[11] = 0;
     const char *cmd = line + 12;
     BOOL done = FALSE;
-    if (!lstrcmpA(cmd, "ping"))
-        wsprintfA(result, "protocol=1 build=%lu", build);
-    else if (!lstrcmpA(cmd, "status"))
-        status(result);
-    else if (!lstrcmpA(cmd, "load"))
-        load(result);
-    else if (!lstrcmpA(cmd, "storage"))
-        storage(result);
-    else if (!lstrcmpA(cmd, "system"))
-        events(result, TRUE);
-    else if (!lstrcmpA(cmd, "application"))
-        events(result, FALSE);
-    else if (!lstrcmpA(cmd, "folder"))
-        folder(result);
-    else if (!lstrcmpA(cmd, "done")) {
+    if (!lstrcmpA(cmd, "done")) {
         lstrcpyA(result, "done=1");
         done = TRUE;
-    } else
+    } else if (!diagnostic(cmd, result))
         lstrcpyA(result, "unknown=1");
     int len = wsprintfA(reply, "\nG7!%s %s", line + 3, result);
     len += wsprintfA(reply + len, " %08lX\n", checksum(reply + 1, len - 1));
@@ -245,6 +260,8 @@ static BOOL dispatch(char *line, unsigned n)
         ExitProcess(5);
     return !done;
 }
+
+#endif
 
 void entry(void)
 {
@@ -269,15 +286,25 @@ void entry(void)
     if (!SetCommState(port, &dcb) || !SetCommTimeouts(port, &timeouts) ||
         !PurgeComm(port, PURGE_RXCLEAR))
         ExitProcess(4);
+#ifdef G7_CONTROL
+    control_start();
+    static char line[1280];
+    char buf[256];
+#else
     char line[48], buf[64];
+#endif
     unsigned used = 0;
+#ifdef G7_CONTROL
+    for (;;) {
+#else
     DWORD start = GetTickCount();
     while (GetTickCount() - start < 300000) {
+#endif
         DWORD got;
         if (!ReadFile(port, buf, sizeof(buf), &got, NULL))
             ExitProcess(6);
         if (!got)
-            Sleep(50);
+            Sleep(10);
         for (DWORD i = 0; i < got; i++) {
             char b = buf[i];
             if (b == '\n') {

@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: MIT
  * Included once in the opt-in offline J516c Glass7 AuroraCsm host.
- * Modes 1-3 power off before guest startup. The separate RAM desktop build
- * starts after MMIO guarding and retains the device only for BSP presents.
+ * Modes 1-3 power off before guest startup. Mode 4 (paired RAM console or
+ * paired installed --live-status desktop) starts after MMIO guarding and
+ * retains the device only for BSP presents, failing closed to CPU fallback.
  *
  * No guest pointer, shader, command, or capability bit crosses to Windows.
  */
@@ -131,14 +132,18 @@ static VOID G7AgxSelfTest (UEFI_CSM_HOST_CTX *H) {
   g7_agx_log ("mode", (UINT64)G7_AGX_MODE_ID, 0, 0);
 
 #if G7_AGX_MODE_ID == 4
-  /* Only paired RAM trials advertise bit 29. The ordinary persistent
-   * controller also has a RAM cache, so RamDiskHdd alone cannot qualify it. */
-  if (!H || H->NumVcpus != 16 || H->UsbHddBlk || !H->RamDiskHdd ||
+  /* Both paired RAM trials and paired installed --live-status desktops
+   * require EL2 to advertise bit 29 (AGX regions validated and mapped)
+   * alongside bit 30 (paired standalone controller). Ordinary persistent
+   * builds omit bit 29 and fail closed to CPU presentation. */
+  if (!H || CsmGetVcpuId () != 0u || !H->Machine ||
+      !H->Machine->HwMmuEnabled || !H->Machine->Cpu.HwMmu ||
+      H->NumVcpus != 16 || H->UsbHddBlk || !H->RamDiskHdd ||
       H->CsmNicEnable || H->HostSnpReady || H->Iso.SizeBytes ||
       !H->AuraXferBase || G7Source.XferBase != H->AuraXferBase ||
       (MmioRead32 ((UINTN)H->AuraXferBase + AURORA_XFER_REG_FEATURES) &
           (BIT29 | BIT30)) != (BIT29 | BIT30) ||
-      !H->Gop || !H->FbBase || !H->FbIs30Bit || !H->FullHeightScale ||
+      !H->Gop || !H->Gop->Mode || !H->FbBase || !H->FbIs30Bit || !H->FullHeightScale ||
       !H->GopW || !H->GopH || H->GopW > H->FbStride ||
       H->FbStride > 4096u || H->GopH > 2304u ||
       (UINTN)H->FbStride * H->GopH * 4u > H->Gop->Mode->FrameBufferSize ||
@@ -239,30 +244,36 @@ static VOID G7AgxSelfTest (UEFI_CSM_HOST_CTX *H) {
 
 #if G7_AGX_MODE_ID == 4
 STATIC VOID G7PresentAbort (VOID) {
-  if (!G7PresentHost) return;
-  G7PresentHost->LastFrameValid = FALSE;
-  G7PresentHost->LastPresentW = 0;
-  G7PresentHost->LastPresentH = 0;
-  G7PresentHost = NULL;
+  if (CsmGetVcpuId () != 0u) return;
+  if (G7PresentHost) {
+    G7PresentHost->LastFrameValid = FALSE;
+    G7PresentHost->LastPresentW = 0;
+    G7PresentHost->LastPresentH = 0;
+    G7PresentHost = NULL;
+  }
   G7AgxAdmitted = FALSE;
   g7_agx_stop ();
 }
 
+/* Side-effect-free readiness query for telemetry (e.g. PollLegacyPower HVC). */
+STATIC BOOLEAN G7PresentActive (VOID) {
+  return G7PresentHost != NULL && G7AgxAdmitted && CsmGetVcpuId () == 0u &&
+         !G7Stop && G7PresentHost->PowerSessionOpen &&
+         !G7PresentHost->PowerReleased && !G7PresentHost->PowerInvalidStreak;
+}
+
 STATIC BOOLEAN G7PresentReady (VOID) {
   if (!G7PresentHost || CsmGetVcpuId () != 0u) return FALSE;
-  if (G7Stop || !G7PresentHost->PowerSessionOpen ||
-      G7PresentHost->PowerReleased || G7PresentHost->PowerInvalidStreak) {
-    G7PresentAbort ();
-    return FALSE;
-  }
-  return G7AgxAdmitted;
+  if (G7PresentActive ()) return TRUE;
+  G7PresentAbort ();
+  return FALSE;
 }
 
 STATIC VOID G7PresentService (VOID) {
   STATIC UINT64 Last;
   if (!G7PresentReady ()) return;
   UINT64 Now = G7PowerNowNs (G7PresentHost);
-  if (Now - Last < 50000000ULL) return;
+  if (Now >= Last && Now - Last < 50000000ULL) return;
   Last = Now;
   if (g7_agx_idle ()) {
     g7_agx_log ("idle-fault", 0, 0, 0);

@@ -6,7 +6,7 @@
  bool hv_g7_prepare(void);
 +bool hv_g7_console_reserve(u8 *copy, size_t size);
 +void hv_g7_monitor_poll(void);
-+void hv_g7_monitor_sample(u64 instructions, u64 mode, u64 pause_us, const u64 *power);
++void hv_g7_monitor_sample(u64 instructions, u64 mode, u64 pause_us, u64 gpu, u64 frames, const u64 *power);
  bool hv_g7_shutdown(const char *ring, u32 total);
  u64 hv_xfer_doorbell_base(void);
  
@@ -31,13 +31,14 @@
              u64 cpus = 1, xfer_base = 0;
              u64 caps = hv_csm_query_caps(&cpus, &xfer_base);
              ctx->regs[0] = HV_CSM_CTL_ACK;
-@@ -1070,7 +1071,9 @@
+@@ -1070,7 +1071,10 @@
              return true;
          }
          if (ctx->regs[1] == HV_CSM_CTL_OP_POWER && hv_csm_power_prepared()) {
 +            u64 instructions = ctx->regs[2], mode = ctx->regs[3], pause_us = ctx->regs[4];
++            u64 gpu = ctx->regs[5], frames = ctx->regs[6];
              hv_csm_power_read(&ctx->regs[1]);
-+            hv_g7_monitor_sample(instructions, mode, pause_us, &ctx->regs[1]);
++            hv_g7_monitor_sample(instructions, mode, pause_us, gpu, frames, &ctx->regs[1]);
              ctx->regs[0] = HV_CSM_CTL_ACK;
              return true;
          }

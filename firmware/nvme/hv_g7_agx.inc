@@ -6,7 +6,7 @@ static bool g7_agx_mapped;
 
 bool hv_g7_present_mapped(void)
 {
-    return g7_agx_mapped && hv_windows_trial_running();
+    return g7_agx_mapped;
 }
 
 static bool g7_map_agx_regions(u64 mem_top)
@@ -22,7 +22,7 @@ static bool g7_map_agx_regions(u64 mem_top)
     u64 top = ram_base + mem_size_actual;
     u64 fb = cur_boot_args.video.base;
     u64 span = (u64)cur_boot_args.video.stride * cur_boot_args.video.height;
-    if (!hv_windows_trial_seconds || chip_id != T6031 || board_id != 0x46 || !adt ||
+    if (!hv_standalone_mu_active() || chip_id != T6031 || board_id != 0x46 || !adt ||
         !ram_base || top <= ram_base || mem_top <= cur_boot_args.phys_base ||
         mem_top > top || !fb || !span || fb + span < fb)
         return false;
@@ -75,10 +75,17 @@ static bool g7_map_agx_regions(u64 mem_top)
     }
     /* Only the handoff and three UAT regions are writable. Do not map
      * __DATA or __DATA_SHARED_RO. No GPU DMA is directed to the panel. */
-    if (hv_map_hw_ro(bases[4], bases[4], sizes[4]) < 0)
+    if (hv_map_hw_ro(bases[4], bases[4], sizes[4]) < 0) {
+        hv_unmap(bases[4], sizes[4]);
         return false;
-    for (size_t i = 0; i < 4; ++i)
-        if (hv_map_hw(bases[i], bases[i], sizes[i]) < 0)
+    }
+    for (size_t i = 0; i < 4; ++i) {
+        if (hv_map_hw(bases[i], bases[i], sizes[i]) < 0) {
+            for (size_t j = 0; j <= i; ++j)
+                hv_unmap(bases[j], sizes[j]);
+            hv_unmap(bases[4], sizes[4]);
             return false;
+        }
+    }
     return true;
 }

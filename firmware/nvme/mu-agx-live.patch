@@ -1,0 +1,15 @@
+--- a/AuroraCsmUefiHost.c
++++ b/AuroraCsmUefiHost.c
+@@ -2287,4 +2287,12 @@
+   Args.Arg3 = H->LastPresentW | ((UINT64)H->LastPresentH << 32);
+   Args.Arg4 = G7PauseNs / 1000ULL;
++  // Only report active presentation after a checked frame reached GOP.
++  // Startup compute alone, refused modes and CPU fallback do not count.
++  BOOLEAN Lost = G7PresentState.Aborted ||
++                 (G7PresentedFrames != 0 && !G7AgxAdmitted);
++  Args.Arg5 = Lost ? 2u :
++              (G7PresentActive () && G7PresentState.GpuOwnedDisplay ? 1u : 0u);
++  Args.Arg6 = (UINT64)G7PresentedFrames |
++              ((UINT64)G7PresentState.VerifiedFrames << 32);
+   ArmCallHvc (&Args);
+   H->PowerLastNs = G7PowerNowNs (H);

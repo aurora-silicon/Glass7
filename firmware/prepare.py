@@ -197,6 +197,13 @@ if __name__ == "__main__":
             from agx.present.desktop import compose_desktop
             try:
                 compose_desktop(source, output, *args.agx_present)
+                if args.live_status:
+                    subprocess.run(["git", "apply", HERE / "nvme/mu-agx-live.patch"],
+                                   cwd=output / "overlay", check=True)
             except (OSError, ValueError) as exc:
                 parser.error(str(exc))
+        if args.live_control:
+            shutil.copyfile(HERE / "nvme/Glass7Console.inc", output / "overlay/Glass7Console.inc")
+            subprocess.run(["git", "apply", HERE / "nvme/mu-live-control.patch"],
+                           cwd=output / "overlay", check=True)
     print(output / "overlay")

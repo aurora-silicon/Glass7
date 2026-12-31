@@ -78,12 +78,14 @@ The normal desktop bundle keeps the inbox driver. The
 [J516c installation](docs/hardware.md#installed-xddm-and-g15c-trials-on-j516c-31-december-2026)
 uses a guest-only test certificate and saves 1728×1117 across boots.
 
-The separate [Windows 7 desktop trial](firmware/agx/present/) runs
+The [Windows 7 presenter](firmware/agx/present/) runs
 G15C compute while the 16-CPU guest is live. Firmware snapshots the
 guest framebuffer, scales changed bands and converts them to 30-bit
 color on the GPU, then copies the checked result to the built-in panel.
-This opt-in path uses a disposable disk with either the inbox driver
-or the [preinstalled XDDM driver](firmware/agx/present/#repeating-the-combined-xddm-and-g15c-test).
+Qualify it on a [disposable disk with XDDM](firmware/agx/present/#repeating-the-combined-xddm-and-g15c-test)
+before enabling [installed GPU presentation](firmware/nvme/standalone.md#installed-g15c-presentation).
+[Paired USB maintenance](tools/console/README.md#installed-usb-maintenance)
+is a separate opt-in for Windows diagnostics and signed display updates.
 It provides no Direct3D, Aero or guest GPU interface.
 
 ## Build

@@ -23,6 +23,16 @@ build/x64/G7CON.EXE: tools/console/g7console.c
 	$(CC64) -Os -Werror -Wl,--no-insert-timestamp -fno-builtin -Wall -Wextra -nostdlib \
 	    -Wl,--entry,entry -Wl,--subsystem,console -o $@ $< -lntdll -luser32 -ladvapi32 -lkernel32
 
+.PHONY: maintenance-x64
+maintenance-x64: build/x64/G7MAINT.EXE
+
+build/x64/G7MAINT.EXE: tools/console/g7console.c tools/console/control.inc \
+                        tools/console/display_update.c tools/console/display_update.h
+	mkdir -p build/x64
+	$(CC64) $(FLAGS) -DG7_CONTROL -fno-builtin -Wl,--entry,entry -o $@ \
+	    tools/console/g7console.c tools/console/display_update.c \
+	    -lntdll -luser32 -ladvapi32 -lbcrypt -lnewdev -lwintrust -lcrypt32 $(LIBS)
+
 .PHONY: lab-x64
 lab-x64: build/g7pnp-x64.exe build/x64/G7REPORT.EXE build/x64/G7WORK.EXE build/x64/G7INPUT.EXE
 

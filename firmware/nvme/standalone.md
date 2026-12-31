@@ -187,6 +187,8 @@ Only pair.py takes `--trial-capture`.
 | Adaptive COM1 | previous flags plus `--adaptive-cooling` | `aura-thermal-trial.patch`, `aura-j516c-dvfs.patch`, `aura-console.patch` |
 | G15C desktop trial | Adaptive COM1 plus `--agx-present "$GLASS" "$SHADERS"` | Adaptive COM1 patches then `aura-agx-present.patch` |
 | Installed status | `--trial-timing --live-status` | `aura-thermal-trial.patch`, `aura-live-status.patch` |
+| Paired USB maintenance | Installed status plus `--live-control` | Installed status patches then `aura-live-control.patch` |
+| Installed G15C presentation | Installed status plus `--adaptive-cooling --agx-present "$GLASS" "$SHADERS"` | Installed status patches then `aura-agx-present.patch` |
 
 The default cooling floor remains 2 ms. With `--adaptive-cooling` the
 [thermal policy](#thermal-policy) can reduce it to 1 ms. Use the same
@@ -250,7 +252,7 @@ reply alone cannot tell whether Explorer was launched.
 
 ### Installed status
 
-Omit the seed, trial deadline and receipt capture. This profile keeps the
+Omit the seed, trial deadline and receipt capture. By default this profile keeps the
 normal persistent disk and sends numeric samples only. A disconnected
 reader does not need to acknowledge a sample. No COM1 requests, text from
 the guest, keystrokes, shell access or raw screen contents cross this link.
@@ -265,6 +267,57 @@ python3.12 -B tools/console/g7console.py --device "$CDC" --monitor 30
 `cores=1` means all 16 core readings were valid. It is a quality flag.
 The host estimates millions of guest instructions per second from the
 interval between replies. A slow reader can distort that estimate.
+
+To add [paired Windows maintenance](../../tools/console/README.md#installed-usb-maintenance),
+use the paired USB row. For G15C with maintenance, include both sets
+of flags and apply `aura-live-control.patch` between the status and
+AGX patches. This opt-in profile also transports COM1 requests and
+authenticated replies on CDC. Use one reader at a time. The Windows
+helper and its private key must already be installed for control.
+
+### Installed G15C presentation
+
+Qualify the [combined XDDM and GPU test](../agx/present/#repeating-the-combined-xddm-and-g15c-test)
+with a disposable image first. Keep the same pinned GPU sources, shader
+bundle, board, display mode and matching 16-CPU Mu export. Start again
+from a clean standalone build for the installed profile. Apply the
+installed G15C row above and pass the same flags to preparation and
+pairing. Preserve the working storage controller selection. In particular,
+keep `--ide-only` on a guest provisioned for PIIX IDE.
+
+Keep a verified backup of the current Glass7 partition, launcher and
+paired firmware before switching. The new firmware uses the existing
+bound storage and its normal copy-on-write overlay. No Windows image,
+registry change or new certificate is required for this switch. Omit
+`wintrial`, the disposable COM1 console, DVFS recording, guest seeds and all trial capture
+patches. The timer policy is checked before mapping and again when the
+storage backend starts. GPU admission still requires the paired Mu hash,
+the seven validated firmware regions and a successful private dispatch.
+An unavailable GPU leaves the CPU presenter in service.
+
+Replace the pair and its launcher hashes together while in Arch. Leave
+Arch as the default and check `sudo glass7 --check` before a one-shot
+boot. To roll back presentation, return to Arch with Windows Restart,
+verify the saved hashes and restore the previous pair and its matching
+launcher manifest. Preserve the current Windows data and disk binding.
+
+Capture the second CDC interface from boot through desktop activity.
+The cable and monitor are optional for ordinary use.
+
+~~~sh
+python3.12 -B tools/console/g7console.py --device "$CDC" --monitor 110 > "$LAB/boot.jsonl"
+python3.12 -B firmware/agx/present/verify_installed.py "$LAB/boot.jsonl" \
+    --mode 1728 1117 > "$LAB/installed-gpu.json"
+~~~
+
+`G7MON2` extends the numeric status record with `gpu` (0 for CPU or
+startup, 1 for active GPU presentation, 2 for an aborted presenter),
+`frames` (completed GPU frames copied to the panel) and `checked`
+(frames with extended checks). A motionless desktop may skip frames.
+The verifier requires a fresh checked transition from the startup mode
+and continued presentation, guest execution and committed writes at the
+saved resolution. Capture the firmware hashes alongside the result.
+These counters cannot establish Explorer responsiveness or guest 3D support.
 
 ### Thermal policy
 
