@@ -287,6 +287,9 @@ static HRESULT APIENTRY G7UmdDeleteVertexShaderDecl(HANDLE hDevice, HANDLE hShad
             *pp = vd->next;
             if (dev->state.vdecl == vd)
                 dev->state.vdecl = NULL;
+            for (G7_STATEBLOCK *sb = dev->stateblocks; sb; sb = sb->next)
+                if (sb->state.vdecl == vd)
+                    sb->state.vdecl = NULL;
             vd->magic = 0u;
             umd_free(vd);
             return S_OK;
@@ -303,11 +306,73 @@ static HRESULT APIENTRY G7UmdSetVertexShaderFunc(HANDLE hDevice, HANDLE hShader)
     return hShader ? D3DDDIERR_INVALIDHANDLE : S_OK;
 }
 
-static HRESULT APIENTRY G7UmdSetPixelShader(HANDLE hDevice, HANDLE hShader) {
-    if (!umd_get_device(hDevice))
+static HRESULT APIENTRY G7UmdCreatePixelShader(HANDLE hDevice,
+        D3DDDIARG_CREATEPIXELSHADER *data, CONST UINT *code) {
+    G7_DEVICE *dev = umd_get_device(hDevice);
+    if (!dev || !data || !code || !data->CodeSize || data->CodeSize % sizeof(UINT))
         return E_INVALIDARG;
-    /* No programmable pixel shaders supported (PS 0.0). */
-    return hShader ? D3DDDIERR_INVALIDHANDLE : S_OK;
+#ifndef G7_LAB_PS20
+    return D3DDDIERR_NOTAVAILABLE;
+#else
+    if (data->CodeSize > UMD_PS_MAX_WORDS * sizeof(UINT))
+        return D3DDDIERR_NOTAVAILABLE;
+    G7_PIXEL_SHADER *ps = umd_alloc(sizeof(*ps) + data->CodeSize);
+    if (!ps)
+        return E_OUTOFMEMORY;
+    ps->words = data->CodeSize / sizeof(UINT);
+    umd_copy(ps->code, code, data->CodeSize);
+    if (!umd_ps_validate(ps->code, ps->words)) {
+        umd_free(ps);
+        return D3DDDIERR_NOTAVAILABLE;
+    }
+    ps->next = dev->shaders;
+    dev->shaders = ps;
+    data->ShaderHandle = (HANDLE)ps;
+    return S_OK;
+#endif
+}
+
+static HRESULT APIENTRY G7UmdSetPixelShader(HANDLE hDevice, HANDLE handle) {
+    G7_DEVICE *dev = umd_get_device(hDevice);
+    if (!dev)
+        return E_INVALIDARG;
+    G7_PIXEL_SHADER *ps = dev->shaders;
+    while (ps && ps != handle)
+        ps = ps->next;
+    if (handle && !ps)
+        return D3DDDIERR_INVALIDHANDLE;
+    umd_edit_state(dev)->ps = ps;
+    return S_OK;
+}
+
+static HRESULT APIENTRY G7UmdSetPixelShaderConst(HANDLE hDevice,
+        CONST D3DDDIARG_SETPIXELSHADERCONST *data, CONST FLOAT *values) {
+    G7_DEVICE *dev = umd_get_device(hDevice);
+    if (!dev || !data || !values || data->Register >= 32u || data->Count > 32u - data->Register)
+        return E_INVALIDARG;
+    G7_PIPELINE_STATE *st = umd_edit_state(dev);
+    umd_copy(st->ps_constants[data->Register], values, data->Count * sizeof(st->ps_constants[0]));
+    return S_OK;
+}
+
+static HRESULT APIENTRY G7UmdDeletePixelShader(HANDLE hDevice, HANDLE handle) {
+    G7_DEVICE *dev = umd_get_device(hDevice);
+    if (!dev)
+        return E_INVALIDARG;
+    G7_PIXEL_SHADER **pp = &dev->shaders;
+    while (*pp && *pp != handle)
+        pp = &(*pp)->next;
+    if (!*pp)
+        return D3DDDIERR_INVALIDHANDLE;
+    G7_PIXEL_SHADER *ps = *pp;
+    *pp = ps->next;
+    if (dev->state.ps == ps)
+        dev->state.ps = NULL;
+    for (G7_STATEBLOCK *sb = dev->stateblocks; sb; sb = sb->next)
+        if (sb->state.ps == ps)
+            sb->state.ps = NULL;
+    umd_free(ps);
+    return S_OK;
 }
 
 static HRESULT APIENTRY G7UmdSetStreamSource(HANDLE hDevice,
@@ -414,7 +479,7 @@ static HRESULT APIENTRY G7UmdSetIndicesUm(HANDLE hDevice, UINT IndexSize, CONST 
 typedef struct {
     FLOAT x, y, z, rhw;
     FLOAT r, g, b, a;
-    FLOAT u, v;
+    FLOAT u, v, fog;
 } G7_SW_VERT;
 
 typedef struct {
@@ -426,6 +491,8 @@ typedef struct {
     UINT    color_stream, color_offset;
     UCHAR   color_type;
 
+    BOOLEAN has_fog;
+    UINT    fog_stream, fog_offset;
     BOOLEAN has_tex0;
     UINT    tex0_stream, tex0_offset;
     UCHAR   tex0_type;
@@ -453,6 +520,12 @@ static BOOLEAN umd_resolve_vlayout(const G7_PIPELINE_STATE *st, G7_VLAYOUT *out)
                     out->color_offset = e->offset;
                     out->color_type = e->type;
                 }
+            } else if (e->usage == D3DDECLUSAGE_FOG && e->usage_index == 0u) {
+                if (e->type != D3DDECLTYPE_FLOAT1)
+                    return FALSE;
+                out->has_fog = TRUE;
+                out->fog_stream = e->stream;
+                out->fog_offset = e->offset;
             } else if (e->usage == D3DDECLUSAGE_TEXCOORD && e->usage_index == 0u) {
                 if (e->type == D3DDECLTYPE_FLOAT2 || e->type == D3DDECLTYPE_FLOAT3 ||
                     e->type == D3DDECLTYPE_FLOAT4 || e->type == D3DDECLTYPE_FLOAT1) {
@@ -483,6 +556,12 @@ static BOOLEAN umd_resolve_vlayout(const G7_PIPELINE_STATE *st, G7_VLAYOUT *out)
         }
         if (st->fvf & D3DFVF_SPECULAR)
             off += 4u;
+        if (st->fvf & G7_D3DFVF_FOG) {
+            out->has_fog = TRUE;
+            out->fog_stream = 0u;
+            out->fog_offset = off;
+            off += sizeof(FLOAT);
+        }
         UINT tex_cnt = (st->fvf & D3DFVF_TEXCOUNT_MASK) >> D3DFVF_TEXCOUNT_SHIFT;
         if (tex_cnt >= 1u) {
             UINT fmt0 = (st->fvf >> 16u) & 3u;
@@ -539,7 +618,7 @@ static FLOAT umd_clamp01(FLOAT v) {
 }
 
 static UINT32 umd_f_to_u8(FLOAT v) {
-    if (v <= 0.0f) return 0u;
+    if (!(v > 0.0f)) return 0u;
     if (v >= 1.0f) return 255u;
     return (UINT32)(v * 255.0f + 0.5f);
 }
@@ -600,6 +679,19 @@ static BOOLEAN umd_fetch_vertex(const G7_PIPELINE_STATE *st, const G7_VLAYOUT *v
         }
     }
 
+    out->fog = 1.0f;
+    if (vl->has_fog) {
+        UINT s = vl->fog_stream;
+        UINT stride = st->streams[s].stride;
+        INT64 boff = (s == 0u ? base_stream0_bytes : 0) +
+                     vert_idx * (INT64)stride + vl->fog_offset;
+        const UINT8 *p = NULL;
+        if (!stride || !umd_stream_ptr(st, s, boff, sizeof(FLOAT), &p))
+            return FALSE;
+        umd_copy(&out->fog, p, sizeof(FLOAT));
+        out->fog = umd_clamp01(out->fog);
+    }
+
     /* Texcoord 0 */
     if (vl->has_tex0) {
         UINT s = vl->tex0_stream;
@@ -658,6 +750,9 @@ static UINT32 umd_sample_tex0(const G7_RASTER_CTX *rc, const G7_PIPELINE_STATE *
     for (UINT axis = 0u; axis < 2u; axis++) {
         FLOAT c = coords[axis];
         UINT a = addrs[axis];
+        /* Non-finite shader coordinates must never reach integer indexing. */
+        if (!(c >= -16777216.0f && c <= 16777216.0f))
+            return border;
         if (a == D3DTADDRESS_BORDER) {
             if (c < 0.0f || c > 1.0f)
                 return border;
@@ -781,8 +876,20 @@ static UINT32 umd_blend_op(UINT op, UINT32 s, UINT32 sf, UINT32 d, UINT32 df) {
     }
 }
 
+#ifdef G7_LAB_PS20
+typedef struct {
+    const G7_RASTER_CTX *rc;
+    const G7_PIPELINE_STATE *state;
+} G7_SAMPLER;
+
+static UINT32 umd_ps_sample(void *ctx, FLOAT u, FLOAT v) {
+    const G7_SAMPLER *sampler = ctx;
+    return umd_sample_tex0(sampler->rc, sampler->state, u, v);
+}
+#endif
+
 static void umd_write_pixel(const G7_RASTER_CTX *rc, const G7_PIPELINE_STATE *st,
-                            LONG x, LONG y, UINT32 diffuse, FLOAT u, FLOAT v) {
+                            LONG x, LONG y, UINT32 diffuse, FLOAT u, FLOAT v, FLOAT fog) {
     if (x < rc->clip.left || x >= rc->clip.right || y < rc->clip.top || y >= rc->clip.bottom)
         return;
 
@@ -790,6 +897,22 @@ static void umd_write_pixel(const G7_RASTER_CTX *rc, const G7_PIPELINE_STATE *st
     UINT alpha_op = st->tss[0][D3DDDITSS_ALPHAOP];
     UINT32 sr, sg, sb, sa;
 
+#ifdef G7_LAB_PS20
+    if (st->ps) {
+        FLOAT color[4] = { ((diffuse >> 16) & 255u) / 255.0f, ((diffuse >> 8) & 255u) / 255.0f,
+                           (diffuse & 255u) / 255.0f, (diffuse >> 24) / 255.0f };
+        FLOAT tc[4] = {u, v, 0.0f, 1.0f}, out[4];
+        BOOLEAN discard = FALSE;
+        G7_SAMPLER sampler = {rc, st};
+        if (!umd_ps_execute(st->ps->code, st->ps->words, st->ps_constants,
+                            color, tc, &sampler, umd_ps_sample, out, &discard) || discard)
+            return;
+        sr = umd_f_to_u8(out[0]);
+        sg = umd_f_to_u8(out[1]);
+        sb = umd_f_to_u8(out[2]);
+        sa = umd_f_to_u8(out[3]);
+    } else
+#endif
     if (color_op == D3DTOP_DISABLE) {
         sr = (diffuse >> 16u) & 0xFFu;
         sg = (diffuse >> 8u) & 0xFFu;
@@ -823,6 +946,15 @@ static void umd_write_pixel(const G7_RASTER_CTX *rc, const G7_PIPELINE_STATE *st
     if (st->rs[D3DDDIRS_ALPHATESTENABLE]) {
         if (!umd_alpha_test(st->rs[D3DDDIRS_ALPHAFUNC], sa, st->rs[D3DDDIRS_ALPHAREF] & 0xFFu))
             return;
+    }
+
+    if (st->rs[D3DDDIRS_FOGENABLE]) {
+        /* Separate interpolated vertex fog affects RGB, never source alpha. */
+        UINT32 fc = st->rs[D3DDDIRS_FOGCOLOR];
+        UINT f = umd_f_to_u8(fog);
+        sr = (f * sr + (255u - f) * ((fc >> 16) & 255u) + 127u) / 255u;
+        sg = (f * sg + (255u - f) * ((fc >> 8) & 255u) + 127u) / 255u;
+        sb = (f * sb + (255u - f) * (fc & 255u) + 127u) / 255u;
     }
 
     UINT32 *dst_px = (UINT32 *)(rc->rt_ptr + (SIZE_T)y * (SIZE_T)rc->rt_pitch) + x;
@@ -873,7 +1005,7 @@ static void umd_raster_point(const G7_RASTER_CTX *rc, const G7_PIPELINE_STATE *s
                              const G7_SW_VERT *v) {
     LONG x = (LONG)umd_floor_to_int(v->x + 0.5f);
     LONG y = (LONG)umd_floor_to_int(v->y + 0.5f);
-    umd_write_pixel(rc, st, x, y, umd_pack_color(v->r, v->g, v->b, v->a), v->u, v->v);
+    umd_write_pixel(rc, st, x, y, umd_pack_color(v->r, v->g, v->b, v->a), v->u, v->v, v->fog);
 }
 
 static void umd_raster_line(const G7_RASTER_CTX *rc, const G7_PIPELINE_STATE *st,
@@ -905,7 +1037,7 @@ static void umd_raster_line(const G7_RASTER_CTX *rc, const G7_PIPELINE_STATE *st
                                                       a->a + (b->a - a->a) * t);
         FLOAT u = a->u + (b->u - a->u) * t;
         FLOAT v = a->v + (b->v - a->v) * t;
-        umd_write_pixel(rc, st, x, y, col, u, v);
+        umd_write_pixel(rc, st, x, y, col, u, v, a->fog + (b->fog - a->fog) * t);
     }
 }
 
@@ -1019,7 +1151,8 @@ static void umd_raster_triangle(const G7_RASTER_CTX *rc, const G7_PIPELINE_STATE
                     v = w0 * v0.v + w1 * v1.v + w2 * v2.v;
                 }
             }
-            umd_write_pixel(rc, st, px, py, col, u, v);
+            umd_write_pixel(rc, st, px, py, col, u, v,
+                            w0 * v0.fog + w1 * v1.fog + w2 * v2.fog);
         }
     }
 }

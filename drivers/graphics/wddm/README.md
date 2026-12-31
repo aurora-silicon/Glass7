@@ -107,7 +107,27 @@ python3.12 -B drivers/graphics/wddm/receipt.py "$USB_COM" --board "$RAM_RECEIPT"
 
 The default receipt checks the display and GDI. Add `--require-d3d` to
 require both system Direct3D devices, a matching nonzero adapter LUID,
-five fixed-function and two 9Ex pixels, and successful presentation.
-`--require-aero` also requires both shader samples, composition and the
-changing background test. Legacy logs can pass only the display check.
+four samples per API in the streaming diagnostic, five fixed-function
+and two 9Ex pixels in G7D3D, and successful presentation in both programs.
+An exception, timeout or incomplete diagnostic fails this check.
+Use `--require-shader` to also check declaration and shader creation,
+the two shader samples, readback and presentation. `--require-aero`
+requires all of that plus composition and both live glass tests.
+Legacy logs can pass only the display check.
 Keep `software_fallback` with the results when reporting performance.
+
+## Experimental shaders and composition
+
+Build with `PS20=1` and package with `--ps20` for a separate trial. The
+regular package keeps the fixed-function driver. The shader trial adds
+a bounded CPU interpreter for a subset of ps_2_0. It accepts one diffuse
+color, one 2D sampler and one render target. Unsupported programs fail
+creation. Windows still performs vertex processing in software. This
+profile is for disposable testing and cannot claim full Shader Model 2
+or Direct3D 10 support.
+
+The extra probe attempts D3D10CreateDevice1 with BGRA support at feature
+level 9_1 on the DXGI adapter matching KMT. It also asks Windows 7 to enable
+composition if it is off. Check the HRESULT, the subsequent composition
+state and both live glass tests independently. The trial leaves theme and
+Windows assessment settings alone.

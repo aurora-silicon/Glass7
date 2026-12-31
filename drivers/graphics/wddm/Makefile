@@ -8,7 +8,7 @@ LIB = $(WDK)/Lib/$(KIT_VERSION)/km/x64
 CLANG ?= clang
 LINKER ?= lld-link
 WINDRES ?= x86_64-w64-mingw32-windres
-OUT ?= ../../../build/x64/wddm$(if $(filter 1,$(PANEL)),-panel)
+OUT ?= ../../../build/x64/wddm$(if $(filter 1,$(PANEL)),-panel)$(if $(filter 1,$(PS20)),-ps20)
 TARGET = --target=x86_64-pc-windows-msvc -std=c11 -fms-compatibility-version=19.40 \
          -ffreestanding -fms-extensions -fno-builtin -O2 -Wall -Werror
 # Win7 requires ExAllocatePoolWithTag. ExAllocatePool2 needs Windows 10.
@@ -63,11 +63,16 @@ UFLAGS = $(TARGET) -funwind-tables \
          -isystem "$(WDK)/Include/$(KIT_VERSION)/shared" \
          -isystem "$(SHARED)/um" -isystem "$(SHARED)/shared" -isystem "$(KM)/crt"
 
+ifeq ($(PS20),1)
+UFLAGS += -DG7_LAB_PS20
+$(OUT)/g7umd.dll: umd_ps.inc
+endif
+
 $(OUT)/g7umd.dll: umd.c umd_kmd.h umd_caps.inc umd_resource.inc umd_raster.inc Makefile | check-kit
 	@(test -f "$(WDK)/Include/$(KIT_VERSION)/um/d3dumddi.h" || test -f "$(SHARED)/um/d3dumddi.h") && \
 	  test -f "$(UM_LIB)/ntdllp.lib" || \
 	  { echo 'UMD build requires WDK d3dumddi.h and um/x64/ntdllp.lib.' >&2; exit 1; }
-	$(CLANG) $(UFLAGS) -c "$<" -o "$(OUT)/umd.obj"
+	$(CLANG) $(UFLAGS) -c umd.c -o "$(OUT)/umd.obj"
 	$(LINKER) /dll /machine:x64 /entry:DllMain /nodefaultlib /noimplib /brepro \
 	  /subsystem:windows,6.01 /version:6.01 /libpath:"$(UM_LIB)" /out:"$@" \
 	  "$(OUT)/umd.obj" ntdllp.lib

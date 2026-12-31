@@ -153,11 +153,20 @@ static void g7_umd_fill_d3d9_caps(D3DCAPS9 *c) {
     c->MaxStreams = G7_MAX_STREAMS;
     c->MaxStreamStride = 256u;
 
-    /* Honestly report no programmable shaders (VS 0.0 / PS 0.0) in increment 1. */
+    /* The Windows runtime performs software vertex processing. */
     c->VertexShaderVersion = D3DVS_VERSION(0u, 0u);
     c->MaxVertexShaderConst = 0u;
+#ifdef G7_LAB_PS20
+    /* Only enable in the dedicated shader lab. The interpreter rejects
+       unsupported programs at creation and has one 2D texture input. */
+    c->PrimitiveMiscCaps |= G7_D3DPMISCCAPS_FOGINFVF;
+    c->PixelShaderVersion = D3DPS_VERSION(2u, 0u);
+    c->PixelShader1xMaxValue = 8.0f;
+    c->PS20Caps.NumTemps = D3DPS20_MIN_NUMTEMPS;
+    c->PS20Caps.NumInstructionSlots = D3DPS20_MIN_NUMINSTRUCTIONSLOTS;
+#else
     c->PixelShaderVersion = D3DPS_VERSION(0u, 0u);
-    c->PixelShader1xMaxValue = 0.0f;
+#endif
 
     c->DevCaps2 = D3DDEVCAPS2_STREAMOFFSET |
                   D3DDEVCAPS2_VERTEXELEMENTSCANSHARESTREAMOFFSET |

@@ -93,14 +93,47 @@ def check(guest, bench=None, board=None, previous=None):
             path["passed"] = (pixels == expected_points and
                               path["draw"] == path["readback"] == path["present"] == "0x00000000")
             details[prefix] = path
-        details["passed"] = (details["system"] and details["registered"] and
+        # A watchdog abort in the streaming probe must not be hidden by a
+        # later success in G7D3D. Its default exit code also checks hardware
+        # acceleration, so qualify the API path using the detailed results.
+        def streamed(stage, *expected):
+            prefix = "D3DCHECK " + stage + " "
+            rows = [line for line in lines if line.startswith(prefix)]
+            return (len(rows) == 1 and
+                    lines.index(outcome) < lines.index(rows[0]) < versions[1] and
+                    all(value in rows[0].split() for value in expected))
+
+        details["streamed"] = (
+            streamed("kmt", "umd9=g7umd.dll", "wddm=1105") and
+            streamed("d3d9_dll", "origin=system") and
+            streamed("d3d9_drv", "drv=g7umd.dll") and
+            streamed("d3d9ex_id", "luid_nz=1", "luid_match=1") and
+            all(streamed(api + "_px", "match=4/4", "pres_hr=0x00000000", "ok=1")
+                for api in ("d3d9", "d3d9ex")) and
+            streamed("summary", "wddm=1", "d3d9=1", "d3d9ex=1") and
+            streamed("end", "complete=1") and
+            not any(line.startswith(("D3DCHECK timeout ", "D3DCHECK exception "))
+                    for line in lines))
+        details["passed"] = (details["streamed"] and details["system"] and details["registered"] and
                              details["caps_hr"] == "0x00000000" and details["valid_luid"] and
                              details["d3d9_created"] and details["d3d9ex_created"] and
                              details["same_adapter"] and result["d3d9_hal"] and result["d3d9ex"]
                              and details["d3d9_ff"]["passed"] and details["d3d9ex"]["passed"])
+        if any(line.startswith("D3DCHECK d3d10_1 ") for line in lines):
+            matches = [re.fullmatch(r"D3DCHECK d3d10_1 fl91_hr=(0x[0-9A-F]{8}) level=(0x[0-9A-F]{8})", row)
+                       for row in lines if row.startswith("D3DCHECK d3d10_1 ")]
+            require(len(matches) == 1 and matches[0], "invalid feature level probe")
+            details["d3d10_1_fl91_hr"], details["d3d10_1_level"] = matches[0].groups()
+
+        details["shader_verified"] = False
+        if any(line.startswith("d3d9_vs_hr=") for line in lines):
+            created = [hr("d3d9_" + stage + "_hr") for stage in ("vdecl", "vs", "ps")]
+            details["shader_verified"] = (details["passed"] and details["d3d9_shader"]["passed"]
+                                          and created == ["0x00000000"] * 3 and flag("d3d9_shader_ok"))
         result["direct3d"] = details
-        result["aero_verified"] = (details["passed"] and details["d3d9_shader"]["passed"]
+        result["aero_verified"] = (details["shader_verified"]
                                    and details["composed"] and details["aero"]
+                                   and streamed("summary", "dwm=1", "glass_live=1")
                                    and result["glass_verified"])
     if bench:
         data = bench.read_bytes()
@@ -131,6 +164,8 @@ if __name__ == "__main__":
     parser.add_argument("--previous", type=Path, help="prior firmware record for freshness check")
     parser.add_argument("--require-d3d", action="store_true",
                         help="also require system D3D9 and 9Ex drawing on the WDDM adapter")
+    parser.add_argument("--require-shader", action="store_true",
+                        help="also require shader creation, rendering, readback and presentation")
     parser.add_argument("--require-aero", action="store_true",
                         help="also require D3D, shader pixels, composition and visible glass")
     args = parser.parse_args()
@@ -138,8 +173,10 @@ if __name__ == "__main__":
         parser.error("--board and --previous must be supplied together")
     try:
         result = check(args.guest, args.bench, args.board, args.previous)
-        if args.require_d3d or args.require_aero:
+        if args.require_d3d or args.require_shader or args.require_aero:
             result["passed"] &= result.get("direct3d", {}).get("passed", False)
+        if args.require_shader:
+            result["passed"] &= result.get("direct3d", {}).get("shader_verified", False)
         if args.require_aero:
             result["passed"] &= result.get("aero_verified", False)
         print(json.dumps(result, indent=2))

@@ -1,0 +1,1355 @@
+/* Bounded D3D9 ps_2_0 floating-point software pixel shader validator and interpreter.
+ *
+ * Included directly after umd_kmd.h in umd.c. Freestanding (zero CRT/libm calls,
+ * zero heap allocations, bounded <3 KiB stack frame per execution) and honest:
+ * every token, register bank, index, modifier, and opcode is validated upfront in
+ * umd_ps_validate(), and anything unsupported is rejected at shader creation time.
+ *
+ * ---- Failure Modes & Enforced Invariants ----
+ *
+ * 1. Malformed, truncated, or oversized token streams
+ *    (NULL code, words < 2, words > UMD_PS_MAX_WORDS, D3DSIO_COMMENT length
+ *    overflow, inst_len past end of buffer, missing D3DSIO_END, trailing words
+ *    after D3DSIO_END, or excessive instruction count).
+ *    Consequence: out-of-bounds read / access violation or unbounded per-pixel
+ *    execution stall.
+ *    Invariant: enforce UMD_PS_MAX_WORDS and UMD_PS_MAX_INSNS with overflow-safe
+ *    remaining-word checks (need <= words - idx) in both umd_ps_validate() and
+ *    umd_ps_execute(), and require exact D3DPS_END() as the final word.
+ *
+ * 2. Unsupported shader versions, opcodes, or instruction flags
+ *    (ps_1_x, ps_2_x, ps_3_0, vs_*, co-issue bit 30, predication bit 28,
+ *    reserved instruction bits, relative addressing bit 13, ps_1_x dstshift
+ *    bits 24..27, dynamic flow control, derivatives dsx/dsy, ps_1_x texture ops,
+ *    VS-only ops, or unknown opcode-specific control bits).
+ *    Consequence: silent semantic misinterpretation (e.g. ps_1_x r0 output or
+ *    skipped branches/predicates).
+ *    Invariant: require version == D3DPS_VERSION(2, 0), strictly whitelist the
+ *    ps_2_0 opcode set and exact inst_len per opcode, require zero reserved/flag
+ *    bits, and reject everything else at creation.
+ *
+ * 3. Out-of-range, undeclared, write-only, or unprovided register operands
+ *    (r12+, c32+, v1 specular, t1..t7, s1..s15, oC1..oC3 MRT, oDepth, non-2D
+ *    samplers D3DSTT_CUBE/VOLUME/1D/UNKNOWN, M4x4..M3x2 matrix blocks extending
+ *    past c31/r11, reading write-only oC0, writing read-only registers, reading
+ *    undeclared v0/t0/s0, duplicate dcl/def, dcl/def after executable ops, or
+ *    shaders that never write oC0).
+ *    Consequence: stack OOB access, reading nonexistent inputs, or silently
+ *    dropping MRT/depth outputs.
+ *    Invariant: decode split register types (REGTYPE_MASK | REGTYPE_MASK2),
+ *    verify bit 31 and reserved bits on every parameter token, enforce strict
+ *    bank/span bounds, track dcl/def/oC0 state, and reject invalid uses.
+ *
+ * 4. Token modifier, swizzle, operand-order, or aliasing errors
+ *    (ignoring sampler swizzle on texld, wrong LRP formula, wrong CMP >= 0
+ *    boundary, swapped SINCOS .x=cos / .y=sin outputs, texkill testing .w,
+ *    non-zero dstmod on texkill/def, or corrupting dst==src registers mid-op).
+ *    Consequence: wrong pixel math, swapped channels, broken alpha/glass blends,
+ *    or corrupted dot/matrix/dependent-texld results.
+ *    Invariant: read all source operands into local scratch vectors before
+ *    mutating destination registers, apply arbitrary 4-channel swizzles
+ *    (including sampler swizzles on texld), honor partial write masks and
+ *    D3DSPDM_SATURATE, accept D3DSPDM_PARTIALPRECISION as full float32, and
+ *    follow exact D3D9 ps_2_0 operand ordering.
+ *
+ * 5. Floating-point singularities and freestanding CRT/link hazards
+ *    (rcp(0), rsq(<=0), log(<=0), pow(0,0), texldp with w==0, frc float-to-int
+ *    overflow for |x| >= 2^23, sincos large-angle reduction overflow, NaN
+ *    escaping saturate, or compiler-emitted libm/__chkstk imports).
+ *    Consequence: NaN/Inf pixel corruption, undefined behavior, or DLL link/load
+ *    failure under Win7 /nodefaultlib.
+ *    Invariant: implement pure C IEEE-754 union-based math helpers with zero
+ *    CRT/libm dependencies, D3D9 |x| inputs on rsq/log/pow, finite FLT_MAX
+ *    singularity clamps, and sat(NaN) == 0.0f.
+ *
+ * 6. Stack budget violation or NULL caller pointers
+ *    (copying external constant tables unnecessarily, exceeding <3 KiB stack /
+ *    4 KiB __chkstk threshold, or dereferencing NULL inputs/callbacks).
+ *    Consequence: unresolved __chkstk symbol, stack overflow, or NULL AV.
+ *    Invariant: keep stack state compact (r[12][4] + def_c[32][4] + def_mask
+ *    override without copying constants[32][4], total frame ~1.1 KiB), reject
+ *    NULL code/out, and handle NULL constants/color/texcoord/sample/discard
+ *    deterministically.
+ *
+ * 7. Packed pixel format mismatch (0xAARRGGBB vs RGBA float4)
+ *    Consequence: swapped red/blue channels or dropped alpha on texld.
+ *    Invariant: unpack stage-0 sample(ctx, u, v) strictly as R=(px>>16)&0xFF,
+ *    G=(px>>8)&0xFF, B=px&0xFF, A=(px>>24)&0xFF scaled by 1/255.0f.
+ */
+
+#define UMD_PS_MAX_WORDS   16384u
+#define UMD_PS_MAX_INSNS   256u
+#define UMD_PS_MAX_TEMPS   12u
+#define UMD_PS_MAX_CONSTS  32u
+
+#define UMD_PS_PARAM_BIT        0x80000000u
+#define UMD_PS_PARAM_RSVD_MASK  0x0000C000u
+#define UMD_PS_INST_RSVD_MASK   0xF0000000u /* bit 31, coissue (30), rsvd (29), predicated (28) */
+
+/* ---- Freestanding IEEE-754 bit & math helpers (zero CRT/libm) ---- */
+
+static UINT32 umd_ps_f2u(FLOAT f) {
+    union { FLOAT f; UINT32 u; } v;
+    v.f = f;
+    return v.u;
+}
+
+static FLOAT umd_ps_u2f(UINT32 u) {
+    union { FLOAT f; UINT32 u; } v;
+    v.u = u;
+    return v.f;
+}
+
+static UINT64 umd_ps_d2u(double d) {
+    union { double d; UINT64 u; } v;
+    v.d = d;
+    return v.u;
+}
+
+static double umd_ps_u2d(UINT64 u) {
+    union { double d; UINT64 u; } v;
+    v.u = u;
+    return v.d;
+}
+
+static FLOAT umd_ps_flt_max(void) {
+    return umd_ps_u2f(0x7F7FFFFFu);
+}
+
+static FLOAT umd_ps_qnan(void) {
+    return umd_ps_u2f(0x7FC00000u);
+}
+
+static BOOLEAN umd_ps_is_nan(FLOAT x) {
+    return ((umd_ps_f2u(x) & 0x7FFFFFFFu) > 0x7F800000u) ? TRUE : FALSE;
+}
+
+static BOOLEAN umd_ps_is_inf(FLOAT x) {
+    return ((umd_ps_f2u(x) & 0x7FFFFFFFu) == 0x7F800000u) ? TRUE : FALSE;
+}
+
+static BOOLEAN umd_ps_is_zero(FLOAT x) {
+    return ((umd_ps_f2u(x) & 0x7FFFFFFFu) == 0u) ? TRUE : FALSE;
+}
+
+static FLOAT umd_ps_abs(FLOAT x) {
+    return umd_ps_u2f(umd_ps_f2u(x) & 0x7FFFFFFFu);
+}
+
+static FLOAT umd_ps_sat(FLOAT x) {
+    if (!(x > 0.0f))
+        return 0.0f;
+    if (x >= 1.0f)
+        return 1.0f;
+    return x;
+}
+
+static FLOAT umd_ps_frc(FLOAT x) {
+    if (umd_ps_is_nan(x))
+        return x;
+    /* All float32 values with |x| >= 2^23 (including +/-Inf) have zero fractional part. */
+    if (x >= 8388608.0f || x <= -8388608.0f)
+        return 0.0f;
+    INT i = (INT)x;
+    if ((FLOAT)i > x)
+        i -= 1;
+    FLOAT f = x - (FLOAT)i;
+    if (f < 0.0f)
+        return 0.0f;
+    if (f >= 1.0f)
+        return umd_ps_u2f(0x3F7FFFFFu);
+    return f;
+}
+
+static FLOAT umd_ps_rcp(FLOAT x) {
+    if (umd_ps_is_nan(x))
+        return x;
+    if (umd_ps_is_zero(x))
+        return umd_ps_flt_max();
+    if (umd_ps_is_inf(x))
+        return 0.0f;
+    if (x == 1.0f)
+        return 1.0f;
+    if (x == -1.0f)
+        return -1.0f;
+    double inv = 1.0 / (double)x;
+    double fmax = (double)umd_ps_flt_max();
+    if (inv > fmax)
+        return umd_ps_flt_max();
+    if (inv < -fmax)
+        return -umd_ps_flt_max();
+    return (FLOAT)inv;
+}
+
+static FLOAT umd_ps_rsq(FLOAT x) {
+    FLOAT ax = umd_ps_abs(x);
+    if (umd_ps_is_nan(ax))
+        return x;
+    if (umd_ps_is_zero(ax))
+        return umd_ps_flt_max();
+    if (umd_ps_is_inf(ax))
+        return 0.0f;
+    if (ax == 1.0f)
+        return 1.0f;
+
+    /* Promote to double to normalize float32 subnormals; split xd = xd_norm * 2^(2k)
+     * with xd_norm in [1, 4), then refine 1/sqrt(xd_norm) via Newton-Raphson. */
+    double xd = (double)ax;
+    UINT64 bits = umd_ps_d2u(xd);
+    INT exp = (INT)((bits >> 52u) & 0x7FFu) - 1023;
+    INT odd = (INT)((UINT)exp & 1u);
+    INT k = (exp - odd) / 2;
+    UINT64 norm_exp = (UINT64)(1023 + odd);
+    double xd_norm = umd_ps_u2d((bits & 0x000FFFFFFFFFFFFFULL) | (norm_exp << 52u));
+
+    double y = (xd_norm < 2.0) ? (1.29 - 0.29 * xd_norm) : (0.91 - 0.103 * xd_norm);
+    double half_x = 0.5 * xd_norm;
+    y = y * (1.5 - half_x * y * y);
+    y = y * (1.5 - half_x * y * y);
+    y = y * (1.5 - half_x * y * y);
+    y = y * (1.5 - half_x * y * y);
+
+    double scale = umd_ps_u2d((UINT64)(1023 - k) << 52u);
+    return (FLOAT)(y * scale);
+}
+
+static double umd_ps_exp2_d(double xd) {
+    if (xd >= 128.0)
+        return (double)umd_ps_flt_max();
+    if (xd <= -150.0)
+        return 0.0;
+
+    INT n = (xd >= 0.0) ? (INT)(xd + 0.5) : (INT)(xd - 0.5);
+    double f = xd - (double)n;
+    double t = f * 0.69314718055994530942;
+
+    double p = 1.0 + t * (1.0 + t * (0.5 + t * ((1.0 / 6.0) +
+               t * ((1.0 / 24.0) + t * ((1.0 / 120.0) +
+               t * ((1.0 / 720.0) + t * ((1.0 / 5040.0) +
+               t * ((1.0 / 40320.0) + t * (1.0 / 362880.0)))))))));
+
+    double scale = umd_ps_u2d((UINT64)(1023 + n) << 52u);
+    double r = p * scale;
+    double fmax = (double)umd_ps_flt_max();
+    if (r > fmax)
+        return fmax;
+    return r;
+}
+
+static FLOAT umd_ps_exp2(FLOAT x) {
+    if (umd_ps_is_nan(x))
+        return x;
+    return (FLOAT)umd_ps_exp2_d((double)x);
+}
+
+static double umd_ps_log2_pos_d(FLOAT ax) {
+    double xd = (double)ax;
+    UINT64 bits = umd_ps_d2u(xd);
+    INT e = (INT)((bits >> 52u) & 0x7FFu) - 1023;
+    double m = umd_ps_u2d((bits & 0x000FFFFFFFFFFFFFULL) | ((UINT64)1023u << 52u));
+    if (m > 1.4142135623730950488) {
+        m *= 0.5;
+        e += 1;
+    }
+    double u = (m - 1.0) / (m + 1.0);
+    double u2 = u * u;
+    double ln_m = 2.0 * u * (1.0 + u2 * ((1.0 / 3.0) + u2 * ((1.0 / 5.0) +
+                  u2 * ((1.0 / 7.0) + u2 * ((1.0 / 9.0) + u2 * (1.0 / 11.0))))));
+    return (double)e + ln_m * 1.44269504088896340736;
+}
+
+static FLOAT umd_ps_log2(FLOAT x) {
+    FLOAT ax = umd_ps_abs(x);
+    if (umd_ps_is_nan(ax))
+        return x;
+    if (umd_ps_is_zero(ax))
+        return -umd_ps_flt_max();
+    if (umd_ps_is_inf(ax))
+        return umd_ps_flt_max();
+    if (ax == 1.0f)
+        return 0.0f;
+    return (FLOAT)umd_ps_log2_pos_d(ax);
+}
+
+static FLOAT umd_ps_pow(FLOAT base, FLOAT exp) {
+    FLOAT a = umd_ps_abs(base);
+    if (umd_ps_is_nan(a) || umd_ps_is_nan(exp))
+        return umd_ps_qnan();
+    if (umd_ps_is_zero(exp))
+        return 1.0f;
+    if (a == 1.0f)
+        return 1.0f;
+    if (umd_ps_is_zero(a))
+        return (exp > 0.0f) ? 0.0f : umd_ps_flt_max();
+    if (umd_ps_is_inf(a))
+        return (exp > 0.0f) ? umd_ps_flt_max() : 0.0f;
+    if (umd_ps_is_inf(exp)) {
+        if (exp > 0.0f)
+            return (a > 1.0f) ? umd_ps_flt_max() : 0.0f;
+        return (a > 1.0f) ? 0.0f : umd_ps_flt_max();
+    }
+    return (FLOAT)umd_ps_exp2_d((double)exp * umd_ps_log2_pos_d(a));
+}
+
+static void umd_ps_sincos(FLOAT angle, FLOAT *out_cos, FLOAT *out_sin) {
+    if (umd_ps_is_nan(angle) || umd_ps_is_inf(angle)) {
+        *out_cos = umd_ps_qnan();
+        *out_sin = umd_ps_qnan();
+        return;
+    }
+    double a = (double)angle;
+    if (a > 1.0e9 || a < -1.0e9) {
+        /* Outside float32 trigonometric precision range; return unit vector deterministically. */
+        *out_cos = 1.0f;
+        *out_sin = 0.0f;
+        return;
+    }
+    double qd = a * 0.63661977236758134308; /* 2 / pi */
+    INT64 q = (qd >= 0.0) ? (INT64)(qd + 0.5) : (INT64)(qd - 0.5);
+    /* Two-part Cody-Waite pi/2 reduction into [-pi/4, pi/4]. */
+    double r = (a - (double)q * 1.57079632673412561417) -
+               (double)q * 6.07710050650619224932e-11;
+    double r2 = r * r;
+    double c = 1.0 + r2 * (-0.5 + r2 * ((1.0 / 24.0) +
+               r2 * ((-1.0 / 720.0) + r2 * ((1.0 / 40320.0) +
+               r2 * (-1.0 / 3628800.0)))));
+    double s = r * (1.0 + r2 * ((-1.0 / 6.0) + r2 * ((1.0 / 120.0) +
+               r2 * ((-1.0 / 5040.0) + r2 * ((1.0 / 362880.0) +
+               r2 * (-1.0 / 39916800.0))))));
+
+    switch ((UINT)((UINT64)q & 3u)) {
+    case 0u: *out_cos = (FLOAT)c;  *out_sin = (FLOAT)s;  break;
+    case 1u: *out_cos = (FLOAT)-s; *out_sin = (FLOAT)c;  break;
+    case 2u: *out_cos = (FLOAT)-c; *out_sin = (FLOAT)-s; break;
+    default: *out_cos = (FLOAT)s;  *out_sin = (FLOAT)-c; break;
+    }
+}
+
+/* ---- D3D9 Token Decoding & Validation Helpers ---- */
+
+static UINT umd_ps_reg_type(UINT tok) {
+    return ((tok & (UINT)D3DSP_REGTYPE_MASK) >> D3DSP_REGTYPE_SHIFT) |
+           ((tok & (UINT)D3DSP_REGTYPE_MASK2) >> D3DSP_REGTYPE_SHIFT2);
+}
+
+static UINT umd_ps_reg_num(UINT tok) {
+    return tok & (UINT)D3DSP_REGNUM_MASK;
+}
+
+static BOOLEAN umd_ps_is_replicate_swizzle(UINT tok) {
+    UINT s = (tok & (UINT)D3DSP_SWIZZLE_MASK) >> D3DSP_SWIZZLE_SHIFT;
+    return (s == 0x00u || s == 0x55u || s == 0xAAu || s == 0xFFu) ? TRUE : FALSE;
+}
+
+static BOOLEAN umd_ps_srcmod_supported(UINT mod) {
+    switch (mod) {
+    case (UINT)D3DSPSM_NONE:
+    case (UINT)D3DSPSM_NEG:
+    case (UINT)D3DSPSM_BIAS:
+    case (UINT)D3DSPSM_BIASNEG:
+    case (UINT)D3DSPSM_SIGN:
+    case (UINT)D3DSPSM_SIGNNEG:
+    case (UINT)D3DSPSM_COMP:
+    case (UINT)D3DSPSM_X2:
+    case (UINT)D3DSPSM_X2NEG:
+    case (UINT)D3DSPSM_ABS:
+    case (UINT)D3DSPSM_ABSNEG:
+        return TRUE;
+    default:
+        return FALSE;
+    }
+}
+
+static BOOLEAN umd_ps_validate_dst_bits(UINT tok, UINT allowed_dstmod) {
+    if ((tok & UMD_PS_PARAM_BIT) == 0u)
+        return FALSE;
+    if ((tok & (UINT)D3DSHADER_ADDRESSMODE_MASK) != 0u)
+        return FALSE;
+    if ((tok & UMD_PS_PARAM_RSVD_MASK) != 0u)
+        return FALSE;
+    if ((tok & (UINT)D3DSP_DSTSHIFT_MASK) != 0u)
+        return FALSE;
+    if ((tok & (UINT)D3DSP_DSTMOD_MASK & ~allowed_dstmod) != 0u)
+        return FALSE;
+    if ((tok & (UINT)D3DSP_WRITEMASK_ALL) == 0u)
+        return FALSE;
+    return TRUE;
+}
+
+static BOOLEAN umd_ps_validate_alu_dst(UINT tok, BOOLEAN allow_oc0, BOOLEAN *oc0_written) {
+    UINT allowed_mod = (UINT)D3DSPDM_SATURATE | (UINT)D3DSPDM_PARTIALPRECISION;
+    if (!umd_ps_validate_dst_bits(tok, allowed_mod))
+        return FALSE;
+    UINT rt = umd_ps_reg_type(tok);
+    UINT rn = umd_ps_reg_num(tok);
+    if (rt == (UINT)D3DSPR_TEMP)
+        return (rn < UMD_PS_MAX_TEMPS) ? TRUE : FALSE;
+    if (allow_oc0 && rt == (UINT)D3DSPR_COLOROUT && rn == 0u) {
+        if (oc0_written)
+            *oc0_written = TRUE;
+        return TRUE;
+    }
+    return FALSE;
+}
+
+static BOOLEAN umd_ps_validate_src_bits(UINT tok) {
+    if ((tok & UMD_PS_PARAM_BIT) == 0u)
+        return FALSE;
+    if ((tok & (UINT)D3DSHADER_ADDRESSMODE_MASK) != 0u)
+        return FALSE;
+    if ((tok & UMD_PS_PARAM_RSVD_MASK) != 0u)
+        return FALSE;
+    return umd_ps_srcmod_supported(tok & (UINT)D3DSP_SRCMOD_MASK);
+}
+
+static BOOLEAN umd_ps_validate_alu_src(UINT tok, BOOLEAN dcl_v0, BOOLEAN dcl_t0) {
+    if (!umd_ps_validate_src_bits(tok))
+        return FALSE;
+    UINT rt = umd_ps_reg_type(tok);
+    UINT rn = umd_ps_reg_num(tok);
+    switch (rt) {
+    case (UINT)D3DSPR_TEMP:
+        return (rn < UMD_PS_MAX_TEMPS) ? TRUE : FALSE;
+    case (UINT)D3DSPR_CONST:
+        return (rn < UMD_PS_MAX_CONSTS) ? TRUE : FALSE;
+    case (UINT)D3DSPR_INPUT:
+        return (rn == 0u && dcl_v0) ? TRUE : FALSE;
+    case (UINT)D3DSPR_TEXTURE:
+        return (rn == 0u && dcl_t0) ? TRUE : FALSE;
+    default:
+        return FALSE;
+    }
+}
+
+static BOOLEAN umd_ps_validate_matrix_src(UINT tok, UINT rows) {
+    if (!umd_ps_validate_src_bits(tok))
+        return FALSE;
+    UINT rt = umd_ps_reg_type(tok);
+    UINT rn = umd_ps_reg_num(tok);
+    if (rt == (UINT)D3DSPR_CONST)
+        return (rn <= UMD_PS_MAX_CONSTS && rows <= UMD_PS_MAX_CONSTS - rn) ? TRUE : FALSE;
+    if (rt == (UINT)D3DSPR_TEMP)
+        return (rn <= UMD_PS_MAX_TEMPS && rows <= UMD_PS_MAX_TEMPS - rn) ? TRUE : FALSE;
+    return FALSE;
+}
+
+static UINT umd_ps_matrix_rows(UINT opcode) {
+    switch (opcode) {
+    case (UINT)D3DSIO_M4x4: return 4u;
+    case (UINT)D3DSIO_M4x3: return 3u;
+    case (UINT)D3DSIO_M3x4: return 4u;
+    case (UINT)D3DSIO_M3x3: return 3u;
+    case (UINT)D3DSIO_M3x2: return 2u;
+    default:                return 0u;
+    }
+}
+
+static UINT umd_ps_matrix_dot_len(UINT opcode) {
+    return (opcode == (UINT)D3DSIO_M4x4 || opcode == (UINT)D3DSIO_M4x3) ? 4u : 3u;
+}
+
+/* ---- Public Validator ---- */
+
+static BOOLEAN umd_ps_validate(const UINT *code, UINT words) {
+    if (!code || words < 2u || words > UMD_PS_MAX_WORDS)
+        return FALSE;
+    if (code[0] != (UINT)D3DPS_VERSION(2u, 0u))
+        return FALSE;
+
+    BOOLEAN dcl_v0 = FALSE;
+    BOOLEAN dcl_t0 = FALSE;
+    BOOLEAN dcl_s0 = FALSE;
+    BOOLEAN in_body = FALSE;
+    BOOLEAN oc0_written = FALSE;
+    UINT32 def_mask = 0u;
+    UINT insns = 0u;
+    UINT idx = 1u;
+
+    while (idx < words) {
+        UINT tok = code[idx++];
+        if (tok == (UINT)D3DPS_END())
+            return (idx == words && oc0_written) ? TRUE : FALSE;
+
+        UINT opcode = tok & (UINT)D3DSI_OPCODE_MASK;
+        if (opcode == (UINT)D3DSIO_COMMENT) {
+            if ((tok & UMD_PS_PARAM_BIT) != 0u)
+                return FALSE;
+            UINT cwords = (tok & (UINT)D3DSI_COMMENTSIZE_MASK) >> D3DSI_COMMENTSIZE_SHIFT;
+            if (cwords > words - idx)
+                return FALSE;
+            idx += cwords;
+            continue;
+        }
+
+        if ((tok & UMD_PS_INST_RSVD_MASK) != 0u)
+            return FALSE;
+
+        UINT inst_len = (tok & (UINT)D3DSI_INSTLENGTH_MASK) >> D3DSI_INSTLENGTH_SHIFT;
+        UINT ctrl = tok & (UINT)D3DSP_OPCODESPECIFICCONTROL_MASK;
+        if (inst_len > words - idx)
+            return FALSE;
+
+        if (opcode == (UINT)D3DSIO_NOP) {
+            if (inst_len != 0u || ctrl != 0u)
+                return FALSE;
+            continue;
+        }
+
+        if (insns >= UMD_PS_MAX_INSNS)
+            return FALSE;
+        insns++;
+
+        if (opcode == (UINT)D3DSIO_DCL) {
+            if (in_body || inst_len != 2u || ctrl != 0u)
+                return FALSE;
+            UINT dcl_tok = code[idx];
+            UINT dst_tok = code[idx + 1u];
+            idx += 2u;
+
+            if ((dcl_tok & UMD_PS_PARAM_BIT) == 0u)
+                return FALSE;
+            UINT rt = umd_ps_reg_type(dst_tok);
+            UINT rn = umd_ps_reg_num(dst_tok);
+
+            if (rt == (UINT)D3DSPR_INPUT) {
+                if (rn != 0u || dcl_v0 || dcl_tok != UMD_PS_PARAM_BIT)
+                    return FALSE;
+                if (!umd_ps_validate_dst_bits(dst_tok, (UINT)D3DSPDM_PARTIALPRECISION |
+                                                       (UINT)D3DSPDM_MSAMPCENTROID))
+                    return FALSE;
+                dcl_v0 = TRUE;
+            } else if (rt == (UINT)D3DSPR_TEXTURE) {
+                if (rn != 0u || dcl_t0 || dcl_tok != UMD_PS_PARAM_BIT)
+                    return FALSE;
+                if (!umd_ps_validate_dst_bits(dst_tok, (UINT)D3DSPDM_PARTIALPRECISION |
+                                                       (UINT)D3DSPDM_MSAMPCENTROID))
+                    return FALSE;
+                dcl_t0 = TRUE;
+            } else if (rt == (UINT)D3DSPR_SAMPLER) {
+                if (rn != 0u || dcl_s0 ||
+                    dcl_tok != (UMD_PS_PARAM_BIT | (UINT)D3DSTT_2D))
+                    return FALSE;
+                if (!umd_ps_validate_dst_bits(dst_tok, (UINT)D3DSPDM_PARTIALPRECISION))
+                    return FALSE;
+                if ((dst_tok & (UINT)D3DSP_WRITEMASK_ALL) != (UINT)D3DSP_WRITEMASK_ALL)
+                    return FALSE;
+                dcl_s0 = TRUE;
+            } else {
+                return FALSE;
+            }
+            continue;
+        }
+
+        if (opcode == (UINT)D3DSIO_DEF) {
+            if (in_body || inst_len != 5u || ctrl != 0u)
+                return FALSE;
+            UINT dst_tok = code[idx];
+            idx += 5u;
+
+            if (!umd_ps_validate_dst_bits(dst_tok, 0u))
+                return FALSE;
+            if ((dst_tok & (UINT)D3DSP_WRITEMASK_ALL) != (UINT)D3DSP_WRITEMASK_ALL)
+                return FALSE;
+            if (umd_ps_reg_type(dst_tok) != (UINT)D3DSPR_CONST)
+                return FALSE;
+            UINT rn = umd_ps_reg_num(dst_tok);
+            if (rn >= UMD_PS_MAX_CONSTS || (def_mask & (1u << rn)) != 0u)
+                return FALSE;
+            def_mask |= (1u << rn);
+            continue;
+        }
+
+        in_body = TRUE;
+
+        if (opcode == (UINT)D3DSIO_TEX) {
+            if (inst_len != 3u)
+                return FALSE;
+            if (ctrl != 0u &&
+                ctrl != (UINT)D3DSI_TEXLD_PROJECT &&
+                ctrl != (UINT)D3DSI_TEXLD_BIAS)
+                return FALSE;
+            UINT dst_tok = code[idx];
+            UINT src0_tok = code[idx + 1u];
+            UINT src1_tok = code[idx + 2u];
+            idx += 3u;
+
+            if (!umd_ps_validate_alu_dst(dst_tok, FALSE, NULL))
+                return FALSE;
+            if (!umd_ps_validate_src_bits(src0_tok))
+                return FALSE;
+            UINT s0_rt = umd_ps_reg_type(src0_tok);
+            UINT s0_rn = umd_ps_reg_num(src0_tok);
+            if (s0_rt == (UINT)D3DSPR_TEXTURE) {
+                if (s0_rn != 0u || !dcl_t0)
+                    return FALSE;
+            } else if (s0_rt == (UINT)D3DSPR_TEMP) {
+                if (s0_rn >= UMD_PS_MAX_TEMPS)
+                    return FALSE;
+            } else {
+                return FALSE;
+            }
+
+            if ((src1_tok & UMD_PS_PARAM_BIT) == 0u ||
+                (src1_tok & (UINT)D3DSHADER_ADDRESSMODE_MASK) != 0u ||
+                (src1_tok & UMD_PS_PARAM_RSVD_MASK) != 0u ||
+                (src1_tok & (UINT)D3DSP_SRCMOD_MASK) != (UINT)D3DSPSM_NONE)
+                return FALSE;
+            if (umd_ps_reg_type(src1_tok) != (UINT)D3DSPR_SAMPLER ||
+                umd_ps_reg_num(src1_tok) != 0u || !dcl_s0)
+                return FALSE;
+            continue;
+        }
+
+        if (ctrl != 0u)
+            return FALSE;
+
+        if (opcode == (UINT)D3DSIO_TEXKILL) {
+            if (inst_len != 1u)
+                return FALSE;
+            UINT dst_tok = code[idx++];
+            if (!umd_ps_validate_dst_bits(dst_tok, (UINT)D3DSPDM_PARTIALPRECISION))
+                return FALSE;
+            UINT rt = umd_ps_reg_type(dst_tok);
+            UINT rn = umd_ps_reg_num(dst_tok);
+            if (rt == (UINT)D3DSPR_TEXTURE) {
+                if (rn != 0u || !dcl_t0)
+                    return FALSE;
+            } else if (rt == (UINT)D3DSPR_TEMP) {
+                if (rn >= UMD_PS_MAX_TEMPS)
+                    return FALSE;
+            } else {
+                return FALSE;
+            }
+            continue;
+        }
+
+        switch (opcode) {
+        /* Unary ALU (dst, src0) */
+        case (UINT)D3DSIO_MOV:
+        case (UINT)D3DSIO_RCP:
+        case (UINT)D3DSIO_RSQ:
+        case (UINT)D3DSIO_EXP:
+        case (UINT)D3DSIO_LOG:
+        case (UINT)D3DSIO_FRC:
+        case (UINT)D3DSIO_ABS:
+        case (UINT)D3DSIO_NRM:
+            if (inst_len != 2u)
+                return FALSE;
+            if (!umd_ps_validate_alu_dst(code[idx], TRUE, &oc0_written) ||
+                !umd_ps_validate_alu_src(code[idx + 1u], dcl_v0, dcl_t0))
+                return FALSE;
+            idx += 2u;
+            break;
+
+        /* Binary ALU (dst, src0, src1) */
+        case (UINT)D3DSIO_ADD:
+        case (UINT)D3DSIO_SUB:
+        case (UINT)D3DSIO_MUL:
+        case (UINT)D3DSIO_DP3:
+        case (UINT)D3DSIO_DP4:
+        case (UINT)D3DSIO_MIN:
+        case (UINT)D3DSIO_MAX:
+        case (UINT)D3DSIO_POW:
+        case (UINT)D3DSIO_CRS:
+            if (inst_len != 3u)
+                return FALSE;
+            if (!umd_ps_validate_alu_dst(code[idx], TRUE, &oc0_written) ||
+                !umd_ps_validate_alu_src(code[idx + 1u], dcl_v0, dcl_t0) ||
+                !umd_ps_validate_alu_src(code[idx + 2u], dcl_v0, dcl_t0))
+                return FALSE;
+            idx += 3u;
+            break;
+
+        /* Matrix-vector multiply macros (dst, src0, src1_base) */
+        case (UINT)D3DSIO_M4x4:
+        case (UINT)D3DSIO_M4x3:
+        case (UINT)D3DSIO_M3x4:
+        case (UINT)D3DSIO_M3x3:
+        case (UINT)D3DSIO_M3x2:
+            if (inst_len != 3u)
+                return FALSE;
+            if (!umd_ps_validate_alu_dst(code[idx], TRUE, &oc0_written) ||
+                !umd_ps_validate_alu_src(code[idx + 1u], dcl_v0, dcl_t0) ||
+                !umd_ps_validate_matrix_src(code[idx + 2u], umd_ps_matrix_rows(opcode)))
+                return FALSE;
+            idx += 3u;
+            break;
+
+        /* Ternary ALU (dst, src0, src1, src2) */
+        case (UINT)D3DSIO_MAD:
+        case (UINT)D3DSIO_LRP:
+        case (UINT)D3DSIO_CMP:
+        case (UINT)D3DSIO_DP2ADD:
+            if (inst_len != 4u)
+                return FALSE;
+            if (!umd_ps_validate_alu_dst(code[idx], TRUE, &oc0_written) ||
+                !umd_ps_validate_alu_src(code[idx + 1u], dcl_v0, dcl_t0) ||
+                !umd_ps_validate_alu_src(code[idx + 2u], dcl_v0, dcl_t0) ||
+                !umd_ps_validate_alu_src(code[idx + 3u], dcl_v0, dcl_t0))
+                return FALSE;
+            idx += 4u;
+            break;
+
+        /* ps_2_0 sincos (dst.{x|y|xy}, src0, src1, src2) */
+        case (UINT)D3DSIO_SINCOS:
+            if (inst_len != 4u)
+                return FALSE;
+            if (!umd_ps_validate_alu_dst(code[idx], TRUE, &oc0_written) ||
+                (code[idx] & ((UINT)D3DSP_WRITEMASK_2 | (UINT)D3DSP_WRITEMASK_3)) != 0u ||
+                !umd_ps_validate_alu_src(code[idx + 1u], dcl_v0, dcl_t0) ||
+                !umd_ps_validate_alu_src(code[idx + 2u], dcl_v0, dcl_t0) ||
+                !umd_ps_validate_alu_src(code[idx + 3u], dcl_v0, dcl_t0))
+                return FALSE;
+            idx += 4u;
+            break;
+
+        default:
+            return FALSE;
+        }
+    }
+
+    return FALSE;
+}
+
+/* ---- Runtime Register Access Helpers ---- */
+
+static BOOLEAN umd_ps_read_src(const FLOAT r[UMD_PS_MAX_TEMPS][4],
+                               const FLOAT def_c[UMD_PS_MAX_CONSTS][4],
+                               UINT32 def_mask,
+                               const FLOAT constants[32][4],
+                               const FLOAT v0_in[4],
+                               const FLOAT t0_in[4],
+                               UINT tok,
+                               FLOAT dst_v[4]) {
+    static const FLOAT zero4[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    const FLOAT *base;
+    UINT rt = umd_ps_reg_type(tok);
+    UINT rn = umd_ps_reg_num(tok);
+
+    switch (rt) {
+    case (UINT)D3DSPR_TEMP:
+        if (rn >= UMD_PS_MAX_TEMPS)
+            return FALSE;
+        base = r[rn];
+        break;
+    case (UINT)D3DSPR_CONST:
+        if (rn >= UMD_PS_MAX_CONSTS)
+            return FALSE;
+        if ((def_mask & (1u << rn)) != 0u)
+            base = def_c[rn];
+        else if (constants)
+            base = constants[rn];
+        else
+            base = zero4;
+        break;
+    case (UINT)D3DSPR_INPUT:
+        if (rn != 0u)
+            return FALSE;
+        base = v0_in;
+        break;
+    case (UINT)D3DSPR_TEXTURE:
+        if (rn != 0u)
+            return FALSE;
+        base = t0_in;
+        break;
+    default:
+        return FALSE;
+    }
+
+    UINT swz = (tok & (UINT)D3DSP_SWIZZLE_MASK) >> D3DSP_SWIZZLE_SHIFT;
+    dst_v[0] = base[(swz >> 0u) & 3u];
+    dst_v[1] = base[(swz >> 2u) & 3u];
+    dst_v[2] = base[(swz >> 4u) & 3u];
+    dst_v[3] = base[(swz >> 6u) & 3u];
+
+    UINT mod = tok & (UINT)D3DSP_SRCMOD_MASK;
+    if (mod != (UINT)D3DSPSM_NONE) {
+        for (UINT c = 0u; c < 4u; c++) {
+            FLOAT v = dst_v[c];
+            switch (mod) {
+            case (UINT)D3DSPSM_NEG:     v = -v;                    break;
+            case (UINT)D3DSPSM_BIAS:    v = v - 0.5f;              break;
+            case (UINT)D3DSPSM_BIASNEG: v = -(v - 0.5f);           break;
+            case (UINT)D3DSPSM_SIGN:    v = 2.0f * (v - 0.5f);     break;
+            case (UINT)D3DSPSM_SIGNNEG: v = -2.0f * (v - 0.5f);    break;
+            case (UINT)D3DSPSM_COMP:    v = 1.0f - v;              break;
+            case (UINT)D3DSPSM_X2:      v = 2.0f * v;              break;
+            case (UINT)D3DSPSM_X2NEG:   v = -2.0f * v;             break;
+            case (UINT)D3DSPSM_ABS:     v = umd_ps_abs(v);         break;
+            case (UINT)D3DSPSM_ABSNEG:  v = -umd_ps_abs(v);        break;
+            default:                    return FALSE;
+            }
+            dst_v[c] = v;
+        }
+    }
+    return TRUE;
+}
+
+static BOOLEAN umd_ps_write_dst(FLOAT r[UMD_PS_MAX_TEMPS][4],
+                                FLOAT oc0[4],
+                                BOOLEAN *oc0_written,
+                                UINT tok,
+                                const FLOAT val[4]) {
+    FLOAT *dst;
+    UINT rt = umd_ps_reg_type(tok);
+    UINT rn = umd_ps_reg_num(tok);
+
+    if (rt == (UINT)D3DSPR_TEMP) {
+        if (rn >= UMD_PS_MAX_TEMPS)
+            return FALSE;
+        dst = r[rn];
+    } else if (rt == (UINT)D3DSPR_COLOROUT) {
+        if (rn != 0u)
+            return FALSE;
+        dst = oc0;
+        *oc0_written = TRUE;
+    } else {
+        return FALSE;
+    }
+
+    BOOLEAN sat = ((tok & (UINT)D3DSPDM_SATURATE) != 0u) ? TRUE : FALSE;
+    if ((tok & (UINT)D3DSP_WRITEMASK_0) != 0u)
+        dst[0] = sat ? umd_ps_sat(val[0]) : val[0];
+    if ((tok & (UINT)D3DSP_WRITEMASK_1) != 0u)
+        dst[1] = sat ? umd_ps_sat(val[1]) : val[1];
+    if ((tok & (UINT)D3DSP_WRITEMASK_2) != 0u)
+        dst[2] = sat ? umd_ps_sat(val[2]) : val[2];
+    if ((tok & (UINT)D3DSP_WRITEMASK_3) != 0u)
+        dst[3] = sat ? umd_ps_sat(val[3]) : val[3];
+    return TRUE;
+}
+
+/* ---- Public Interpreter ---- */
+
+static BOOLEAN umd_ps_execute(const UINT *code, UINT words,
+                              const FLOAT constants[32][4],
+                              const FLOAT color[4],
+                              const FLOAT texcoord[4],
+                              void *ctx,
+                              UINT32 (*sample)(void *, FLOAT, FLOAT),
+                              FLOAT out[4],
+                              BOOLEAN *discard) {
+    if (discard)
+        *discard = FALSE;
+    if (!code || words < 2u || words > UMD_PS_MAX_WORDS || !out)
+        return FALSE;
+    if (code[0] != (UINT)D3DPS_VERSION(2u, 0u))
+        return FALSE;
+
+    FLOAT r[UMD_PS_MAX_TEMPS][4];
+    FLOAT def_c[UMD_PS_MAX_CONSTS][4];
+    FLOAT oc0[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    FLOAT v0_in[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+    FLOAT t0_in[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+    UINT32 def_mask = 0u;
+    BOOLEAN oc0_written = FALSE;
+
+    for (UINT i = 0u; i < UMD_PS_MAX_TEMPS; i++) {
+        r[i][0] = 0.0f;
+        r[i][1] = 0.0f;
+        r[i][2] = 0.0f;
+        r[i][3] = 0.0f;
+    }
+    if (color) {
+        v0_in[0] = color[0];
+        v0_in[1] = color[1];
+        v0_in[2] = color[2];
+        v0_in[3] = color[3];
+    }
+    if (texcoord) {
+        t0_in[0] = texcoord[0];
+        t0_in[1] = texcoord[1];
+        t0_in[2] = texcoord[2];
+        t0_in[3] = texcoord[3];
+    }
+
+    UINT insns = 0u;
+    UINT idx = 1u;
+
+    while (idx < words) {
+        UINT tok = code[idx++];
+        if (tok == (UINT)D3DPS_END()) {
+            if (idx != words || !oc0_written)
+                return FALSE;
+            out[0] = oc0[0];
+            out[1] = oc0[1];
+            out[2] = oc0[2];
+            out[3] = oc0[3];
+            return TRUE;
+        }
+
+        UINT opcode = tok & (UINT)D3DSI_OPCODE_MASK;
+        if (opcode == (UINT)D3DSIO_COMMENT) {
+            if ((tok & UMD_PS_PARAM_BIT) != 0u)
+                return FALSE;
+            UINT cwords = (tok & (UINT)D3DSI_COMMENTSIZE_MASK) >> D3DSI_COMMENTSIZE_SHIFT;
+            if (cwords > words - idx)
+                return FALSE;
+            idx += cwords;
+            continue;
+        }
+
+        if ((tok & UMD_PS_INST_RSVD_MASK) != 0u)
+            return FALSE;
+
+        UINT inst_len = (tok & (UINT)D3DSI_INSTLENGTH_MASK) >> D3DSI_INSTLENGTH_SHIFT;
+        UINT ctrl = tok & (UINT)D3DSP_OPCODESPECIFICCONTROL_MASK;
+        if (inst_len > words - idx)
+            return FALSE;
+
+        if (opcode == (UINT)D3DSIO_NOP) {
+            if (inst_len != 0u || ctrl != 0u)
+                return FALSE;
+            continue;
+        }
+
+        if (insns >= UMD_PS_MAX_INSNS)
+            return FALSE;
+        insns++;
+
+        if (opcode == (UINT)D3DSIO_DCL) {
+            if (inst_len != 2u || ctrl != 0u)
+                return FALSE;
+            idx += 2u;
+            continue;
+        }
+
+        if (opcode == (UINT)D3DSIO_DEF) {
+            if (inst_len != 5u || ctrl != 0u)
+                return FALSE;
+            UINT dst_tok = code[idx];
+            if ((dst_tok & UMD_PS_PARAM_BIT) == 0u ||
+                umd_ps_reg_type(dst_tok) != (UINT)D3DSPR_CONST)
+                return FALSE;
+            UINT rn = umd_ps_reg_num(dst_tok);
+            if (rn >= UMD_PS_MAX_CONSTS)
+                return FALSE;
+            def_c[rn][0] = umd_ps_u2f(code[idx + 1u]);
+            def_c[rn][1] = umd_ps_u2f(code[idx + 2u]);
+            def_c[rn][2] = umd_ps_u2f(code[idx + 3u]);
+            def_c[rn][3] = umd_ps_u2f(code[idx + 4u]);
+            def_mask |= (1u << rn);
+            idx += 5u;
+            continue;
+        }
+
+        if (opcode == (UINT)D3DSIO_TEX) {
+            if (inst_len != 3u)
+                return FALSE;
+            if (ctrl != 0u &&
+                ctrl != (UINT)D3DSI_TEXLD_PROJECT &&
+                ctrl != (UINT)D3DSI_TEXLD_BIAS)
+                return FALSE;
+            UINT dst_tok = code[idx];
+            UINT src0_tok = code[idx + 1u];
+            UINT src1_tok = code[idx + 2u];
+            idx += 3u;
+
+            if (umd_ps_reg_type(dst_tok) != (UINT)D3DSPR_TEMP)
+                return FALSE;
+            UINT s0_rt = umd_ps_reg_type(src0_tok);
+            if (s0_rt != (UINT)D3DSPR_TEMP && s0_rt != (UINT)D3DSPR_TEXTURE)
+                return FALSE;
+            if ((src1_tok & (UINT)D3DSP_SRCMOD_MASK) != (UINT)D3DSPSM_NONE ||
+                umd_ps_reg_type(src1_tok) != (UINT)D3DSPR_SAMPLER ||
+                umd_ps_reg_num(src1_tok) != 0u)
+                return FALSE;
+
+            FLOAT coord[4];
+            if (!umd_ps_read_src(r, def_c, def_mask, constants, v0_in, t0_in, src0_tok, coord))
+                return FALSE;
+
+            FLOAT u = coord[0];
+            FLOAT v = coord[1];
+            if (ctrl == (UINT)D3DSI_TEXLD_PROJECT) {
+                if (umd_ps_is_zero(coord[3]) || umd_ps_is_nan(coord[3])) {
+                    u = 0.0f;
+                    v = 0.0f;
+                } else {
+                    FLOAT inv_w = 1.0f / coord[3];
+                    u *= inv_w;
+                    v *= inv_w;
+                }
+            }
+
+            UINT32 px = sample ? sample(ctx, u, v) : 0xFF000000u;
+            FLOAT tex[4];
+            tex[0] = (FLOAT)((px >> 16u) & 0xFFu) * (1.0f / 255.0f);
+            tex[1] = (FLOAT)((px >>  8u) & 0xFFu) * (1.0f / 255.0f);
+            tex[2] = (FLOAT)( px         & 0xFFu) * (1.0f / 255.0f);
+            tex[3] = (FLOAT)((px >> 24u) & 0xFFu) * (1.0f / 255.0f);
+
+            UINT swz = (src1_tok & (UINT)D3DSP_SWIZZLE_MASK) >> D3DSP_SWIZZLE_SHIFT;
+            FLOAT res[4];
+            res[0] = tex[(swz >> 0u) & 3u];
+            res[1] = tex[(swz >> 2u) & 3u];
+            res[2] = tex[(swz >> 4u) & 3u];
+            res[3] = tex[(swz >> 6u) & 3u];
+
+            if (!umd_ps_write_dst(r, oc0, &oc0_written, dst_tok, res))
+                return FALSE;
+            continue;
+        }
+
+        if (ctrl != 0u)
+            return FALSE;
+
+        if (opcode == (UINT)D3DSIO_TEXKILL) {
+            if (inst_len != 1u)
+                return FALSE;
+            UINT dst_tok = code[idx++];
+            UINT rt = umd_ps_reg_type(dst_tok);
+            UINT rn = umd_ps_reg_num(dst_tok);
+            const FLOAT *kv;
+            if (rt == (UINT)D3DSPR_TEMP) {
+                if (rn >= UMD_PS_MAX_TEMPS)
+                    return FALSE;
+                kv = r[rn];
+            } else if (rt == (UINT)D3DSPR_TEXTURE && rn == 0u) {
+                kv = t0_in;
+            } else {
+                return FALSE;
+            }
+            if (kv[0] < 0.0f || kv[1] < 0.0f || kv[2] < 0.0f) {
+                if (discard)
+                    *discard = TRUE;
+                out[0] = 0.0f;
+                out[1] = 0.0f;
+                out[2] = 0.0f;
+                out[3] = 0.0f;
+                return TRUE;
+            }
+            continue;
+        }
+
+        FLOAT s0[4], s1[4], s2[4], res[4];
+
+        switch (opcode) {
+        case (UINT)D3DSIO_MOV:
+            if (inst_len != 2u ||
+                !umd_ps_read_src(r, def_c, def_mask, constants, v0_in, t0_in, code[idx + 1u], s0))
+                return FALSE;
+            if (!umd_ps_write_dst(r, oc0, &oc0_written, code[idx], s0))
+                return FALSE;
+            idx += 2u;
+            break;
+
+        case (UINT)D3DSIO_ADD:
+            if (inst_len != 3u ||
+                !umd_ps_read_src(r, def_c, def_mask, constants, v0_in, t0_in, code[idx + 1u], s0) ||
+                !umd_ps_read_src(r, def_c, def_mask, constants, v0_in, t0_in, code[idx + 2u], s1))
+                return FALSE;
+            for (UINT c = 0u; c < 4u; c++) res[c] = s0[c] + s1[c];
+            if (!umd_ps_write_dst(r, oc0, &oc0_written, code[idx], res))
+                return FALSE;
+            idx += 3u;
+            break;
+
+        case (UINT)D3DSIO_SUB:
+            if (inst_len != 3u ||
+                !umd_ps_read_src(r, def_c, def_mask, constants, v0_in, t0_in, code[idx + 1u], s0) ||
+                !umd_ps_read_src(r, def_c, def_mask, constants, v0_in, t0_in, code[idx + 2u], s1))
+                return FALSE;
+            for (UINT c = 0u; c < 4u; c++) res[c] = s0[c] - s1[c];
+            if (!umd_ps_write_dst(r, oc0, &oc0_written, code[idx], res))
+                return FALSE;
+            idx += 3u;
+            break;
+
+        case (UINT)D3DSIO_MUL:
+            if (inst_len != 3u ||
+                !umd_ps_read_src(r, def_c, def_mask, constants, v0_in, t0_in, code[idx + 1u], s0) ||
+                !umd_ps_read_src(r, def_c, def_mask, constants, v0_in, t0_in, code[idx + 2u], s1))
+                return FALSE;
+            for (UINT c = 0u; c < 4u; c++) res[c] = s0[c] * s1[c];
+            if (!umd_ps_write_dst(r, oc0, &oc0_written, code[idx], res))
+                return FALSE;
+            idx += 3u;
+            break;
+
+        case (UINT)D3DSIO_MAD:
+            if (inst_len != 4u ||
+                !umd_ps_read_src(r, def_c, def_mask, constants, v0_in, t0_in, code[idx + 1u], s0) ||
+                !umd_ps_read_src(r, def_c, def_mask, constants, v0_in, t0_in, code[idx + 2u], s1) ||
+                !umd_ps_read_src(r, def_c, def_mask, constants, v0_in, t0_in, code[idx + 3u], s2))
+                return FALSE;
+            for (UINT c = 0u; c < 4u; c++) res[c] = s0[c] * s1[c] + s2[c];
+            if (!umd_ps_write_dst(r, oc0, &oc0_written, code[idx], res))
+                return FALSE;
+            idx += 4u;
+            break;
+
+        case (UINT)D3DSIO_DP3: {
+            if (inst_len != 3u ||
+                !umd_ps_read_src(r, def_c, def_mask, constants, v0_in, t0_in, code[idx + 1u], s0) ||
+                !umd_ps_read_src(r, def_c, def_mask, constants, v0_in, t0_in, code[idx + 2u], s1))
+                return FALSE;
+            FLOAT d = s0[0] * s1[0] + s0[1] * s1[1] + s0[2] * s1[2];
+            res[0] = res[1] = res[2] = res[3] = d;
+            if (!umd_ps_write_dst(r, oc0, &oc0_written, code[idx], res))
+                return FALSE;
+            idx += 3u;
+            break;
+        }
+
+        case (UINT)D3DSIO_DP4: {
+            if (inst_len != 3u ||
+                !umd_ps_read_src(r, def_c, def_mask, constants, v0_in, t0_in, code[idx + 1u], s0) ||
+                !umd_ps_read_src(r, def_c, def_mask, constants, v0_in, t0_in, code[idx + 2u], s1))
+                return FALSE;
+            FLOAT d = s0[0] * s1[0] + s0[1] * s1[1] + s0[2] * s1[2] + s0[3] * s1[3];
+            res[0] = res[1] = res[2] = res[3] = d;
+            if (!umd_ps_write_dst(r, oc0, &oc0_written, code[idx], res))
+                return FALSE;
+            idx += 3u;
+            break;
+        }
+
+        case (UINT)D3DSIO_DP2ADD: {
+            if (inst_len != 4u ||
+                !umd_ps_read_src(r, def_c, def_mask, constants, v0_in, t0_in, code[idx + 1u], s0) ||
+                !umd_ps_read_src(r, def_c, def_mask, constants, v0_in, t0_in, code[idx + 2u], s1) ||
+                !umd_ps_read_src(r, def_c, def_mask, constants, v0_in, t0_in, code[idx + 3u], s2))
+                return FALSE;
+            FLOAT d = s0[0] * s1[0] + s0[1] * s1[1] + s2[0];
+            res[0] = res[1] = res[2] = res[3] = d;
+            if (!umd_ps_write_dst(r, oc0, &oc0_written, code[idx], res))
+                return FALSE;
+            idx += 4u;
+            break;
+        }
+
+        case (UINT)D3DSIO_MIN:
+            if (inst_len != 3u ||
+                !umd_ps_read_src(r, def_c, def_mask, constants, v0_in, t0_in, code[idx + 1u], s0) ||
+                !umd_ps_read_src(r, def_c, def_mask, constants, v0_in, t0_in, code[idx + 2u], s1))
+                return FALSE;
+            for (UINT c = 0u; c < 4u; c++) res[c] = (s0[c] < s1[c]) ? s0[c] : s1[c];
+            if (!umd_ps_write_dst(r, oc0, &oc0_written, code[idx], res))
+                return FALSE;
+            idx += 3u;
+            break;
+
+        case (UINT)D3DSIO_MAX:
+            if (inst_len != 3u ||
+                !umd_ps_read_src(r, def_c, def_mask, constants, v0_in, t0_in, code[idx + 1u], s0) ||
+                !umd_ps_read_src(r, def_c, def_mask, constants, v0_in, t0_in, code[idx + 2u], s1))
+                return FALSE;
+            for (UINT c = 0u; c < 4u; c++) res[c] = (s0[c] >= s1[c]) ? s0[c] : s1[c];
+            if (!umd_ps_write_dst(r, oc0, &oc0_written, code[idx], res))
+                return FALSE;
+            idx += 3u;
+            break;
+
+        case (UINT)D3DSIO_LRP:
+            if (inst_len != 4u ||
+                !umd_ps_read_src(r, def_c, def_mask, constants, v0_in, t0_in, code[idx + 1u], s0) ||
+                !umd_ps_read_src(r, def_c, def_mask, constants, v0_in, t0_in, code[idx + 2u], s1) ||
+                !umd_ps_read_src(r, def_c, def_mask, constants, v0_in, t0_in, code[idx + 3u], s2))
+                return FALSE;
+            for (UINT c = 0u; c < 4u; c++) res[c] = s0[c] * (s1[c] - s2[c]) + s2[c];
+            if (!umd_ps_write_dst(r, oc0, &oc0_written, code[idx], res))
+                return FALSE;
+            idx += 4u;
+            break;
+
+        case (UINT)D3DSIO_CMP:
+            if (inst_len != 4u ||
+                !umd_ps_read_src(r, def_c, def_mask, constants, v0_in, t0_in, code[idx + 1u], s0) ||
+                !umd_ps_read_src(r, def_c, def_mask, constants, v0_in, t0_in, code[idx + 2u], s1) ||
+                !umd_ps_read_src(r, def_c, def_mask, constants, v0_in, t0_in, code[idx + 3u], s2))
+                return FALSE;
+            for (UINT c = 0u; c < 4u; c++) res[c] = (s0[c] >= 0.0f) ? s1[c] : s2[c];
+            if (!umd_ps_write_dst(r, oc0, &oc0_written, code[idx], res))
+                return FALSE;
+            idx += 4u;
+            break;
+
+        case (UINT)D3DSIO_FRC:
+            if (inst_len != 2u ||
+                !umd_ps_read_src(r, def_c, def_mask, constants, v0_in, t0_in, code[idx + 1u], s0))
+                return FALSE;
+            for (UINT c = 0u; c < 4u; c++) res[c] = umd_ps_frc(s0[c]);
+            if (!umd_ps_write_dst(r, oc0, &oc0_written, code[idx], res))
+                return FALSE;
+            idx += 2u;
+            break;
+
+        case (UINT)D3DSIO_ABS:
+            if (inst_len != 2u ||
+                !umd_ps_read_src(r, def_c, def_mask, constants, v0_in, t0_in, code[idx + 1u], s0))
+                return FALSE;
+            for (UINT c = 0u; c < 4u; c++) res[c] = umd_ps_abs(s0[c]);
+            if (!umd_ps_write_dst(r, oc0, &oc0_written, code[idx], res))
+                return FALSE;
+            idx += 2u;
+            break;
+
+        case (UINT)D3DSIO_RCP:
+            if (inst_len != 2u ||
+                !umd_ps_read_src(r, def_c, def_mask, constants, v0_in, t0_in, code[idx + 1u], s0))
+                return FALSE;
+            if (umd_ps_is_replicate_swizzle(code[idx + 1u])) {
+                FLOAT v = umd_ps_rcp(s0[0]);
+                res[0] = res[1] = res[2] = res[3] = v;
+            } else {
+                for (UINT c = 0u; c < 4u; c++) res[c] = umd_ps_rcp(s0[c]);
+            }
+            if (!umd_ps_write_dst(r, oc0, &oc0_written, code[idx], res))
+                return FALSE;
+            idx += 2u;
+            break;
+
+        case (UINT)D3DSIO_RSQ:
+            if (inst_len != 2u ||
+                !umd_ps_read_src(r, def_c, def_mask, constants, v0_in, t0_in, code[idx + 1u], s0))
+                return FALSE;
+            if (umd_ps_is_replicate_swizzle(code[idx + 1u])) {
+                FLOAT v = umd_ps_rsq(s0[0]);
+                res[0] = res[1] = res[2] = res[3] = v;
+            } else {
+                for (UINT c = 0u; c < 4u; c++) res[c] = umd_ps_rsq(s0[c]);
+            }
+            if (!umd_ps_write_dst(r, oc0, &oc0_written, code[idx], res))
+                return FALSE;
+            idx += 2u;
+            break;
+
+        case (UINT)D3DSIO_EXP:
+            if (inst_len != 2u ||
+                !umd_ps_read_src(r, def_c, def_mask, constants, v0_in, t0_in, code[idx + 1u], s0))
+                return FALSE;
+            if (umd_ps_is_replicate_swizzle(code[idx + 1u])) {
+                FLOAT v = umd_ps_exp2(s0[0]);
+                res[0] = res[1] = res[2] = res[3] = v;
+            } else {
+                for (UINT c = 0u; c < 4u; c++) res[c] = umd_ps_exp2(s0[c]);
+            }
+            if (!umd_ps_write_dst(r, oc0, &oc0_written, code[idx], res))
+                return FALSE;
+            idx += 2u;
+            break;
+
+        case (UINT)D3DSIO_LOG:
+            if (inst_len != 2u ||
+                !umd_ps_read_src(r, def_c, def_mask, constants, v0_in, t0_in, code[idx + 1u], s0))
+                return FALSE;
+            if (umd_ps_is_replicate_swizzle(code[idx + 1u])) {
+                FLOAT v = umd_ps_log2(s0[0]);
+                res[0] = res[1] = res[2] = res[3] = v;
+            } else {
+                for (UINT c = 0u; c < 4u; c++) res[c] = umd_ps_log2(s0[c]);
+            }
+            if (!umd_ps_write_dst(r, oc0, &oc0_written, code[idx], res))
+                return FALSE;
+            idx += 2u;
+            break;
+
+        case (UINT)D3DSIO_POW:
+            if (inst_len != 3u ||
+                !umd_ps_read_src(r, def_c, def_mask, constants, v0_in, t0_in, code[idx + 1u], s0) ||
+                !umd_ps_read_src(r, def_c, def_mask, constants, v0_in, t0_in, code[idx + 2u], s1))
+                return FALSE;
+            if (umd_ps_is_replicate_swizzle(code[idx + 1u]) &&
+                umd_ps_is_replicate_swizzle(code[idx + 2u])) {
+                FLOAT v = umd_ps_pow(s0[0], s1[0]);
+                res[0] = res[1] = res[2] = res[3] = v;
+            } else {
+                for (UINT c = 0u; c < 4u; c++) res[c] = umd_ps_pow(s0[c], s1[c]);
+            }
+            if (!umd_ps_write_dst(r, oc0, &oc0_written, code[idx], res))
+                return FALSE;
+            idx += 3u;
+            break;
+
+        case (UINT)D3DSIO_NRM: {
+            if (inst_len != 2u ||
+                !umd_ps_read_src(r, def_c, def_mask, constants, v0_in, t0_in, code[idx + 1u], s0))
+                return FALSE;
+            FLOAT len_sq = s0[0] * s0[0] + s0[1] * s0[1] + s0[2] * s0[2];
+            FLOAT inv_len = umd_ps_rsq(len_sq);
+            res[0] = s0[0] * inv_len;
+            res[1] = s0[1] * inv_len;
+            res[2] = s0[2] * inv_len;
+            res[3] = s0[3] * inv_len;
+            if (!umd_ps_write_dst(r, oc0, &oc0_written, code[idx], res))
+                return FALSE;
+            idx += 2u;
+            break;
+        }
+
+        case (UINT)D3DSIO_CRS:
+            if (inst_len != 3u ||
+                !umd_ps_read_src(r, def_c, def_mask, constants, v0_in, t0_in, code[idx + 1u], s0) ||
+                !umd_ps_read_src(r, def_c, def_mask, constants, v0_in, t0_in, code[idx + 2u], s1))
+                return FALSE;
+            res[0] = s0[1] * s1[2] - s0[2] * s1[1];
+            res[1] = s0[2] * s1[0] - s0[0] * s1[2];
+            res[2] = s0[0] * s1[1] - s0[1] * s1[0];
+            res[3] = 0.0f;
+            if (!umd_ps_write_dst(r, oc0, &oc0_written, code[idx], res))
+                return FALSE;
+            idx += 3u;
+            break;
+
+        case (UINT)D3DSIO_SINCOS: {
+            if (inst_len != 4u ||
+                !umd_ps_read_src(r, def_c, def_mask, constants, v0_in, t0_in, code[idx + 1u], s0))
+                return FALSE;
+            FLOAT cv = 0.0f, sv = 0.0f;
+            umd_ps_sincos(s0[0], &cv, &sv);
+            res[0] = cv;
+            res[1] = sv;
+            res[2] = 0.0f;
+            res[3] = 0.0f;
+            if (!umd_ps_write_dst(r, oc0, &oc0_written, code[idx], res))
+                return FALSE;
+            idx += 4u;
+            break;
+        }
+
+        case (UINT)D3DSIO_M4x4:
+        case (UINT)D3DSIO_M4x3:
+        case (UINT)D3DSIO_M3x4:
+        case (UINT)D3DSIO_M3x3:
+        case (UINT)D3DSIO_M3x2: {
+            if (inst_len != 3u ||
+                !umd_ps_read_src(r, def_c, def_mask, constants, v0_in, t0_in, code[idx + 1u], s0))
+                return FALSE;
+            UINT rows = umd_ps_matrix_rows(opcode);
+            UINT dot_len = umd_ps_matrix_dot_len(opcode);
+            UINT m_tok = code[idx + 2u];
+            UINT m_rt = umd_ps_reg_type(m_tok);
+            UINT m_rn = umd_ps_reg_num(m_tok);
+            if (m_rt == (UINT)D3DSPR_CONST) {
+                if (m_rn > UMD_PS_MAX_CONSTS || rows > UMD_PS_MAX_CONSTS - m_rn)
+                    return FALSE;
+            } else if (m_rt == (UINT)D3DSPR_TEMP) {
+                if (m_rn > UMD_PS_MAX_TEMPS || rows > UMD_PS_MAX_TEMPS - m_rn)
+                    return FALSE;
+            } else {
+                return FALSE;
+            }
+            res[0] = res[1] = res[2] = res[3] = 0.0f;
+            for (UINT row = 0u; row < rows; row++) {
+                UINT row_tok = (m_tok & ~(UINT)D3DSP_REGNUM_MASK) | (m_rn + row);
+                if (!umd_ps_read_src(r, def_c, def_mask, constants, v0_in, t0_in, row_tok, s1))
+                    return FALSE;
+                FLOAT d = s0[0] * s1[0] + s0[1] * s1[1] + s0[2] * s1[2];
+                if (dot_len == 4u)
+                    d += s0[3] * s1[3];
+                res[row] = d;
+            }
+            if (!umd_ps_write_dst(r, oc0, &oc0_written, code[idx], res))
+                return FALSE;
+            idx += 3u;
+            break;
+        }
+
+        default:
+            return FALSE;
+        }
+    }
+
+    return FALSE;
+}

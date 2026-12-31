@@ -40,7 +40,7 @@ def catalog(folder):
     )
 
 
-def sign_media(out, work, panel):
+def sign_media(out, work, panel, ps20):
     # The isolated SP1 image lacks the SHA-2 servicing update. Only public
     # material goes on the CD. Do not retain a reusable signing key.
     pem, key, cert = work / "lab.pem", work / "lab.key", out / "lab.cer"
@@ -53,7 +53,7 @@ def sign_media(out, work, panel):
     subprocess.run(["openssl", "x509", "-in", pem, "-outform", "DER", "-out", cert], check=True)
     sign = ["osslsigncode", "sign", "-certs", pem, "-key", key, "-h", "sha1"]
     binaries = ROOT / "build/x64"
-    driver = binaries / ("wddm-panel" if panel else "wddm")
+    driver = binaries / ("wddm" + ("-panel" if panel else "") + ("-ps20" if ps20 else ""))
     for name in FILES:
         subprocess.run([*sign, "-ph", "-in", driver / name, "-out", out / name], check=True)
     for name in ("g7w11.inf", "run.cmd"):
@@ -61,6 +61,8 @@ def sign_media(out, work, panel):
         if panel and name == "g7w11.inf":
             text = text.replace("XResolution,0x00010001,800", "XResolution,0x00010001,1728")
             text = text.replace("YResolution,0x00010001,600", "YResolution,0x00010001,1117")
+        if ps20 and name == "run.cmd":
+            text = text.replace("D3DCHECK.EXE --timeout:", "D3DCHECK.EXE --request-composition --timeout:")
         text = text.replace("@CERT@", hashlib.sha1(cert.read_bytes()).hexdigest().upper())
         (out / name).write_bytes(text.replace("\n", "\r\n").encode("ascii"))
     unsigned, signed = work / "unsigned.cat", out / "g7w11.cat"
@@ -79,6 +81,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--panel", action="store_true", help="package the PANEL=1 1728x1117 build")
+    parser.add_argument("--ps20", action="store_true", help="package the PS20=1 experimental shader build")
     args = parser.parse_args()
     dest = args.out.resolve()
     if dest.is_relative_to(ROOT):
@@ -88,7 +91,7 @@ def main():
     cd = dest / "media"
     cd.mkdir()
     with tempfile.TemporaryDirectory(dir=dest) as temp:
-        sign_media(cd, Path(temp), args.panel)
+        sign_media(cd, Path(temp), args.panel, args.ps20)
     image = dest / "wddm.iso"
     subprocess.run(["xorriso", "-as", "mkisofs", "-quiet", "-iso-level", "3", "-J",
                     "-o", image, cd], check=True)

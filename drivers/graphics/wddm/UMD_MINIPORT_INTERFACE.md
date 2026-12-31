@@ -103,3 +103,35 @@ If later increments expand beyond 32-bit windowed software D3D9/D3D9Ex:
    `UserModeDriverName = g7umd.dll` and `InstalledDisplayDrivers = g7umd`, and
    `package.py` already signs and packages `g7umd.dll`; no INF changes are
    required to test this UMD increment.
+
+## 3. Where native G15C rendering would connect
+
+The current `G7SubmitCommand` in [present.inc](present.inc) can finish a
+submission immediately after its synchronous CPU blit. That ordering
+would corrupt a surface reused while the GPU was still drawing. The
+firmware's [desktop conversion](../../../firmware/agx/present/G7PresentFrame.inc)
+reads an already rendered framebuffer. Its frame counter cannot prove
+that a particular Direct3D draw completed.
+
+Three Aurora implementations show how to separate these operations.
+
+* Linux `cc145705c592`, `drivers/gpu/drm/asahi/m3/m3_submit.rs`. A queued
+  packet retains the VM mapping guard. On failure it quarantines the
+  mappings before publishing an error fence. Completion ownership alone
+  cannot establish that firmware stopped accessing the buffers.
+* Mesa `0c1abc0aaa1`, `src/aurora/lib/agx_device_d3dkmt.c`. The Windows
+  submission path prepares staging, references and dependencies before
+  the first wait, then submits and signals on the same context. Its GPU
+  virtual addresses and monitored fences assume a newer Windows ABI.
+* Glass `78315cf4`, `drivers/AppleAgxWddm/core/agxw_submit.c`. The
+  preflight step validates command and private data before reserving,
+  materializing and arming a transaction. The host owns firmware IDs.
+
+For a first Windows 7 trial, use a versioned, bounded operation such as
+a solid fill through `pfnRenderCb` and `G7Render`. Resolve the target from
+a validated allocation and patch list. Keep the allocation resident
+through device completion, then signal the corresponding Windows fence.
+A useful hardware result pairs one guest submission ID with a G15C
+completion and a matching Windows readback before Present. Fault and
+preemption runs must show that no early fence lets another job reuse a
+live target. Keep CPU fallback and scanout counters separate.

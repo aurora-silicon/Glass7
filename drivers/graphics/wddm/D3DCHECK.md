@@ -11,7 +11,10 @@ The Glass7 UMD uses software rasterization. A passing draw returns
 `d3d9_real` and `d3d9ex_real` at zero. Inspect the driver name, LUID
 and HRESULTs as well as the pixel counts. The default exit code requires
 hardware. Use `--allow-sw` for software diagnostics and the package's
-`receipt.py --require-d3d` for both APIs on the WDDM adapter.
+`receipt.py --require-d3d` for both APIs on the WDDM adapter. The package
+allows 15 seconds for this probe. A completed software run can report
+`end rc=1`. A timeout or exception invalidates the Direct3D result even
+if the separate G7D3D program passes.
 
 ## Failure modes (documented before code)
 
@@ -76,6 +79,7 @@ Optional CLI flags (accept `--flag` or `/flag`, case-insensitive):
 
 | Flag | Effect |
 | --- | --- |
+| `--request-composition` | If DWM reports composition off, request it via DwmEnableComposition and log `request_hr`. Only the opt-in PS20 lab media uses this option. Measure composition separately. |
 | `--require-aero` | Require `dwm=1`, `glass_cfg=1`, `glass_live=1`, and `dwm_post stable=1` for exit code `0`. |
 | `--require-hw-vp` | Require hardware vertex processing (`vp=hw`) on both D3D9 and D3D9Ex for exit code `0`. |
 | `--allow-sw` | Allow non-WDDM / app-local / software-fallback `d3d9=1` to exit `0` (for software-DLL diagnostics). |
@@ -121,10 +125,15 @@ D3DCHECK <tag> <key>=<value>[ <key>=<value>...]
    * `via`: `0`=failed, `1`=`D3DKMTOpenAdapterFromGdiDisplayName`, `2`=`D3DKMTOpenAdapterFromHdc`
    * `wddm`: `1000`=WDDM 1.0, `1102`=1.1 prerelease, `1105`=1.1 release, `1200`=1.2
    * `umd_mask`: bit0=DX9, bit1=DX10, bit2=DX11
+   * With `--request-composition`, a matching DXGI adapter also gets a
+     `d3d10_1` line before the DXGI summary. `fl91_hr` records the result of
+     creating a BGRA-capable device at feature level 9_1. `level` is zero
+     if no device was returned. This is an independent compatibility
+     probe and does not establish why DWM did or did not start.
 4. `dxgi`: `dll=<0|1> fac_hr=0x<hex> n=<u32> vid=0x<hex4> did=0x<hex4> vram_mb=<u32> luid_match=<0|1>`
 5. `wnd`: `ok=<0|1> client=<w>x<h> frame=<w>x<h> dpi=<0|1>`
 6. `theme`: `dll=<0|1> active=<0|1> app=<0|1> name_hr=0x<hex> aero=<0|1>`
-7. `dwm`: `dll=<0|1> en_hr=0x<hex> en=<0|1> nc_hr=0x<hex> nc=<0|1> ext_hr=0x<hex> ext=<w>x<h> cap_hr=0x<hex> cap=<w>x<h>`
+7. `dwm`: `dll=<0|1> [request_hr=0x<hex>] en_hr=0x<hex> en=<0|1> nc_hr=0x<hex> nc=<0|1> ext_hr=0x<hex> ext=<w>x<h> cap_hr=0x<hex> cap=<w>x<h>`
 8. `dwm_col`: `col_hr=0x<hex> argb=0x<hex> opq=<0|1> tim_hr=0x<hex> hz=<u32> comp_hz=<u32> dref=<u64> comp_ok=<0|1>`
 9. `glass`: `run=<0|1> ext_hr=0x<hex> occ=<0|1> dr=<i32> db=<i32> dr2=<i32> db2=<i32> ok=<0|1>`
 10. `d3d9_dll`: `ok=<0|1> err=0x<hex> origin=<system|applocal|other|missing> has9=<0|1> has9ex=<0|1>`

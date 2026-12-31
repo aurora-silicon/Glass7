@@ -319,6 +319,19 @@ static HRESULT APIENTRY G7UmdOpenResource(HANDLE hDevice, D3DDDIARG_OPENRESOURCE
     return S_OK;
 }
 
+static void umd_unbind_resource(G7_PIPELINE_STATE *st, G7_RESOURCE *res) {
+    for (UINT i = 0u; i < G7_MAX_TEX_STAGES; i++) {
+        if (st->textures[i] == res)
+            st->textures[i] = NULL;
+    }
+    for (UINT i = 0u; i < G7_MAX_STREAMS; i++) {
+        if (!st->streams[i].is_um && st->streams[i].vb == res)
+            st->streams[i].vb = NULL;
+    }
+    if (!st->indices.is_um && st->indices.ib == res)
+        st->indices.ib = NULL;
+}
+
 static HRESULT APIENTRY G7UmdDestroyResource(HANDLE hDevice, HANDLE hResource) {
     G7_DEVICE *dev = umd_get_device(hDevice);
     if (!dev)
@@ -344,16 +357,9 @@ static HRESULT APIENTRY G7UmdDestroyResource(HANDLE hDevice, HANDLE hResource) {
         dev->rt0 = NULL;
         dev->rt0_sub = 0u;
     }
-    for (UINT i = 0u; i < G7_MAX_TEX_STAGES; i++) {
-        if (dev->state.textures[i] == res)
-            dev->state.textures[i] = NULL;
-    }
-    for (UINT i = 0u; i < G7_MAX_STREAMS; i++) {
-        if (!dev->state.streams[i].is_um && dev->state.streams[i].vb == res)
-            dev->state.streams[i].vb = NULL;
-    }
-    if (!dev->state.indices.is_um && dev->state.indices.ib == res)
-        dev->state.indices.ib = NULL;
+    umd_unbind_resource(&dev->state, res);
+    for (G7_STATEBLOCK *sb = dev->stateblocks; sb; sb = sb->next)
+        umd_unbind_resource(&sb->state, res);
 
     /* Unlock any lingering app locks on kernel allocations before deallocation. */
     for (UINT k = 0u; k < res->surf_count; k++) {

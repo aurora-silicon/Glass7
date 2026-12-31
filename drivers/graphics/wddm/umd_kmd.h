@@ -75,6 +75,11 @@ _Static_assert(sizeof(FORMATOP) == 20u, "Win7 x64 FORMATOP size");
 #define G7_STATESET_CAPTURE 4u
 #define G7_STATESET_CREATE  5u
 
+/* Driver-only definitions from d3dhal.h. That header also pulls in the
+ * legacy DirectDraw DDI, which conflicts with the WDDM definitions. */
+#define G7_D3DPMISCCAPS_FOGINFVF 0x00002000u
+#define G7_D3DFVF_FOG           0x00002000u
+
 /* Limits for bounded UMD objects. */
 #define G7_MAX_SUBRESOURCES   16u
 #define G7_MAX_STREAMS        4u
@@ -166,7 +171,15 @@ typedef struct {
     BOOLEAN      is_um;
 } G7_INDEX_STATE;
 
+typedef struct G7_PIXEL_SHADER {
+    struct G7_PIXEL_SHADER *next;
+    UINT words;
+    UINT code[];
+} G7_PIXEL_SHADER;
+
 typedef struct {
+    G7_PIXEL_SHADER *ps;
+    FLOAT            ps_constants[32][4];
     UINT             rs[G7_MAX_RENDER_STATES];
     UINT             tss[G7_MAX_TEX_STAGES][G7_MAX_TSS_STATES];
     G7_RESOURCE     *textures[G7_MAX_TEX_STAGES];
@@ -214,6 +227,7 @@ struct G7_DEVICE_S {
 
     G7_RESOURCE          *resources;
     G7_VDECL             *vdecls;
+    G7_PIXEL_SHADER      *shaders;
     G7_QUERY             *queries;
     G7_STATEBLOCK        *stateblocks;
 };

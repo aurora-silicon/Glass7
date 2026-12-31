@@ -3,7 +3,7 @@
  *
  * Single-file, freestanding PE32+ AMD64 console executable (zero CRT/UCRT,
  * Win7 inbox static imports KERNEL32/USER32/GDI32 only). Runs non-intrusively
- * on a disposable local desktop, makes zero system changes, and emits
+ * on a disposable local desktop, optionally requests composition and emits
  * immediately-flushed, bounded machine-readable evidence on stdout for COM1
  * capture. See D3DCHECK.md for failure modes, build command, and protocol.
  */
@@ -23,6 +23,7 @@
 #include <dwmapi.h>
 #include <uxtheme.h>
 #include <dxgi.h>
+#include <d3d10_1.h>
 
 #include <stddef.h>
 #include <stdint.h>
@@ -162,6 +163,7 @@ typedef HRESULT (WINAPI *PFN_CreateDXGIFactory)(REFIID, void **);
 typedef BOOL    (WINAPI *PFN_IsThemeActive)(void);
 typedef BOOL    (WINAPI *PFN_IsAppThemed)(void);
 typedef HRESULT (WINAPI *PFN_GetCurrentThemeName)(LPWSTR, int, LPWSTR, int, LPWSTR, int);
+typedef HRESULT (WINAPI *PFN_DwmEnableComposition)(UINT);
 typedef HRESULT (WINAPI *PFN_DwmIsCompositionEnabled)(BOOL *);
 typedef HRESULT (WINAPI *PFN_DwmGetWindowAttribute)(HWND, DWORD, PVOID, DWORD);
 typedef HRESULT (WINAPI *PFN_DwmGetColorizationColor)(DWORD *, BOOL *);
@@ -232,6 +234,7 @@ typedef struct {
     /* CLI options */
     uint32_t budget_ms;
     int      require_aero;
+    int      request_composition;
     int      require_hw_vp;
     int      allow_sw;
     int      no_glass;
@@ -812,6 +815,8 @@ static int parse_cli(void) {
 
         if (wstr_ieq_lit(arg, alen, "require-aero")) {
             g_ctx.require_aero = 1;
+        } else if (wstr_ieq_lit(arg, alen, "request-composition")) {
+            g_ctx.request_composition = 1;
         } else if (wstr_ieq_lit(arg, alen, "require-hw-vp")) {
             g_ctx.require_hw_vp = 1;
         } else if (wstr_ieq_lit(arg, alen, "allow-sw")) {
@@ -991,6 +996,45 @@ static LONG kmt_query(PFN_D3DKMTQueryAdapterInfo p_query, KMT_HANDLE h_ad,
     return p_query(&qa);
 }
 
+/* Windows 7 dwmcore imports D3D10CreateDevice1. Try the 9_1 floor on
+ * the matching adapter. No WARP fallback and no inference of composition. */
+static void probe_compositor_device(IDXGIAdapter *adapter) {
+    typedef HRESULT (WINAPI *CreateFn)(IDXGIAdapter *, D3D10_DRIVER_TYPE, HMODULE,
+                                        UINT, D3D10_FEATURE_LEVEL1, UINT, ID3D10Device1 **);
+    static const WCHAR suffix[] = L"\\d3d10_1.dll";
+    WCHAR path[MAX_PATH];
+    CreateFn create = NULL;
+    ID3D10Device1 *dev = NULL;
+    uint32_t status = CHK_UNATTEMPTED, level = 0;
+    UINT n = GetSystemDirectoryW(path, MAX_PATH);
+    g_step = "d3d10_1";
+    if (n && n < MAX_PATH - sizeof(suffix) / sizeof(*suffix)) {
+        HMODULE mod;
+        for (UINT i = 0; i < sizeof(suffix) / sizeof(*suffix); ++i)
+            path[n+i] = suffix[i];
+        mod = LoadLibraryW(path);
+        if (mod) {
+            load_proc(mod, "D3D10CreateDevice1", &create);
+            if (create) {
+                HRESULT hr = create(adapter, D3D10_DRIVER_TYPE_HARDWARE, NULL,
+                                    D3D10_CREATE_DEVICE_BGRA_SUPPORT, D3D10_FEATURE_LEVEL_9_1,
+                                    D3D10_1_SDK_VERSION, &dev);
+                status = (uint32_t)hr;
+                if (SUCCEEDED(hr) && dev) {
+                    level = (uint32_t)ID3D10Device1_GetFeatureLevel(dev);
+                    ID3D10Device1_Release(dev);
+                }
+            }
+            FreeLibrary(mod);
+        }
+    }
+    lb_reset("d3d10_1");
+    lb_kv_hex("fl91_hr", status);
+    lb_kv_hex("level", level);
+    lb_emit();
+    g_step = "dxgi";
+}
+
 static void probe_kmt_and_dxgi(void) {
     HMODULE h_gdi;
     PFN_D3DKMTOpenAdapterFromGdiDisplayName p_open_name = NULL;
@@ -1166,6 +1210,8 @@ static void probe_kmt_and_dxgi(void) {
                                     g_ctx.dxgi_desc.AdapterLuid.LowPart == g_ctx.kmt_luid.LowPart &&
                                     g_ctx.dxgi_desc.AdapterLuid.HighPart == g_ctx.kmt_luid.HighPart) {
                                     luid_match = 1u;
+                                    if (g_ctx.request_composition)
+                                        probe_compositor_device(ad);
                                 }
                             }
                             zero_bytes(&g_ctx.dxgi_desc, sizeof(g_ctx.dxgi_desc));
@@ -1352,6 +1398,7 @@ static HRESULT query_dwm_timing(PFN_DwmGetCompositionTimingInfo p_timing,
 static void probe_theme_dwm_glass(HWND hwnd) {
     HMODULE h_ux, h_dwm;
     uint32_t ux_dll = 0, theme_app = 0, name_hr = CHK_UNATTEMPTED;
+    uint32_t request_hr = CHK_UNATTEMPTED;
     uint32_t dwm_dll = 0, en_hr = CHK_UNATTEMPTED, nc_hr = CHK_UNATTEMPTED, nc_en = 0;
     uint32_t ext_hr = CHK_UNATTEMPTED, ext_w = 0, ext_h = 0;
     uint32_t cap_hr = CHK_UNATTEMPTED, cap_w = 0, cap_h = 0;
@@ -1425,6 +1472,19 @@ static void probe_theme_dwm_glass(HWND hwnd) {
         if (p_en) {
             BOOL en = FALSE;
             HRESULT hr = p_en(&en);
+            if (g_ctx.request_composition && SUCCEEDED(hr) && !en) {
+                PFN_DwmEnableComposition request = NULL;
+                load_proc(h_dwm, "DwmEnableComposition", &request);
+                if (request) {
+                    request_hr = (uint32_t)request(DWM_EC_ENABLECOMPOSITION);
+                    /* A successful request does not establish composition. */
+                    for (unsigned i = 0; i < 10u && SUCCEEDED((HRESULT)request_hr); ++i) {
+                        glass_settle(NULL, 100u);
+                        hr = p_en(&en);
+                        if (FAILED(hr) || en) break;
+                    }
+                }
+            }
             en_hr = (uint32_t)hr;
             if (SUCCEEDED(hr) && en) g_ctx.dwm_en = 1u;
         }
@@ -1515,6 +1575,8 @@ static void probe_theme_dwm_glass(HWND hwnd) {
 
     lb_reset("dwm");
     lb_kv_u32("dll", dwm_dll);
+    if (g_ctx.request_composition)
+        lb_kv_hex("request_hr", request_hr);
     lb_kv_hex("en_hr", en_hr);
     lb_kv_u32("en", g_ctx.dwm_en);
     lb_kv_hex("nc_hr", nc_hr);

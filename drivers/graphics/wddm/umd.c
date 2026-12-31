@@ -110,6 +110,9 @@ void *memmove(void *dst, const void *src, size_t n) {
 
 #include "umd_caps.inc"
 #include "umd_resource.inc"
+#ifdef G7_LAB_PS20
+#include "umd_ps.inc"
+#endif
 #include "umd_raster.inc"
 
 /* ---- Honest error-returning stubs for unsupported D3D9 / DXVA / Overlay / Crypto DDIs ---- */
@@ -117,20 +120,11 @@ void *memmove(void *dst, const void *src, size_t n) {
 static HRESULT APIENTRY G7UmdUnsupUpdateWInfo(HANDLE h, CONST D3DDDIARG_WINFO *a) {
     (void)h; (void)a; return D3DDDIERR_NOTAVAILABLE;
 }
-static HRESULT APIENTRY G7UmdUnsupSetPixelShaderConst(HANDLE h, CONST D3DDDIARG_SETPIXELSHADERCONST *a, CONST FLOAT *b) {
-    (void)h; (void)a; (void)b; return D3DDDIERR_NOTAVAILABLE;
-}
 static HRESULT APIENTRY G7UmdUnsupSetPixelShaderConstI(HANDLE h, CONST D3DDDIARG_SETPIXELSHADERCONSTI *a, CONST INT *b) {
     (void)h; (void)a; (void)b; return D3DDDIERR_NOTAVAILABLE;
 }
 static HRESULT APIENTRY G7UmdUnsupSetPixelShaderConstB(HANDLE h, CONST D3DDDIARG_SETPIXELSHADERCONSTB *a, CONST BOOL *b) {
     (void)h; (void)a; (void)b; return D3DDDIERR_NOTAVAILABLE;
-}
-static HRESULT APIENTRY G7UmdUnsupCreatePixelShader(HANDLE h, D3DDDIARG_CREATEPIXELSHADER *a, CONST UINT *b) {
-    (void)h; (void)a; (void)b; return D3DDDIERR_NOTAVAILABLE;
-}
-static HRESULT APIENTRY G7UmdUnsupDeletePixelShader(HANDLE h, HANDLE a) {
-    (void)h; (void)a; return D3DDDIERR_NOTAVAILABLE;
 }
 static HRESULT APIENTRY G7UmdUnsupCreateVertexShaderFunc(HANDLE h, D3DDDIARG_CREATEVERTEXSHADERFUNC *a, CONST UINT *b) {
     (void)h; (void)a; (void)b; return D3DDDIERR_NOTAVAILABLE;
@@ -340,6 +334,8 @@ static HRESULT APIENTRY G7UmdDestroyDevice(HANDLE hDevice) {
 
     while (dev->resources)
         (void)G7UmdDestroyResource(hDevice, (HANDLE)dev->resources);
+    while (dev->shaders)
+        (void)G7UmdDeletePixelShader(hDevice, (HANDLE)dev->shaders);
     while (dev->vdecls)
         (void)G7UmdDeleteVertexShaderDecl(hDevice, (HANDLE)dev->vdecls);
     while (dev->queries)
@@ -413,7 +409,7 @@ static HRESULT APIENTRY G7UmdCreateDevice(HANDLE hAdapter, D3DDDIARG_CREATEDEVIC
     f->pfnSetTextureStageState = G7UmdSetTextureStageState;
     f->pfnSetTexture = G7UmdSetTexture;
     f->pfnSetPixelShader = G7UmdSetPixelShader;
-    f->pfnSetPixelShaderConst = G7UmdUnsupSetPixelShaderConst;
+    f->pfnSetPixelShaderConst = G7UmdSetPixelShaderConst;
     f->pfnSetStreamSourceUm = G7UmdSetStreamSourceUm;
     f->pfnSetIndices = G7UmdSetIndices;
     f->pfnSetIndicesUm = G7UmdSetIndicesUm;
@@ -474,8 +470,8 @@ static HRESULT APIENTRY G7UmdCreateDevice(HANDLE hAdapter, D3DDDIARG_CREATEDEVIC
     f->pfnGenerateMipSubLevels = G7UmdUnsupGenerateMipSubLevels;
     f->pfnSetPixelShaderConstI = G7UmdUnsupSetPixelShaderConstI;
     f->pfnSetPixelShaderConstB = G7UmdUnsupSetPixelShaderConstB;
-    f->pfnCreatePixelShader = G7UmdUnsupCreatePixelShader;
-    f->pfnDeletePixelShader = G7UmdUnsupDeletePixelShader;
+    f->pfnCreatePixelShader = G7UmdCreatePixelShader;
+    f->pfnDeletePixelShader = G7UmdDeletePixelShader;
     f->pfnCreateDecodeDevice = G7UmdUnsupCreateDecodeDevice;
     f->pfnDestroyDecodeDevice = G7UmdUnsupDestroyDecodeDevice;
     f->pfnSetDecodeRenderTarget = G7UmdUnsupSetDecodeRenderTarget;
