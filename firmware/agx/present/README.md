@@ -106,3 +106,62 @@ between every `folder` and its following `status`. Keep both raw logs
 private. A copy count is
 neither a panel refresh rate nor a measure of GPU speedup. This path
 does not implement Direct3D, Aero, a WDDM driver or accelerated GDI.
+
+### Preinstalled XDDM guest failure cases
+
+A Windows PnP install spans several reboots. A one-boot RAM test must start
+with the installed files, registry, and driver store from the same powered-off
+disposable image. Replaying only a startup script can silently test VgaSave.
+The normal 256 KiB boot-script seed cannot hold a driver store. For a large
+seed, reject a wrong base or seal, changed boot line, missing, truncated,
+swapped or corrupt file, source outside the paired ESP, unordered line
+addresses, and a guest that leaves too little RAM for writes. Keep the
+installed COW maps entirely outside the trial fence. Require a fresh receipt,
+a successful Windows driver report, matching AGX mode reports and clean
+shutdown. Confirm both banks and all live overlay blocks are unchanged.
+
+### Repeating the combined XDDM and G15C test
+
+Use the [Windows 7 qualification](../../../drivers/graphics/vbe/qualification.md)
+image **after** the trust and PnP reboots and **before** the automatic
+mode test. Only use a disposable guest. Compared with a script-only seed,
+the Driver Store and registry changes need more space. Build an external
+RAM seed from the original sealed image and the powered-off lab image.
+
+~~~sh
+python3.12 -B firmware/nvme/bench_seed.py --base "$BASE" --bench "$LAB/install.raw" \
+    --seal "$BINDING/seal.bin" --out "$LAB/g7_bench.h" --chunks "$LAB/chunks"
+~~~
+
+Follow the desktop trial build above. Copy this header to the Aura Windows
+directory in place of the console exercise seed. Apply the extra
+`firmware/nvme/aura-ram-seed.patch` after the AGX patch. It requires the
+G15C RAM trial profile. The file names are fixed and the loader uses the
+same ESP and directory as the paired `Glass7/mu.fd`. Check free space and
+copy only the generated G7Snn.BIN files alongside it, refusing collisions.
+Remove the verified files after the trial. They contain private guest data.
+
+The loader stages up to 128 MiB in 8 MiB pieces before closing the ESP.
+Each index selects a whole 64 KiB guest line. The monitor verifies the
+seal, strictly increasing indices and the SHA-256 of the concatenated data
+before allowing guest I/O. At least half the 256 MiB trial RAM remains
+for writes. The NVMe fence still excludes the installed overlay. The
+ordinary inline seed and installed builds require no additional files.
+
+Use a 370-second limit. Capture the dedicated CDC stream at 115200 in raw
+mode without sending commands. The guest automatically changes mode,
+runs GDI checks and restarts. After the return to Arch compare the saved
+overlay maps and every live block with the preboot copy. Extract the
+fresh receipt as in the desktop trial. Keep the receipt, serial file and
+paired firmware hashes together for this boot.
+
+~~~sh
+python3.12 -B firmware/agx/present/verify_xddm.py "$LAB/receipt" \
+    --previous "$LAB/preboot" --console "$LAB/guest.bin" > "$LAB/xddm.json"
+~~~
+
+The verifier matches the order of Windows mode changes and restorations
+against complete GPU mode transitions and their output rectangles.
+The two logs do not carry a shared nonce. Preserve capture provenance.
+The AGX checks sample private output before CPU scanout. They cannot
+confirm physical panel pixels or attribute a timing improvement to the GPU.

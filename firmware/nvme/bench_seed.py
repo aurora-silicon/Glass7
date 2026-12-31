@@ -16,7 +16,7 @@ def array(name, data):
     return "static const u8 " + name + "[] = {\n" + ",\n".join(rows) + "\n};\n"
 
 
-def generate(base, bench, seal_file, output):
+def generate(base, bench, seal_file, output, chunks=None):
     for path, size in ((base, IMAGE), (bench, IMAGE), (seal_file, SECTOR)):
         require(not path.is_symlink() and path.is_file() and path.stat().st_size == size,
                 "expected regular inputs with exact sizes")
@@ -26,6 +26,9 @@ def generate(base, bench, seal_file, output):
     seal = seal_file.read_bytes()
     require(struct.unpack_from("<8sII", seal) == (b"G7NVME01", SECTOR, 256) and
             struct.unpack_from("<Q", seal, 24)[0] == IMAGE, "invalid seal")
+    if chunks is not None:
+        require(not chunks.exists() and not chunks.resolve().is_relative_to(
+            Path(__file__).resolve().parents[2]), "choose a fresh private seed directory")
     original, seeded, changed = sha256(), sha256(), sha256()
     data, indices = bytearray(), []
     with base.open("rb") as a, bench.open("rb") as b:
@@ -38,6 +41,11 @@ def generate(base, bench, seal_file, output):
                 continue
             require(offset > 0, "changed boot line")
             changed.update(new)
+            if chunks is not None:
+                require(len(indices) < 2048, "leave at least 128 MiB for RAM writes")
+                indices.append(offset // LINE)
+                data.extend(new)
+                continue
             for i in range(0, LINE, UNIT):
                 if old[i:i+UNIT] != new[i:i+UNIT]:
                     indices.append((offset + i) // UNIT)
@@ -48,6 +56,20 @@ def generate(base, bench, seal_file, output):
     with output.open("x") as dst:
         dst.write(array("g7_seed_seal", sha256(seal).digest()))
         dst.write(array("g7_seed_hash", changed.digest()))
+        if chunks is not None:
+            # Read only the paired disposable image. Never export the user's overlay.
+            chunks.mkdir(mode=0o700)
+            stride = 8 << 20
+            for i in range(0, len(data), stride):
+                with (chunks / f"G7S{i // stride:02d}.BIN").open("xb") as chunk:
+                    chunk.write(data[i:i+stride])
+            dst.write("#define G7_CHUNK_SEED\n")
+            dst.write("static const u32 g7_line[] = {\n")
+            for i in range(0, len(indices), 16):
+                dst.write(",".join(map(str, indices[i:i+16])) + ",\n")
+            dst.write("};\n")
+            print(f"lines={len(indices)} image_sha256={seeded.hexdigest()}")
+            return
         dst.write("static const u32 g7_sector[] = {" + ",".join(map(str, indices)) + "};\n")
         dst.write(array("g7_seed", data))
     print(f"sectors={len(indices)} image_sha256={seeded.hexdigest()}")
@@ -57,5 +79,6 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     for key in ("base", "bench", "seal", "out"):
         p.add_argument("--" + key, type=Path, required=True)
+    p.add_argument("--chunks", type=Path, help="external RAM seed for a preinstalled lab driver")
     args = p.parse_args()
-    generate(args.base, args.bench, args.seal, args.out)
+    generate(args.base, args.bench, args.seal, args.out, args.chunks)

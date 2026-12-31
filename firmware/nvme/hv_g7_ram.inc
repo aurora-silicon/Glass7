@@ -13,6 +13,67 @@ static u8 *g7_tmp;
 static u16 g7_tmp_map[G7_SIZE / G7_LINE];
 static u32 g7_used;
 static u64 g7_committed, g7_hits;
+#ifdef G7_CHUNK_SEED
+/* Only pre-stage the private lab image while the ESP loader is still
+ * available. Never extend the trial's NVMe fence into the COW area. */
+_Static_assert(ARRAY_SIZE(g7_line) > 0 && ARRAY_SIZE(g7_line) <= G7_RAM_SLOTS / 2 &&
+               sizeof(g7_seed_seal) == 32 && sizeof(g7_seed_hash) == 32 &&
+               G7_TRACE + 31 < G7_END, "bad external RAM seed");
+extern int rust_load_image(const char *, void **, size_t *, bool *, char *, size_t);
+extern void rust_free_image(void *, size_t);
+static bool g7_seed_ready;
+
+bool hv_g7_stage_seed(const char *spec)
+{
+    const char *sep = strchr(spec, ';');
+    if (g7_tmp || !sep || sep - spec != 36 || strcmp(sep, ";Glass7/mu.fd") ||
+        memcmp(g7_seed_seal, g7_seal, 32))
+        return false;
+    g7_tmp = heapblock_alloc_aligned(G7_RAM_SLOTS * G7_LINE, SZ_16K);
+    if (!g7_tmp)
+        return false;
+
+    size_t total = ARRAY_SIZE(g7_line) * G7_LINE;
+    for (size_t done = 0, i = 0; done < total; ++i) {
+        char path[64];
+        void *image = NULL;
+        size_t bytes = 0;
+        size_t want = total - done;
+        if (want > (8U << 20))
+            want = 8U << 20;
+        int len = snprintf(path, sizeof(path), "%.36s;Glass7/G7S%02u.BIN", spec, (u32)i);
+        if (len <= 0 || (size_t)len >= sizeof(path) ||
+            rust_load_image(path, &image, &bytes, NULL, NULL, 0) || !image)
+            return false;
+        if (bytes == want)
+            memcpy(g7_tmp + done, image, bytes);
+        rust_free_image(image, bytes);
+        if (bytes != want)
+            return false;
+        done += bytes;
+    }
+    g7_seed_ready = true;
+    return true;
+}
+
+static bool g7_reserve_ram(void)
+{
+    return g7_seed_ready && g7_tmp;
+}
+
+static bool g7_seed_lines(void)
+{
+    if (!g7_reserve_ram() || g7_used)
+        return false;
+    for (size_t i = 0; i < ARRAY_SIZE(g7_line); i++) {
+        u32 line = g7_line[i];
+        if (!line || line >= ARRAY_SIZE(g7_tmp_map) || (i && g7_line[i - 1] >= line))
+            return false;
+        g7_tmp_map[line] = ++g7_used;
+    }
+    return true;
+}
+#else
 _Static_assert(sizeof(g7_seed) == ARRAY_SIZE(g7_sector) * G7_UNIT &&
                ARRAY_SIZE(g7_sector) <= 512 && ARRAY_SIZE(g7_sector) > 0 &&
                sizeof(g7_seed_seal) == 32 && sizeof(g7_seed_hash) == 32 &&
@@ -26,7 +87,7 @@ static bool g7_reserve_ram(void)
     return g7_tmp != NULL;
 }
 
-static bool g7_recover(void)
+static bool g7_seed_lines(void)
 {
     if (!g7_tmp || g7_used)
         return false;
@@ -42,6 +103,14 @@ static bool g7_recover(void)
         }
         memcpy(g7_tmp + (g7_used - 1) * G7_LINE + pos % G7_LINE, g7_seed + i * G7_UNIT, G7_UNIT);
     }
+    return true;
+}
+#endif
+
+static bool g7_recover(void)
+{
+    if (!g7_seed_lines())
+        return false;
     u8 hash[32];
     aura_sha256(g7_tmp, g7_used * G7_LINE, hash);
     return !memcmp(hash, g7_seed_hash, sizeof(hash));
