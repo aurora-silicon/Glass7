@@ -1,0 +1,68 @@
+"""Build the opt-in Metal + serial bench on an Apple Silicon development Mac."""
+import argparse
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
+FW = ROOT / "firmware"
+GPU = FW / "agx/present"
+sys.path.insert(0, str(FW))
+from prepare import CSM, compose
+
+
+def build(source, out):
+    if out.is_relative_to(ROOT) or out.is_relative_to(source):
+        raise ValueError("choose a new private directory outside the repositories")
+    out.mkdir(mode=0o700)
+    compose(source, out / "overlay", smp_jit=True, cpus=16)
+    host = out / "host"
+    shutil.copytree(source / CSM, host)
+    shutil.copytree(out / "overlay", host, dirs_exist_ok=True)
+    shutil.copyfile(GPU / "g7_present.metal", out / "g7_present.metal")
+    main = host / "tests/AuroraCsmHostMain.c"
+    code = main.read_text()
+    start = code.index("static void HostPresentFb(")
+    end = code.index("static CSM_U16 HostAsciiToPs2", start)
+    code = code[:start] + """#include "host.inc"
+static void HostPresentFb(void *Ctx, const CSM_U32 *Pixels, CSM_U32 W, CSM_U32 H, CSM_U32 Pitch) {
+  ((HOST_CTX *)Ctx)->PresentCount++;
+  g7_metal_frame(Pixels, W, H, Pitch);
+}
+
+""" + code[end:]
+    code = code[:code.index("static void HostSerialOut(")] + code[code.index(
+        "static CSM_U64 HostGetTicksNs(void *Ctx) {"):]
+    for old, new in [
+        ("Ops.SerialOut = HostSerialOut;", "Ops.SerialOut = UefiSerialOut;"),
+        ("Ops.SerialIn = HostSerialIn;", "Ops.SerialIn = UefiSerialIn;"),
+        ("CSM_U32 MaxEvents) {", "CSM_U32 MaxEvents) {\n  G7PumpConsole();"),
+        ("if (H.SerialLog) fclose(H.SerialLog);", "g7_metal_report();"),
+        # The disposable launcher requests a restart after a clean COM1 close.
+        ("Reason == CSM_EXIT_SHUTDOWN || Reason == CSM_EXIT_MAX_STEPS || Reason == CSM_EXIT_USER_ESC",
+         "Reason == CSM_EXIT_REBOOT"),
+        ("if (HddPath) {", "if (!HddCow || !HddPath || SerialPath || FbPath) return 2;\n  if (HddPath) {"),
+    ]:
+        if code.count(old) != 1:
+            raise ValueError(f"unmatched host adapter: {old}")
+        code = code.replace(old, new)
+    main.write_text(code)
+    subprocess.run(["clang", "-O3", "-fobjc-arc", "-Wall", "-Wextra", "-Werror",
+                    "-I", GPU, "-c", HERE / "metal.m", "-o", out / "metal.o"], check=True)
+    parts = "Core Mmu HwMmu Cpu SseFpu JitA64 Devices NetPxe AudioUsb Storage Acpi Bios Uefi"
+    subprocess.run(["clang", "-O3", "-DAURORA_CSM_HOST", "-I.", "-I", HERE, "-I", FW / "nvme",
+                    *(f"AuroraCsm{unit}.c" for unit in parts.split()), main, out / "metal.o",
+                    "-framework", "Metal", "-framework", "Foundation", "-o", out / "bench"],
+                   cwd=host, check=True)
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--source", type=Path, required=True)
+    parser.add_argument("--out", type=Path, required=True)
+    args = parser.parse_args()
+    build(args.source.resolve(), args.out.resolve())

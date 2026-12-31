@@ -118,8 +118,8 @@ unchanged.
 
 ## Measure CPU states and scheduling pauses
 
-This optional diagnostic has been cross-built. The Explorer runs above
-predate it. A new hardware receipt is required to verify runtime states.
+The optional diagnostic measures the running guest. A boot command
+readback by itself cannot prove that the cluster stayed at that state.
 
 Use a disposable test image. Add `--trial-timing` to both the preparation
 and pairing commands above, and `--trial-capture` to pairing. After copying
@@ -163,8 +163,99 @@ of at least 1 ms uses that interval. The maximum pause and maximum
 overrun cover the session through the last report. Disk time excludes nested power
 polls. A late grant spans at least two 500 µs scheduler windows and can
 include a cooling pause. The remaining time includes guest idle time,
-interrupts and translation. Leave both trial options and this extra
-patch out of regular builds.
+interrupts and translation. Regular builds omit the DVFS patch and
+`--trial-capture`. The status profile below reuses the timing counters.
+
+## USB diagnostics and cooling on J516c
+
+Use a fresh private build of both halves for each profile. The rear left
+USB-C controller is reserved for Aura and hidden from Mu. Connect its
+secondary CDC port to a trusted host. No Ethernet or USB proxy is needed.
+Keep the existing power and cooling patches. After copying the includes
+in the standalone recipe, apply the additional Aura patches in table order
+before compiling. Give the same feature flags to prepare.py and pair.py.
+Only pair.py takes `--trial-capture`.
+
+| Profile | Shared flags | Extra Aura patches in order |
+| --- | --- | --- |
+| Disposable COM1 | `--trial-timing --trial-console` | `aura-j516c-dvfs.patch`, `aura-console.patch` |
+| Adaptive COM1 | previous flags plus `--fine-timer --adaptive-cooling` | `aura-thermal-trial.patch`, `aura-j516c-dvfs.patch`, `aura-console.patch` |
+| Installed status | `--trial-timing --live-status` | `aura-thermal-trial.patch`, `aura-live-status.patch` |
+
+The installed monitor uses the original waits by default. The combined
+experimental profile [lost the console during a repeat launch](../../docs/hardware.md#j516c-console-and-timing-probes-on-31-december-2026).
+Keep those experiments on disposable boots. Use
+`--fine-timer --adaptive-cooling` together to opt into the experimental
+cooling policy. Keep the two Aura patches in the same order in either case.
+
+Add `--fast-display` to both commands to use NEON for native framebuffer
+updates. This retains the CPU display path. For GPU development see the
+[separate presentation experiment](../agx/present/README.md).
+
+### Disposable COM1
+
+Prepare the [console image](../../tools/console/README.md). Pair with
+`--trial-capture` and use a bounded boot. Generate the private RAM seed
+from two read-only files and the seal that was read back after provisioning.
+Keep the header with the private firmware. It contains Windows disk sectors.
+
+~~~sh
+python3.12 -B firmware/nvme/bench_seed.py --base "$IMAGE" --bench "$BENCH" \
+  --seal "$LAB/seal.bin" --out "$AURA/src/hv/windows/g7_bench.h"
+~~~
+
+The monitor overlays the immutable base with the seed and up to 4096 RAM
+lines. It cannot use either persistent map bank. The only NVMe writes on
+this path are the private trial receipt. Look for `G7RAM1` in that record.
+Verify its final flag, the power close, all 15 parked APs and the pre/post
+hashes of the base, maps and live blocks. Keep the receipt private.
+
+~~~sh
+python3.12 -B tools/console/g7console.py --device "$CDC" ping status
+# Wait for shell=1 and folder=0 before timing a launch.
+python3.12 -B tools/console/g7console.py --device "$CDC" load folder status
+python3.12 -B tools/console/g7console.py --device "$CDC" done
+~~~
+
+A busy reply means no launch was attempted. Check the desktop again.
+After a timeout, inspect status before deciding whether to retry. A missing
+reply alone cannot tell whether Explorer was launched.
+
+### Installed status
+
+Omit the seed, trial deadline and receipt capture. This profile keeps the
+normal persistent disk and sends numeric samples only. A disconnected
+reader does not need to acknowledge a sample. No COM1 requests, text from
+the guest, keystrokes, shell access or raw screen contents cross this link.
+The counters show instruction progress and the last presented dimensions.
+They cannot establish that Explorer is responsive.
+
+~~~sh
+python3.12 -B tools/console/g7console.py --device "$CDC" --monitor 30
+~~~
+
+`hot` and `pack` are tenths of a degree Celsius and fan speeds are RPM.
+`cores=1` means all 16 core readings were valid. It is a quality flag.
+The host estimates millions of guest instructions per second from the
+interval between replies. A slow reader can distort that estimate.
+
+### Thermal policy
+
+The T6031 sensor list includes Aurora Linux's CPU and die probes alongside
+the existing power and graphics probes. See
+[the board description](https://github.com/aurora-silicon/linux/blob/main/arch/arm64/boot/dts/apple/t6031-aurora.dtsi)
+and [fan control](https://github.com/aurora-silicon/linux/blob/main/drivers/hwmon/macsmc-hwmon.c).
+The J516c restore device trees in builds 25G76 and 26A428 contain a 12 ms
+CLPC thermal interval. Glass7 polls the SMC every 1.05 seconds. The firmware
+and Linux temperature limits cannot be copied directly into this loop.
+
+The adaptive profile removes the fixed 2 ms floor after two good samples
+below 72 °C with all core readings, AC, at least 20% battery, a pack below
+38 °C, confirmed boost and both fans at or above 4500 RPM. It withdraws
+the grant at 75 °C or on loss of eligibility. Stale data restores the
+floor. The hotter delay tiers, emergency exits and AP budgets still apply.
+Check `G7THERM` transitions, the timer period on entry and exit and the
+count of short waits before interpreting results.
 
 ## Check two real boots
 

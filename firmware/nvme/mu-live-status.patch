@@ -1,0 +1,13 @@
+--- a/AuroraCsmUefiHost.c
++++ b/AuroraCsmUefiHost.c
+@@ -2500,6 +2500,10 @@
+   ZeroMem (&Args, sizeof (Args));
+   Args.Arg0 = AURORA_CSM_CTL_MAGIC;
+   Args.Arg1 = AURORA_CSM_CTL_OP_POWER;
++  // Paired, transmit-only monitor. Only counters and dimensions cross EL2.
++  Args.Arg2 = CsmTotalInsnCount (H->Machine);
++  Args.Arg3 = H->LastPresentW | ((UINT64)H->LastPresentH << 32);
++  Args.Arg4 = G7PauseNs / 1000ULL;
+   ArmCallHvc (&Args);
+   H->PowerLastNs = G7PowerNowNs (H);
+   if ((Args.Arg0 != AURORA_CSM_CTL_ACK) || ((Args.Arg1 & 0xFC00) != 0)) {

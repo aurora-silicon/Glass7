@@ -1,0 +1,98 @@
+--- a/src/hv/windows/hv_xfer.h
++++ b/src/hv/windows/hv_xfer.h
+@@ -119,6 +119,9 @@
+ bool hv_g7_match(const void *image, size_t bytes);
+ bool hv_g7_prepare(void);
+ void hv_g7_dvfs_sample(void);
++bool hv_g7_console_reserve(u8 *copy, size_t size);
++bool hv_g7_console_start(void);
++void hv_g7_console_poll(u64 *args);
+ bool hv_g7_shutdown(const char *ring, u32 total);
+ u64 hv_xfer_doorbell_base(void);
+ 
+--- a/src/hv/windows/hv_exc_sysreg.c
++++ b/src/hv/windows/hv_exc_sysreg.c
+@@ -1069,6 +1069,11 @@
+             ctx->regs[0] = HV_CSM_CTL_ACK;
+             return true;
+         }
++        if (ctx->regs[1] == 0x47374331 && hv_csm_power_prepared()) { /* G7C1 */
++            hv_g7_console_poll(&ctx->regs[1]);
++            ctx->regs[0] = HV_CSM_CTL_ACK;
++            return true;
++        }
+         if (ctx->regs[1] == HV_CSM_CTL_OP_POWER && hv_csm_power_prepared()) {
+             hv_csm_power_read(&ctx->regs[1]);
+             hv_g7_dvfs_sample();
+--- a/src/hv/windows/hv.c
++++ b/src/hv/windows/hv.c
+@@ -2737,6 +2737,8 @@
+ 
+     memset(guest_adt, 0, adt_cap);
+     memcpy(guest_adt, adt, cur_boot_args.devtree_size);
++    if (!hv_g7_console_reserve(guest_adt, guest_adt_size))
++        return -1;
+     if (chip_id == T8142 || chip_id == T6050 || chip_id == T6051 || chip_id == T8152) {
+         struct windows_gpu_fw gpu_fw;
+         if (hv_windows_gpu_fw_measure(&gpu_fw)) {
+--- a/src/hv/windows/hv_g7_local.inc
++++ b/src/hv/windows/hv_g7_local.inc
+@@ -2,7 +2,7 @@
+  * Private, paired, no-proxy build only. The local transfer channel serves
+  * the machine's own trackpad blob and a single copy-on-write disk.
+  */
+-#include "hv_g7_cow.inc"
++#include "hv_g7_ram.inc"
+ #include "g7_payload.h"
+ 
+ #if defined(G7_TRIAL_CONSOLE) && !defined(G7_RAM_ONLY)
+@@ -13,6 +13,7 @@
+ static u32 g7_initial;
+ 
+ #include "hv_exit_record.h"
++#include "hv_g7_console.inc"
+ 
+ #ifndef G7_TRIAL_CAPTURE
+ #error "DVFS sampling requires a bounded trial receipt"
+@@ -66,7 +67,7 @@
+     if (!hv_csm_power_available() || bytes != G7_MU_BYTES)
+         return false;
+     aura_sha256(image, bytes, digest);
+-    return !memcmp(digest, g7_mu_sha, sizeof(digest));
++    return !memcmp(digest, g7_mu_sha, sizeof(digest)) && g7_reserve_ram();
+ }
+ 
+ bool hv_g7_prepare(void)
+@@ -84,8 +85,10 @@
+         !g7_verify(G7_BACKUP, 5, g7_backup) || !g7_verify(G7_START, 1, g7_seal) ||
+         !g7_verify(G7_FIRST, 16, g7_boot))
+         return false;
+-    nvme_set_fence(1, G7_FIRST, G7_END);
++    nvme_set_fence(1, G7_FIRST, G7_TRACE + 31);
+     if (!nvme_fence_active() || !g7_recover())
++        return false;
++    if (!hv_g7_console_start())
+         return false;
+     g7_initial = g7_used;
+     g7_ready = true;
+@@ -111,7 +114,7 @@
+         return false;
+     memset(g7_scratch, 0, 4096);
+     int length = snprintf((char *)g7_scratch, 512,
+-             "G7BOOT1 final=%u failed=%u opened=%u mtp=%u reads=%lu writes=%lu hits=%lu "
++             "G7RAM1 final=%u failed=%u opened=%u mtp=%u reads=%lu writes=%lu hits=%lu "
+              "before=%u after=%u serial=%u read_us=%lu write_us=%lu max_read_us=%lu max_write_us=%lu "
+              "dvfs1=%u dropped=%u\n",
+              (unsigned)final, (unsigned)g7_failed, (unsigned)g7_opened, (unsigned)g7_served,
+@@ -138,7 +141,10 @@
+     UNUSED(total);
+ #endif
+     g7_ready = false;
+-    return nvme_shutdown();
++    bool disk_ok = nvme_shutdown();
++    bool usb_ok = !g7_console || usb_dwc3_shutdown(g7_console);
++    g7_console = NULL;
++    return disk_ok && usb_ok;
+ }
+ 
+ static void g7_request(struct xfer_dev *dev, u32 cmd)

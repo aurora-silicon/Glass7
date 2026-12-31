@@ -1,0 +1,40 @@
+--- a/AuroraCsmUefiHost.c
++++ b/AuroraCsmUefiHost.c
+@@ -2620,6 +2620,8 @@
+   return Count;
+ }
+ 
++#include "Glass7Console.inc"
++
+ // Aura delivers Mu's firmware timer only with Mu's vector table active.
+ // Both TerminalDxe and the cooling delay depend on that timer. Only the
+ // BSP polls input, outside translated code. Leave TTBR0/TTBR1 untouched.
+@@ -2633,26 +2635,11 @@
+   UINT64 SavedVbar;
+   __asm__ volatile ("mrs %0, vbar_el1\n\tmsr vbar_el1, %1\n\tisb"
+                     : "=&r" (SavedVbar) : "r" (M->HwMmuOrigVbarEl1) : "memory");
+-  // A read-only HVC lets Aura reflect an already pending timer on return.
+-  (VOID)QueryAuraCsmCaps (NULL, NULL, NULL);
++  // The console HVC lets Aura reflect an already pending timer on return.
++  G7PumpConsole ();
+   CSM_U32 Count = G7PollFirmwareInput (Ctx, Events, MaxEvents);
+   __asm__ volatile ("msr vbar_el1, %0\n\tisb" : : "r" (SavedVbar) : "memory");
+   return Count;
+-}
+-
+-STATIC void UefiSerialOut (void *Ctx, CSM_U8 Byte) {
+-  (void)Ctx;
+-  if (CsmGetVcpuId () != 0u) {
+-    return;
+-  }
+-  if (Byte == '\r' || Byte == '\n' || (Byte >= 0x20 && Byte <= 0x7E)) {
+-    DEBUG ((DEBUG_ERROR, "%c", (char)Byte));
+-  }
+-}
+-
+-STATIC CSM_BOOL UefiSerialIn (void *Ctx, CSM_U8 *OutByte) {
+-  (void)Ctx; (void)OutByte;
+-  return CSM_FALSE;
+ }
+ 
+ STATIC CSM_U64 UefiGetTicksNs (void *Ctx) {

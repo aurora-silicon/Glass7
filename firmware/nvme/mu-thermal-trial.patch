@@ -1,0 +1,62 @@
+--- a/AuroraCsmUefiHost.c
++++ b/AuroraCsmUefiHost.c
+@@ -193,6 +193,8 @@
+   UINT64                             PowerLastNs;
+   UINT32                             PowerSequence;
+   UINT64                             PowerDelay;
++  UINT32                             CoolSamples;
++  UINT32                             CoolTransitions;
+   EFI_EVENT                          PowerTimer;
+   BOOLEAN                            PowerTimerReady;
+   UINT64                             PowerTimerArmedNs;
+@@ -2379,6 +2381,11 @@
+     return;
+   }
+ 
++  // Never extend a zero-delay grant beyond a fresh sample or SMC release.
++  if (!H->PowerDelay && H->CoolSamples &&
++      (H->PowerReleased || G7PowerNowNs (H) - H->PowerLastNs >= G7PowerIntervalNs (H))) {
++    H->PowerDelay = 20000ULL;
++  }
+   // Delay the next slice of guest work while hot. Use a firmware timer that
+   // has already fired successfully on this boot. Never spin in the guest.
+   if ((H->PowerDelay != 0ULL) && (H->PowerTimer != NULL) && GetInterruptState ()) {
+@@ -2530,7 +2537,23 @@
+     }
+   }
+ 
+-  H->PowerDelay = MAX (H->PowerDelay, 20000ULL);
++  // Remove only the unconditional 2 ms floor. Keep the full hot curve,
++  // startup/fault floors, AP budget, spin-up checks and emergency stop.
++  // Require two consecutive full-boost samples below 72 C to enter.
++  // Disarm at 75 C or on the first missing field. No credit on rollback.
++  BOOLEAN WasCool = H->CoolSamples == 2u;
++  BOOLEAN Cool = Valid == 0x3FFu && HotValid && (Args.Arg1 & BIT48) &&
++                 (UINT8)(Args.Arg1 >> 16) >= 20u && (UINT8)(Args.Arg1 >> 24) == 1u &&
++                 (UINT8)(Args.Arg1 >> 40) == 2u && (UINT16)(Args.Arg2 >> 16) < 380u &&
++                 Rpm0 >= 4500u && Rpm1 >= 4500u && Hot < (WasCool ? 750u : 720u);
++  H->CoolSamples = Cool ? MIN (2u, H->CoolSamples + 1u) : 0u;
++  if (H->CoolSamples != 2u) {
++    H->PowerDelay = MAX (H->PowerDelay, 20000ULL);
++  }
++  if (WasCool != (H->CoolSamples == 2u)) {
++    DEBUG ((DEBUG_ERROR, "[G7THERM] grant=%u hot=%u transitions=%u\r\n",
++            H->CoolSamples == 2u, Hot, ++H->CoolTransitions));
++  }
+   // Fan status and temperature must both be valid to admit extra work.
+   // Preserve the independent whole-machine cooling delay above.
+   H->Machine->GxpBudget = (!HotValid || Hot >= 850u ||
+--- a/Glass7Disk.inc
++++ b/Glass7Disk.inc
+@@ -29,8 +29,9 @@
+ STATIC UINT64
+ G7PowerIntervalNs (CONST UEFI_CSM_HOST_CTX *H)
+ {
+-  return H->PowerRepublish || H->PowerLastFanPolicy == 0u ?
+-         1050000000ULL : 2000000000ULL;
++  (VOID)H;
++  // Above Aura's 1 s SMC rate limit, also with the fans confirmed.
++  return 1050000000ULL;
+ }
+ 
+ STATIC VOID PollLegacyPower (UEFI_CSM_HOST_CTX *H, UINT64 NowNs);

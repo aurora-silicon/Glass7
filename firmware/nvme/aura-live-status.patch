@@ -1,0 +1,90 @@
+--- a/src/hv/windows/hv_xfer.h
++++ b/src/hv/windows/hv_xfer.h
+@@ -118,6 +118,9 @@
+ 
+ bool hv_g7_match(const void *image, size_t bytes);
+ bool hv_g7_prepare(void);
++bool hv_g7_console_reserve(u8 *copy, size_t size);
++void hv_g7_monitor_poll(void);
++void hv_g7_monitor_sample(u64 instructions, u64 mode, u64 pause_us, const u64 *power);
+ bool hv_g7_shutdown(const char *ring, u32 total);
+ u64 hv_xfer_doorbell_base(void);
+ 
+--- a/src/hv/windows/hv.c
++++ b/src/hv/windows/hv.c
+@@ -2737,6 +2737,8 @@
+ 
+     memset(guest_adt, 0, adt_cap);
+     memcpy(guest_adt, adt, cur_boot_args.devtree_size);
++    if (!hv_g7_console_reserve(guest_adt, guest_adt_size))
++        return -1;
+     if (chip_id == T8142 || chip_id == T6050 || chip_id == T6051 || chip_id == T8152) {
+         struct windows_gpu_fw gpu_fw;
+         if (hv_windows_gpu_fw_measure(&gpu_fw)) {
+--- a/src/hv/windows/hv_exc_sysreg.c
++++ b/src/hv/windows/hv_exc_sysreg.c
+@@ -1039,6 +1039,7 @@
+     }
+     if (ctx->regs[0] == HV_CSM_CTL_MAGIC) {
+         if (ctx->regs[1] == HV_CSM_CTL_OP_QUERY) {
++            hv_g7_monitor_poll();
+             u64 cpus = 1, xfer_base = 0;
+             u64 caps = hv_csm_query_caps(&cpus, &xfer_base);
+             ctx->regs[0] = HV_CSM_CTL_ACK;
+@@ -1070,7 +1071,9 @@
+             return true;
+         }
+         if (ctx->regs[1] == HV_CSM_CTL_OP_POWER && hv_csm_power_prepared()) {
++            u64 instructions = ctx->regs[2], mode = ctx->regs[3], pause_us = ctx->regs[4];
+             hv_csm_power_read(&ctx->regs[1]);
++            hv_g7_monitor_sample(instructions, mode, pause_us, &ctx->regs[1]);
+             ctx->regs[0] = HV_CSM_CTL_ACK;
+             return true;
+         }
+--- a/src/hv/windows/hv_g7_local.inc
++++ b/src/hv/windows/hv_g7_local.inc
+@@ -11,6 +11,11 @@
+ 
+ static bool g7_trackpad, g7_served;
+ static u32 g7_initial;
++
++#ifndef G7_LIVE_STATUS
++#error "pair with the installed desktop status profile"
++#endif
++#include "hv_g7_console.inc"
+ 
+ bool hv_g7_match(const void *image, size_t bytes)
+ {
+@@ -37,6 +42,9 @@
+     nvme_set_fence(1, G7_FIRST, G7_END);
+     if (!nvme_fence_active() || !g7_recover())
+         return false;
++    /* The guest is independent of the cable. A failed gadget is optional. */
++    if (!hv_g7_console_start())
++        printf("G7MON: USB status unavailable\n");
+     g7_initial = g7_used;
+     g7_ready = true;
+     xfer_device->features |= BIT(30);
+@@ -82,7 +90,10 @@
+     UNUSED(total);
+ #endif
+     g7_ready = false;
+-    return nvme_shutdown();
++    bool disk_ok = nvme_shutdown();
++    bool usb_ok = !g7_console || usb_dwc3_shutdown(g7_console);
++    g7_console = NULL;
++    return disk_ok && usb_ok;
+ }
+ 
+ static void g7_request(struct xfer_dev *dev, u32 cmd)
+--- a/src/hv/windows/hv_csm_smc.c
++++ b/src/hv/windows/hv_csm_smc.c
+@@ -527,7 +527,7 @@
+             hottest = v;
+     }
+     /* Private rail, outside the published 32-byte BIOS telemetry block. */
+-    if (cores == 16 && hv_windows_trial_running())
++    if (cores == 16 && hv_standalone_mu_active())
+         flags |= BIT(48);
+     if (hottest) {
+         flags |= BIT(4);

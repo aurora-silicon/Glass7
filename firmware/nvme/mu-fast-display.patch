@@ -1,0 +1,1246 @@
+--- a/AuroraCsmUefiHost.c
++++ b/AuroraCsmUefiHost.c
+@@ -165,6 +165,12 @@
+   UINT32                             RowScratch[8192];
+   UINT32                             SrcPackScratch[4096];
+   UINT16                             ScaleXEnd[4096];
++  UINT16                             ScaleDstToSrc[8192];
++  UINT16                             ScaleGrpByteOff[2048];
++  UINT8                              ScaleGrpTbl[2048][16];
++  UINT32                             LastPresentDstW;
++  UINT32                             LastPresentDstH;
++  BOOLEAN                            ScaleTblValid;
+   UINT32                             *LastFrame;
+   UINT32                             LastFramePixels;
+   BOOLEAN                            LastFrameValid;
+@@ -1550,110 +1556,883 @@
+   }
+   return 0xFF000000u | (Xrgb & 0x00FFFFFFu);
+ }
++
++#define CSM_DIRTY_GAP_SPLIT_PX  64u
+ 
+ #if defined(__aarch64__) || defined(_M_ARM64)
+-// NEON-accelerated 32-bit XRGB8888 -> 30-bit Apple Display packed row converter (2x horiz scale)
+-STATIC VOID
+-PackRow30BitScale2Neon (
+-  IN  CONST CSM_U32  *Src,
+-  OUT UINT32         *Dst,
+-  IN  UINT32         SrcPixels
++// Non-overlapping helper for 4-byte-aligned short copies (< 64 bytes).
++STATIC inline VOID
++CopyShort4Aligned (
++  OUT UINT8        *D,
++  IN  CONST UINT8  *S,
++  IN  UINTN        Bytes
+   )
+ {
+-  UINT32  N4 = SrcPixels & ~3u;
+-  if (N4 > 0u) {
+-    CONST CSM_U32  *S = Src;
+-    UINT32         *D = Dst;
+-    UINT32         Rem = N4;
+-    UINT32         MaskR = 0x00FF0000u;
+-    UINT32         MaskG = 0x0000FF00u;
+-    UINT32         MaskB = 0x000000FFu;
+-    UINT32         Alpha = 0xC0000000u;
++  if ((Bytes & 32u) != 0u) {
+     __asm__ volatile (
+-      "dup v28.4s, %w[mr]\n\t"
+-      "dup v29.4s, %w[mg]\n\t"
+-      "dup v30.4s, %w[mb]\n\t"
+-      "dup v31.4s, %w[ma]\n\t"
+-      "1:\n\t"
+-      "ld1 {v0.4s}, [%[s]], #16\n\t"
+-      "and v1.16b, v0.16b, v28.16b\n\t"
+-      "shl v1.4s, v1.4s, #6\n\t"
+-      "and v2.16b, v0.16b, v29.16b\n\t"
+-      "shl v2.4s, v2.4s, #4\n\t"
+-      "and v3.16b, v0.16b, v30.16b\n\t"
+-      "shl v3.4s, v3.4s, #2\n\t"
+-      "orr v1.16b, v1.16b, v2.16b\n\t"
+-      "orr v3.16b, v3.16b, v31.16b\n\t"
+-      "orr v0.16b, v1.16b, v3.16b\n\t"
+-      "zip1 v4.4s, v0.4s, v0.4s\n\t"
+-      "zip2 v5.4s, v0.4s, v0.4s\n\t"
+-      "st1 {v4.4s, v5.4s}, [%[d]], #32\n\t"
+-      "subs %w[rem], %w[rem], #4\n\t"
++      "ldp q0, q1, [%[s]], #32\n\t"
++      "stp q0, q1, [%[d]], #32\n\t"
++      : [s] "+&r"(S), [d] "+&r"(D)
++      :
++      : "v0", "v1", "memory"
++    );
++  }
++  if ((Bytes & 16u) != 0u) {
++    __asm__ volatile (
++      "ldr q0, [%[s]], #16\n\t"
++      "str q0, [%[d]], #16\n\t"
++      : [s] "+&r"(S), [d] "+&r"(D)
++      :
++      : "v0", "memory"
++    );
++  }
++  if ((Bytes & 8u) != 0u) {
++    UINT64  V;
++    __asm__ volatile (
++      "ldr %[v], [%[s]], #8\n\t"
++      "str %[v], [%[d]], #8\n\t"
++      : [s] "+&r"(S), [d] "+&r"(D), [v] "=&r"(V)
++      :
++      : "memory"
++    );
++  }
++  if ((Bytes & 4u) != 0u) {
++    *(UINT32 *)D = *(CONST UINT32 *)S;
++  }
++}
++
++// 128-byte-aligned 128-byte/iter non-temporal NEON burst copy for Normal-NC framebuffer scanlines.
++// Non-overlapping head/tail avoids stp/stnp cache-line conflicts on unaligned OffX (e.g. OffX=239).
++STATIC VOID
++CopyRowToFbNeon (
++  OUT UINT32        *Dst,
++  IN  CONST UINT32  *Src,
++  IN  UINT32        Pixels
++  )
++{
++  UINTN  Bytes = (UINTN)Pixels * sizeof (UINT32);
++  if (Bytes == 0u) {
++    return;
++  }
++  CONST UINT8  *S = (CONST UINT8 *)Src;
++  UINT8        *D = (UINT8 *)Dst;
++  if ((((UINTN)D & 3u) != 0u) || (((UINTN)S & 3u) != 0u)) {
++    CopyMem (Dst, Src, Bytes);
++    return;
++  }
++  if (Bytes < 64u) {
++    CopyShort4Aligned (D, S, Bytes);
++    return;
++  }
++  UINTN  Align = (64u - ((UINTN)D & 63u)) & 63u;
++  if (Align != 0u) {
++    CopyShort4Aligned (D, S, Align);
++    S     += Align;
++    D     += Align;
++    Bytes -= Align;
++  }
++  if ((((UINTN)D & 64u) != 0u) && Bytes >= 64u) {
++    __asm__ volatile (
++      "ldp q0, q1, [%[s]], #32\n\t"
++      "ldp q2, q3, [%[s]], #32\n\t"
++      "stnp q0, q1, [%[d]]\n\t"
++      "stnp q2, q3, [%[d], #32]\n\t"
++      : [s] "+&r"(S)
++      : [d] "r"(D)
++      : "v0", "v1", "v2", "v3", "memory"
++    );
++    D     += 64u;
++    Bytes -= 64u;
++  }
++  UINTN  Bulk128 = Bytes & ~(UINTN)127u;
++  if (Bulk128 != 0u) {
++    __asm__ volatile (
++      "1:\n\t"
++      "ldp q0, q1, [%[s]], #32\n\t"
++      "ldp q2, q3, [%[s]], #32\n\t"
++      "ldp q4, q5, [%[s]], #32\n\t"
++      "ldp q6, q7, [%[s]], #32\n\t"
++      "stnp q0, q1, [%[d]]\n\t"
++      "stnp q2, q3, [%[d], #32]\n\t"
++      "stnp q4, q5, [%[d], #64]\n\t"
++      "stnp q6, q7, [%[d], #96]\n\t"
++      "add %[d], %[d], #128\n\t"
++      "subs %[rem], %[rem], #128\n\t"
+       "b.ne 1b\n\t"
+-      : [s] "+r"(S), [d] "+r"(D), [rem] "+r"(Rem)
+-      : [mr] "r"(MaskR), [mg] "r"(MaskG), [mb] "r"(MaskB), [ma] "r"(Alpha)
+-      : "v0", "v1", "v2", "v3", "v4", "v5", "v28", "v29", "v30", "v31", "cc", "memory"
++      : [s] "+&r"(S), [d] "+&r"(D), [rem] "+&r"(Bulk128)
++      :
++      : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "cc", "memory"
+     );
+   }
+-  for (UINT32 X = N4; X < SrcPixels; X++) {
++  Bytes &= 127u;
++  if (Bytes >= 64u) {
++    __asm__ volatile (
++      "ldp q0, q1, [%[s]], #32\n\t"
++      "ldp q2, q3, [%[s]], #32\n\t"
++      "stnp q0, q1, [%[d]]\n\t"
++      "stnp q2, q3, [%[d], #32]\n\t"
++      : [s] "+&r"(S)
++      : [d] "r"(D)
++      : "v0", "v1", "v2", "v3", "memory"
++    );
++    D     += 64u;
++    Bytes -= 64u;
++  }
++  if (Bytes != 0u) {
++    CopyShort4Aligned (D, S, Bytes);
++  }
++}
++
++// 64-byte/iter NEON row diff returning the first index in [StartX, EndX) where A[x] != B[x].
++STATIC UINT32
++FindFirstDiffNeon (
++  IN  CONST UINT32  *A,
++  IN  CONST UINT32  *B,
++  IN  UINT32        StartX,
++  IN  UINT32        EndX
++  )
++{
++  UINT32  X = StartX;
++  if (EndX > X && (EndX - X) >= 16u) {
++    CONST UINT32  *Pa     = A + X;
++    CONST UINT32  *Pb     = B + X;
++    UINT32        Blocks  = (EndX - X) >> 4;
++    UINT32        Done    = Blocks;
++    UINT64        Tmp     = 0ULL;
++    __asm__ volatile (
++      "1:\n\t"
++      "ldp q0, q1, [%[pa]], #32\n\t"
++      "ldp q2, q3, [%[pb]], #32\n\t"
++      "eor v0.16b, v0.16b, v2.16b\n\t"
++      "eor v1.16b, v1.16b, v3.16b\n\t"
++      "ldp q4, q5, [%[pa]], #32\n\t"
++      "ldp q6, q7, [%[pb]], #32\n\t"
++      "eor v4.16b, v4.16b, v6.16b\n\t"
++      "eor v5.16b, v5.16b, v7.16b\n\t"
++      "orr v0.16b, v0.16b, v1.16b\n\t"
++      "orr v4.16b, v4.16b, v5.16b\n\t"
++      "orr v0.16b, v0.16b, v4.16b\n\t"
++      "umaxp v0.4s, v0.4s, v0.4s\n\t"
++      "fmov %[tmp], d0\n\t"
++      "cbnz %[tmp], 2f\n\t"
++      "subs %w[rem], %w[rem], #1\n\t"
++      "b.ne 1b\n\t"
++      "2:\n\t"
++      : [pa] "+&r"(Pa), [pb] "+&r"(Pb), [rem] "+&r"(Done), [tmp] "=&r"(Tmp)
++      :
++      : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "cc", "memory"
++    );
++    if (Tmp != 0ULL) {
++      UINT32  BlkStart = X + ((Blocks - Done) << 4);
++      UINT32  BlkEnd   = BlkStart + 16u;
++      for (UINT32 K = BlkStart; K < BlkEnd; K++) {
++        if (A[K] != B[K]) {
++          return K;
++        }
++      }
++      return BlkStart;
++    }
++    X += (Blocks << 4);
++  }
++  while (X < EndX) {
++    if (A[X] != B[X]) {
++      return X;
++    }
++    X++;
++  }
++  return EndX;
++}
++
++// Advance from a known mismatch at StartX to the end of the dirty span,
++// splitting when GapSplit consecutive clean pixels are observed.
++STATIC UINT32
++ScanDirtySpanEndNeon (
++  IN  CONST UINT32  *A,
++  IN  CONST UINT32  *B,
++  IN  UINT32        StartX,
++  IN  UINT32        W,
++  IN  UINT32        GapSplit,
++  OUT UINT32        *OutNextPos
++  )
++{
++  UINT32  LastDirty = StartX;
++  UINT32  Pos       = StartX + 1u;
++  UINT32  NextBlk   = (StartX + 16u) & ~15u;
++  if (NextBlk > W) {
++    NextBlk = W;
++  }
++  while (Pos < NextBlk) {
++    if (A[Pos] != B[Pos]) {
++      LastDirty = Pos;
++    }
++    Pos++;
++  }
++
++  UINT32  LastDirtyBlk = W;
++  if (W > Pos && (W - Pos) >= 16u) {
++    CONST UINT32  *Pa       = A + Pos;
++    CONST UINT32  *Pb       = B + Pos;
++    UINT32        Rem       = (W - Pos) >> 4;
++    UINT32        GapBlocks = GapSplit >> 4;
++    UINT32        Clean     = 0u;
++    UINT32        CurX      = Pos;
++    UINT64        Tmp       = 0ULL;
++    __asm__ volatile (
++      "1:\n\t"
++      "ldp q0, q1, [%[pa]], #32\n\t"
++      "ldp q2, q3, [%[pb]], #32\n\t"
++      "eor v0.16b, v0.16b, v2.16b\n\t"
++      "eor v1.16b, v1.16b, v3.16b\n\t"
++      "ldp q4, q5, [%[pa]], #32\n\t"
++      "ldp q6, q7, [%[pb]], #32\n\t"
++      "eor v4.16b, v4.16b, v6.16b\n\t"
++      "eor v5.16b, v5.16b, v7.16b\n\t"
++      "orr v0.16b, v0.16b, v1.16b\n\t"
++      "orr v4.16b, v4.16b, v5.16b\n\t"
++      "orr v0.16b, v0.16b, v4.16b\n\t"
++      "umaxp v0.4s, v0.4s, v0.4s\n\t"
++      "fmov %[tmp], d0\n\t"
++      "add %w[cln], %w[cln], #1\n\t"
++      "cmp %[tmp], #0\n\t"
++      "csel %w[ldb], %w[cx], %w[ldb], ne\n\t"
++      "csel %w[cln], wzr, %w[cln], ne\n\t"
++      "add %w[cx], %w[cx], #16\n\t"
++      "cmp %w[cln], %w[gb]\n\t"
++      "b.hs 2f\n\t"
++      "subs %w[rem], %w[rem], #1\n\t"
++      "b.ne 1b\n\t"
++      "2:\n\t"
++      : [pa] "+&r"(Pa), [pb] "+&r"(Pb), [rem] "+&r"(Rem),
++        [cln] "+&r"(Clean), [cx] "+&r"(CurX), [ldb] "+&r"(LastDirtyBlk),
++        [tmp] "=&r"(Tmp)
++      : [gb] "r"(GapBlocks)
++      : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "cc", "memory"
++    );
++    Pos = CurX;
++    if (Clean >= GapBlocks) {
++      if (LastDirtyBlk < W) {
++        UINT32  Refined = LastDirtyBlk + 15u;
++        for (UINT32 K = LastDirtyBlk + 16u; K > LastDirtyBlk; K--) {
++          if (A[K - 1u] != B[K - 1u]) {
++            Refined = K - 1u;
++            break;
++          }
++        }
++        LastDirty = Refined;
++      }
++      *OutNextPos = Pos;
++      return LastDirty + 1u;
++    }
++  }
++
++  if (LastDirtyBlk < W) {
++    UINT32  Refined = LastDirtyBlk + 15u;
++    for (UINT32 K = LastDirtyBlk + 16u; K > LastDirtyBlk; K--) {
++      if (A[K - 1u] != B[K - 1u]) {
++        Refined = K - 1u;
++        break;
++      }
++    }
++    LastDirty = Refined;
++  }
++  while (Pos < W) {
++    if (A[Pos] != B[Pos]) {
++      LastDirty = Pos;
++    }
++    Pos++;
++  }
++  *OutNextPos = W;
++  return LastDirty + 1u;
++}
++
++#define CSM_NEON_PACK30_16_BODY \
++  "shl v4.4s,  v0.4s, #6\n\t" \
++  "shl v5.4s,  v1.4s, #6\n\t" \
++  "shl v6.4s,  v2.4s, #6\n\t" \
++  "shl v7.4s,  v3.4s, #6\n\t" \
++  "shl v16.4s, v0.4s, #4\n\t" \
++  "shl v17.4s, v1.4s, #4\n\t" \
++  "shl v18.4s, v2.4s, #4\n\t" \
++  "shl v19.4s, v3.4s, #4\n\t" \
++  "shl v0.4s,  v0.4s, #2\n\t" \
++  "shl v1.4s,  v1.4s, #2\n\t" \
++  "shl v2.4s,  v2.4s, #2\n\t" \
++  "shl v3.4s,  v3.4s, #2\n\t" \
++  "and v0.16b, v0.16b, v29.16b\n\t" \
++  "and v1.16b, v1.16b, v29.16b\n\t" \
++  "and v2.16b, v2.16b, v29.16b\n\t" \
++  "and v3.16b, v3.16b, v29.16b\n\t" \
++  "bit v0.16b, v16.16b, v30.16b\n\t" \
++  "bit v1.16b, v17.16b, v30.16b\n\t" \
++  "bit v2.16b, v18.16b, v30.16b\n\t" \
++  "bit v3.16b, v19.16b, v30.16b\n\t" \
++  "bit v0.16b, v4.16b,  v31.16b\n\t" \
++  "bit v1.16b, v5.16b,  v31.16b\n\t" \
++  "bit v2.16b, v6.16b,  v31.16b\n\t" \
++  "bit v3.16b, v7.16b,  v31.16b\n\t" \
++  "orr v0.4s,  #0xc0, lsl #24\n\t" \
++  "orr v1.4s,  #0xc0, lsl #24\n\t" \
++  "orr v2.4s,  #0xc0, lsl #24\n\t" \
++  "orr v3.4s,  #0xc0, lsl #24\n\t"
++
++// Fused single-read shadow update (optional) + 16-pixel NEON XRGB8888 -> 30-bit X2R10G10B10 packer.
++STATIC VOID
++PackSpan30BitNeon (
++  IN  CONST CSM_U32  *Src,
++  OUT UINT32         *Prev,
++  OUT UINT32         *Dst,
++  IN  UINT32         Count
++  )
++{
++  UINT32  X   = 0u;
++  UINT32  N16 = Count & ~15u;
++  if (N16 > 0u) {
++    CONST CSM_U32  *S    = Src;
++    UINT32         *D    = Dst;
++    UINT32         Rem   = N16;
++    UINT32         MaskB = 0x000003FCu;
++    UINT32         MaskG = 0x000FF000u;
++    UINT32         MaskR = 0x3FC00000u;
++    if (Prev != NULL) {
++      UINT32  *P = Prev;
++      __asm__ volatile (
++        "dup v29.4s, %w[mb]\n\t"
++        "dup v30.4s, %w[mg]\n\t"
++        "dup v31.4s, %w[mr]\n\t"
++        "1:\n\t"
++        "ldp q0, q1, [%[s]], #32\n\t"
++        "ldp q2, q3, [%[s]], #32\n\t"
++        "stp q0, q1, [%[p]], #32\n\t"
++        "stp q2, q3, [%[p]], #32\n\t"
++        CSM_NEON_PACK30_16_BODY
++        "stp q0, q1, [%[d]], #32\n\t"
++        "stp q2, q3, [%[d]], #32\n\t"
++        "subs %w[rem], %w[rem], #16\n\t"
++        "b.ne 1b\n\t"
++        : [s] "+&r"(S), [p] "+&r"(P), [d] "+&r"(D), [rem] "+&r"(Rem)
++        : [mb] "r"(MaskB), [mg] "r"(MaskG), [mr] "r"(MaskR)
++        : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7",
++          "v16", "v17", "v18", "v19", "v29", "v30", "v31", "cc", "memory"
++      );
++    } else {
++      __asm__ volatile (
++        "dup v29.4s, %w[mb]\n\t"
++        "dup v30.4s, %w[mg]\n\t"
++        "dup v31.4s, %w[mr]\n\t"
++        "1:\n\t"
++        "ldp q0, q1, [%[s]], #32\n\t"
++        "ldp q2, q3, [%[s]], #32\n\t"
++        CSM_NEON_PACK30_16_BODY
++        "stp q0, q1, [%[d]], #32\n\t"
++        "stp q2, q3, [%[d]], #32\n\t"
++        "subs %w[rem], %w[rem], #16\n\t"
++        "b.ne 1b\n\t"
++        : [s] "+&r"(S), [d] "+&r"(D), [rem] "+&r"(Rem)
++        : [mb] "r"(MaskB), [mg] "r"(MaskG), [mr] "r"(MaskR)
++        : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7",
++          "v16", "v17", "v18", "v19", "v29", "v30", "v31", "cc", "memory"
++      );
++    }
++    X = N16;
++  }
++  for (; X < Count; X++) {
++    UINT32  V = Src[X];
++    if (Prev != NULL) {
++      Prev[X] = V;
++    }
++    Dst[X] = 0xC0000000u |
++             ((V & 0x00FF0000u) << 6) |
++             ((V & 0x0000FF00u) << 4) |
++             ((V & 0x000000FFu) << 2);
++  }
++}
++
++#undef CSM_NEON_PACK30_16_BODY
++
++#define CSM_NEON_PACK30_SCALE2_8_BODY \
++  "shl v2.4s,  v0.4s, #6\n\t" \
++  "shl v3.4s,  v1.4s, #6\n\t" \
++  "shl v4.4s,  v0.4s, #4\n\t" \
++  "shl v5.4s,  v1.4s, #4\n\t" \
++  "shl v0.4s,  v0.4s, #2\n\t" \
++  "shl v1.4s,  v1.4s, #2\n\t" \
++  "and v0.16b, v0.16b, v29.16b\n\t" \
++  "and v1.16b, v1.16b, v29.16b\n\t" \
++  "bit v0.16b, v4.16b, v30.16b\n\t" \
++  "bit v1.16b, v5.16b, v30.16b\n\t" \
++  "bit v0.16b, v2.16b, v31.16b\n\t" \
++  "bit v1.16b, v3.16b, v31.16b\n\t" \
++  "orr v0.4s,  #0xc0, lsl #24\n\t" \
++  "orr v1.4s,  #0xc0, lsl #24\n\t" \
++  "zip1 v4.4s, v0.4s, v0.4s\n\t" \
++  "zip2 v5.4s, v0.4s, v0.4s\n\t" \
++  "zip1 v6.4s, v1.4s, v1.4s\n\t" \
++  "zip2 v7.4s, v1.4s, v1.4s\n\t"
++
++// Fused single-read shadow update (optional) + 2x horizontal NEON 30-bit packer.
++STATIC VOID
++PackSpan30BitScale2Neon (
++  IN  CONST CSM_U32  *Src,
++  OUT UINT32         *Prev,
++  OUT UINT32         *Dst,
++  IN  UINT32         SrcPixels
++  )
++{
++  UINT32  X  = 0u;
++  UINT32  N8 = SrcPixels & ~7u;
++  if (N8 > 0u) {
++    CONST CSM_U32  *S    = Src;
++    UINT32         *D    = Dst;
++    UINT32         Rem   = N8;
++    UINT32         MaskB = 0x000003FCu;
++    UINT32         MaskG = 0x000FF000u;
++    UINT32         MaskR = 0x3FC00000u;
++    if (Prev != NULL) {
++      UINT32  *P = Prev;
++      __asm__ volatile (
++        "dup v29.4s, %w[mb]\n\t"
++        "dup v30.4s, %w[mg]\n\t"
++        "dup v31.4s, %w[mr]\n\t"
++        "1:\n\t"
++        "ldp q0, q1, [%[s]], #32\n\t"
++        "stp q0, q1, [%[p]], #32\n\t"
++        CSM_NEON_PACK30_SCALE2_8_BODY
++        "stp q4, q5, [%[d]], #32\n\t"
++        "stp q6, q7, [%[d]], #32\n\t"
++        "subs %w[rem], %w[rem], #8\n\t"
++        "b.ne 1b\n\t"
++        : [s] "+&r"(S), [p] "+&r"(P), [d] "+&r"(D), [rem] "+&r"(Rem)
++        : [mb] "r"(MaskB), [mg] "r"(MaskG), [mr] "r"(MaskR)
++        : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7",
++          "v29", "v30", "v31", "cc", "memory"
++      );
++    } else {
++      __asm__ volatile (
++        "dup v29.4s, %w[mb]\n\t"
++        "dup v30.4s, %w[mg]\n\t"
++        "dup v31.4s, %w[mr]\n\t"
++        "1:\n\t"
++        "ldp q0, q1, [%[s]], #32\n\t"
++        CSM_NEON_PACK30_SCALE2_8_BODY
++        "stp q4, q5, [%[d]], #32\n\t"
++        "stp q6, q7, [%[d]], #32\n\t"
++        "subs %w[rem], %w[rem], #8\n\t"
++        "b.ne 1b\n\t"
++        : [s] "+&r"(S), [d] "+&r"(D), [rem] "+&r"(Rem)
++        : [mb] "r"(MaskB), [mg] "r"(MaskG), [mr] "r"(MaskR)
++        : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7",
++          "v29", "v30", "v31", "cc", "memory"
++      );
++    }
++    X = N8;
++  }
++  for (; X < SrcPixels; X++) {
++    UINT32  V = Src[X];
++    if (Prev != NULL) {
++      Prev[X] = V;
++    }
+     UINT32  P = 0xC0000000u |
+-                ((Src[X] & 0x00FF0000u) << 6) |
+-                ((Src[X] & 0x0000FF00u) << 4) |
+-                ((Src[X] & 0x000000FFu) << 2);
++                ((V & 0x00FF0000u) << 6) |
++                ((V & 0x0000FF00u) << 4) |
++                ((V & 0x000000FFu) << 2);
+     Dst[X * 2u]      = P;
+     Dst[X * 2u + 1u] = P;
+   }
+ }
+ 
++#undef CSM_NEON_PACK30_SCALE2_8_BODY
++
+ STATIC VOID
+-PackRow30BitScale1Neon (
++PackSpan32BitBgraNeon (
+   IN  CONST CSM_U32  *Src,
++  OUT UINT32         *Prev,
+   OUT UINT32         *Dst,
+-  IN  UINT32         SrcPixels
++  IN  UINT32         Count
+   )
+ {
+-  UINT32  N4 = SrcPixels & ~3u;
+-  if (N4 > 0u) {
+-    CONST CSM_U32  *S = Src;
+-    UINT32         *D = Dst;
+-    UINT32         Rem = N4;
+-    UINT32         MaskR = 0x00FF0000u;
+-    UINT32         MaskG = 0x0000FF00u;
+-    UINT32         MaskB = 0x000000FFu;
+-    UINT32         Alpha = 0xC0000000u;
+-    __asm__ volatile (
+-      "dup v28.4s, %w[mr]\n\t"
+-      "dup v29.4s, %w[mg]\n\t"
+-      "dup v30.4s, %w[mb]\n\t"
+-      "dup v31.4s, %w[ma]\n\t"
++  UINT32  X   = 0u;
++  UINT32  N16 = Count & ~15u;
++  if (N16 > 0u) {
++    CONST CSM_U32  *S  = Src;
++    UINT32         *D  = Dst;
++    UINT32         Rem = N16;
++    if (Prev != NULL) {
++      UINT32  *P = Prev;
++      __asm__ volatile (
++        "1:\n\t"
++        "ldp q0, q1, [%[s]], #32\n\t"
++        "ldp q2, q3, [%[s]], #32\n\t"
++        "stp q0, q1, [%[p]], #32\n\t"
++        "stp q2, q3, [%[p]], #32\n\t"
++        "orr v0.4s, #0xff, lsl #24\n\t"
++        "orr v1.4s, #0xff, lsl #24\n\t"
++        "orr v2.4s, #0xff, lsl #24\n\t"
++        "orr v3.4s, #0xff, lsl #24\n\t"
++        "stp q0, q1, [%[d]], #32\n\t"
++        "stp q2, q3, [%[d]], #32\n\t"
++        "subs %w[rem], %w[rem], #16\n\t"
++        "b.ne 1b\n\t"
++        : [s] "+&r"(S), [p] "+&r"(P), [d] "+&r"(D), [rem] "+&r"(Rem)
++        :
++        : "v0", "v1", "v2", "v3", "cc", "memory"
++      );
++    } else {
++      __asm__ volatile (
++        "1:\n\t"
++        "ldp q0, q1, [%[s]], #32\n\t"
++        "ldp q2, q3, [%[s]], #32\n\t"
++        "orr v0.4s, #0xff, lsl #24\n\t"
++        "orr v1.4s, #0xff, lsl #24\n\t"
++        "orr v2.4s, #0xff, lsl #24\n\t"
++        "orr v3.4s, #0xff, lsl #24\n\t"
++        "stp q0, q1, [%[d]], #32\n\t"
++        "stp q2, q3, [%[d]], #32\n\t"
++        "subs %w[rem], %w[rem], #16\n\t"
++        "b.ne 1b\n\t"
++        : [s] "+&r"(S), [d] "+&r"(D), [rem] "+&r"(Rem)
++        :
++        : "v0", "v1", "v2", "v3", "cc", "memory"
++      );
++    }
++    X = N16;
++  }
++  for (; X < Count; X++) {
++    UINT32  V = Src[X];
++    if (Prev != NULL) {
++      Prev[X] = V;
++    }
++    Dst[X] = 0xFF000000u | (V & 0x00FFFFFFu);
++  }
++}
++
++STATIC VOID
++PackSpan32BitRgbaNeon (
++  IN  CONST CSM_U32  *Src,
++  OUT UINT32         *Prev,
++  OUT UINT32         *Dst,
++  IN  UINT32         Count
++  )
++{
++  STATIC CONST UINT8  SwapIdx[16] = {
++    2u, 1u, 0u, 3u,  6u, 5u, 4u, 7u,  10u, 9u, 8u, 11u,  14u, 13u, 12u, 15u
++  };
++  UINT32  X   = 0u;
++  UINT32  N16 = Count & ~15u;
++  if (N16 > 0u) {
++    CONST CSM_U32  *S  = Src;
++    UINT32         *D  = Dst;
++    UINT32         Rem = N16;
++    if (Prev != NULL) {
++      UINT32  *P = Prev;
++      __asm__ volatile (
++        "ldr q31, [%[idx]]\n\t"
++        "1:\n\t"
++        "ldp q0, q1, [%[s]], #32\n\t"
++        "ldp q2, q3, [%[s]], #32\n\t"
++        "stp q0, q1, [%[p]], #32\n\t"
++        "stp q2, q3, [%[p]], #32\n\t"
++        "tbl v0.16b, {v0.16b}, v31.16b\n\t"
++        "tbl v1.16b, {v1.16b}, v31.16b\n\t"
++        "tbl v2.16b, {v2.16b}, v31.16b\n\t"
++        "tbl v3.16b, {v3.16b}, v31.16b\n\t"
++        "orr v0.4s, #0xff, lsl #24\n\t"
++        "orr v1.4s, #0xff, lsl #24\n\t"
++        "orr v2.4s, #0xff, lsl #24\n\t"
++        "orr v3.4s, #0xff, lsl #24\n\t"
++        "stp q0, q1, [%[d]], #32\n\t"
++        "stp q2, q3, [%[d]], #32\n\t"
++        "subs %w[rem], %w[rem], #16\n\t"
++        "b.ne 1b\n\t"
++        : [s] "+&r"(S), [p] "+&r"(P), [d] "+&r"(D), [rem] "+&r"(Rem)
++        : [idx] "r"(SwapIdx)
++        : "v0", "v1", "v2", "v3", "v31", "cc", "memory"
++      );
++    } else {
++      __asm__ volatile (
++        "ldr q31, [%[idx]]\n\t"
++        "1:\n\t"
++        "ldp q0, q1, [%[s]], #32\n\t"
++        "ldp q2, q3, [%[s]], #32\n\t"
++        "tbl v0.16b, {v0.16b}, v31.16b\n\t"
++        "tbl v1.16b, {v1.16b}, v31.16b\n\t"
++        "tbl v2.16b, {v2.16b}, v31.16b\n\t"
++        "tbl v3.16b, {v3.16b}, v31.16b\n\t"
++        "orr v0.4s, #0xff, lsl #24\n\t"
++        "orr v1.4s, #0xff, lsl #24\n\t"
++        "orr v2.4s, #0xff, lsl #24\n\t"
++        "orr v3.4s, #0xff, lsl #24\n\t"
++        "stp q0, q1, [%[d]], #32\n\t"
++        "stp q2, q3, [%[d]], #32\n\t"
++        "subs %w[rem], %w[rem], #16\n\t"
++        "b.ne 1b\n\t"
++        : [s] "+&r"(S), [d] "+&r"(D), [rem] "+&r"(Rem)
++        : [idx] "r"(SwapIdx)
++        : "v0", "v1", "v2", "v3", "v31", "cc", "memory"
++      );
++    }
++    X = N16;
++  }
++  for (; X < Count; X++) {
++    UINT32  V = Src[X];
++    if (Prev != NULL) {
++      Prev[X] = V;
++    }
++    UINT32  R = (V >> 16) & 0xFFu;
++    UINT32  G = (V >> 8)  & 0xFFu;
++    UINT32  B = V & 0xFFu;
++    Dst[X] = (0xFFu << 24) | (B << 16) | (G << 8) | R;
++  }
++}
++
++// Branchless 16-destination-pixel/iter NEON tbl horizontal nearest-neighbor scaler.
++STATIC VOID
++ScaleSpanTblNeon (
++  IN  CONST UINT32  *SrcPack,
++  IN  CONST UINT16  *GrpByteOff,
++  IN  CONST UINT8   (*GrpTbl)[16],
++  OUT UINT32        *DstRow,
++  IN  UINT32        GrpCount
++  )
++{
++  CONST UINT16  *Bp  = GrpByteOff;
++  CONST UINT8   *Tp  = (CONST UINT8 *)GrpTbl;
++  UINT32        *Dp  = DstRow;
++  UINT32        Rem4 = GrpCount & ~3u;
++  if (Rem4 > 0u) {
++    UINT64  W0 = 0ULL, B0 = 0ULL, B1 = 0ULL, B2 = 0ULL, B3 = 0ULL;
++    __asm__ volatile (
+       "1:\n\t"
+-      "ld1 {v0.4s}, [%[s]], #16\n\t"
+-      "and v1.16b, v0.16b, v28.16b\n\t"
+-      "shl v1.4s, v1.4s, #6\n\t"
+-      "and v2.16b, v0.16b, v29.16b\n\t"
+-      "shl v2.4s, v2.4s, #4\n\t"
+-      "and v3.16b, v0.16b, v30.16b\n\t"
+-      "shl v3.4s, v3.4s, #2\n\t"
+-      "orr v1.16b, v1.16b, v2.16b\n\t"
+-      "orr v3.16b, v3.16b, v31.16b\n\t"
+-      "orr v0.16b, v1.16b, v3.16b\n\t"
+-      "st1 {v0.4s}, [%[d]], #16\n\t"
++      "ldr %[w0], [%[bp]], #8\n\t"
++      "and %[b0], %[w0], #0xffff\n\t"
++      "ubfx %[b1], %[w0], #16, #16\n\t"
++      "ubfx %[b2], %[w0], #32, #16\n\t"
++      "lsr %[b3], %[w0], #48\n\t"
++      "ldp q4, q5, [%[tp]], #32\n\t"
++      "ldp q6, q7, [%[tp]], #32\n\t"
++      "ldr q0, [%[sp], %[b0]]\n\t"
++      "ldr q1, [%[sp], %[b1]]\n\t"
++      "ldr q2, [%[sp], %[b2]]\n\t"
++      "ldr q3, [%[sp], %[b3]]\n\t"
++      "tbl v0.16b, {v0.16b}, v4.16b\n\t"
++      "tbl v1.16b, {v1.16b}, v5.16b\n\t"
++      "tbl v2.16b, {v2.16b}, v6.16b\n\t"
++      "tbl v3.16b, {v3.16b}, v7.16b\n\t"
++      "stp q0, q1, [%[dp]], #32\n\t"
++      "stp q2, q3, [%[dp]], #32\n\t"
+       "subs %w[rem], %w[rem], #4\n\t"
+       "b.ne 1b\n\t"
+-      : [s] "+r"(S), [d] "+r"(D), [rem] "+r"(Rem)
+-      : [mr] "r"(MaskR), [mg] "r"(MaskG), [mb] "r"(MaskB), [ma] "r"(Alpha)
+-      : "v0", "v1", "v2", "v3", "v28", "v29", "v30", "v31", "cc", "memory"
++      : [bp] "+&r"(Bp), [tp] "+&r"(Tp), [dp] "+&r"(Dp), [rem] "+&r"(Rem4),
++        [w0] "=&r"(W0), [b0] "=&r"(B0), [b1] "=&r"(B1), [b2] "=&r"(B2), [b3] "=&r"(B3)
++      : [sp] "r"(SrcPack)
++      : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "cc", "memory"
+     );
+   }
+-  for (UINT32 X = N4; X < SrcPixels; X++) {
+-    Dst[X] = 0xC0000000u |
+-             ((Src[X] & 0x00FF0000u) << 6) |
+-             ((Src[X] & 0x0000FF00u) << 4) |
+-             ((Src[X] & 0x000000FFu) << 2);
++  UINT32  Tail = GrpCount & 3u;
++  if (Tail > 0u) {
++    UINT64  B0 = 0ULL;
++    __asm__ volatile (
++      "1:\n\t"
++      "ldrh %w[b0], [%[bp]], #2\n\t"
++      "ldr q4, [%[tp]], #16\n\t"
++      "ldr q0, [%[sp], %[b0]]\n\t"
++      "tbl v0.16b, {v0.16b}, v4.16b\n\t"
++      "str q0, [%[dp]], #16\n\t"
++      "subs %w[rem], %w[rem], #1\n\t"
++      "b.ne 1b\n\t"
++      : [bp] "+&r"(Bp), [tp] "+&r"(Tp), [dp] "+&r"(Dp), [rem] "+&r"(Tail),
++        [b0] "=&r"(B0)
++      : [sp] "r"(SrcPack)
++      : "v0", "v4", "cc", "memory"
++    );
+   }
+ }
+ #endif
+ 
++STATIC inline VOID
++CopyRowToFb (
++  OUT UINT32        *Dst,
++  IN  CONST UINT32  *Src,
++  IN  UINT32        Pixels
++  )
++{
++#if defined(__aarch64__) || defined(_M_ARM64)
++  CopyRowToFbNeon (Dst, Src, Pixels);
++#else
++  CopyMem (Dst, Src, (UINTN)Pixels * sizeof (UINT32));
++#endif
++}
++
++STATIC inline UINT32
++FindFirstDiff (
++  IN  CONST UINT32  *A,
++  IN  CONST UINT32  *B,
++  IN  UINT32        StartX,
++  IN  UINT32        EndX
++  )
++{
++#if defined(__aarch64__) || defined(_M_ARM64)
++  return FindFirstDiffNeon (A, B, StartX, EndX);
++#else
++  for (UINT32 X = StartX; X < EndX; X++) {
++    if (A[X] != B[X]) {
++      return X;
++    }
++  }
++  return EndX;
++#endif
++}
++
++STATIC inline UINT32
++ScanDirtySpanEnd (
++  IN  CONST UINT32  *A,
++  IN  CONST UINT32  *B,
++  IN  UINT32        StartX,
++  IN  UINT32        W,
++  IN  UINT32        GapSplit,
++  OUT UINT32        *OutNextPos
++  )
++{
++#if defined(__aarch64__) || defined(_M_ARM64)
++  return ScanDirtySpanEndNeon (A, B, StartX, W, GapSplit, OutNextPos);
++#else
++  UINT32  LastDirty = StartX;
++  UINT32  Clean     = 0u;
++  for (UINT32 X = StartX + 1u; X < W; X++) {
++    if (A[X] != B[X]) {
++      LastDirty = X;
++      Clean     = 0u;
++    } else if (++Clean >= GapSplit) {
++      *OutNextPos = X + 1u;
++      return LastDirty + 1u;
++    }
++  }
++  *OutNextPos = W;
++  return LastDirty + 1u;
++#endif
++}
++
++STATIC VOID
++PackSpanHost (
++  IN  CONST UEFI_CSM_HOST_CTX  *Host,
++  IN  CONST CSM_U32            *Src,
++  OUT UINT32                   *Prev,
++  OUT UINT32                   *Dst,
++  IN  UINT32                   Count
++  )
++{
++#if defined(__aarch64__) || defined(_M_ARM64)
++  if (Host->FbIs30Bit) {
++    PackSpan30BitNeon (Src, Prev, Dst, Count);
++    return;
++  }
++  if (!Host->FbIsRgb) {
++    PackSpan32BitBgraNeon (Src, Prev, Dst, Count);
++    return;
++  }
++  PackSpan32BitRgbaNeon (Src, Prev, Dst, Count);
++#else
++  for (UINT32 X = 0u; X < Count; X++) {
++    UINT32  V = Src[X];
++    if (Prev != NULL) {
++      Prev[X] = V;
++    }
++    Dst[X] = PackPixel (Host, V);
++  }
++#endif
++}
++
++STATIC VOID
++EmitScaledSpan (
++  IN OUT UEFI_CSM_HOST_CTX  *Host,
++  IN     CONST CSM_U32      *Src,
++  IN OUT UINT32             *Prev,
++  IN     UINT32             W,
++  IN     UINT32             LimitW,
++  IN     UINT32             OffX,
++  IN     UINT32             OffY,
++  IN     UINT32             DstY0,
++  IN     UINT32             DstY1,
++  IN     UINT32             SpanStart,
++  IN     UINT32             SpanEnd
++  )
++{
++  UINT32  SpanCount = SpanEnd - SpanStart;
++  if (SpanCount == 0u) {
++    return;
++  }
++  if (LimitW == W) {
++    PackSpanHost (Host, Src + SpanStart,
++                  (Prev != NULL) ? (Prev + SpanStart) : NULL,
++                  Host->RowScratch, SpanCount);
++    for (UINT32 DstY = DstY0; DstY < DstY1; DstY++) {
++      UINT32  *Dst = Host->FbBase + (UINTN)(OffY + DstY) * Host->FbStride + OffX + SpanStart;
++      CopyRowToFb (Dst, Host->RowScratch, SpanCount);
++    }
++    return;
++  }
++
++  UINT32  DstX0 = (SpanStart == 0u) ? 0u : Host->ScaleXEnd[SpanStart - 1u];
++  UINT32  DstX1 = Host->ScaleXEnd[SpanEnd - 1u];
++  if (DstX1 <= DstX0) {
++    return;
++  }
++
++  PackSpanHost (Host, Src + SpanStart,
++                (Prev != NULL) ? (Prev + SpanStart) : NULL,
++                Host->SrcPackScratch + SpanStart, SpanCount);
++
++#if defined(__aarch64__) || defined(_M_ARM64)
++  if (Host->ScaleTblValid) {
++    UINT32  MaxGroups  = LimitW >> 2;
++    UINT32  Grp0       = DstX0 >> 2;
++    UINT32  Grp1       = (DstX1 + 3u) >> 2;
++    if (Grp1 > MaxGroups) {
++      Grp1 = MaxGroups;
++    }
++    UINT32  AlignDstX0 = (Grp0 < Grp1) ? (Grp0 << 2) : DstX0;
++    UINT32  AlignDstX1 = ((Grp1 << 2) > DstX1) ? (Grp1 << 2) : DstX1;
++    UINT32  PackX0     = Host->ScaleDstToSrc[AlignDstX0];
++    UINT32  PackX1     = (UINT32)Host->ScaleDstToSrc[AlignDstX1 - 1u] + 1u;
++    CONST UINT32  *PadSrc = (Prev != NULL) ? Prev : Src;
++    for (UINT32 Px = PackX0; Px < SpanStart; Px++) {
++      Host->SrcPackScratch[Px] = PackPixel (Host, PadSrc[Px]);
++    }
++    for (UINT32 Px = SpanEnd; Px < PackX1; Px++) {
++      Host->SrcPackScratch[Px] = PackPixel (Host, PadSrc[Px]);
++    }
++    if (Grp1 > Grp0) {
++      ScaleSpanTblNeon (
++        Host->SrcPackScratch,
++        &Host->ScaleGrpByteOff[Grp0],
++        &Host->ScaleGrpTbl[Grp0],
++        &Host->RowScratch[Grp0 << 2],
++        Grp1 - Grp0
++        );
++    }
++    UINT32  TailStart = (Grp1 > Grp0) ? (Grp1 << 2) : DstX0;
++    for (UINT32 Dx = TailStart; Dx < DstX1; Dx++) {
++      Host->RowScratch[Dx] = Host->SrcPackScratch[Host->ScaleDstToSrc[Dx]];
++    }
++  } else
++#endif
++  {
++    UINT32  DstX = DstX0;
++    for (UINT32 SrcX = SpanStart; SrcX < SpanEnd; SrcX++) {
++      UINT32  P    = Host->SrcPackScratch[SrcX];
++      UINT32  EndX = Host->ScaleXEnd[SrcX];
++      while (DstX < EndX) {
++        Host->RowScratch[DstX++] = P;
++      }
++    }
++  }
++
++  UINT32  DstCount = DstX1 - DstX0;
++  for (UINT32 DstY = DstY0; DstY < DstY1; DstY++) {
++    UINT32  *Dst = Host->FbBase + (UINTN)(OffY + DstY) * Host->FbStride + OffX + DstX0;
++    CopyRowToFb (Dst, Host->RowScratch + DstX0, DstCount);
++  }
++}
++
+ STATIC void UefiPresentFb (void *Ctx, const CSM_U32 *Pixels, CSM_U32 W, CSM_U32 H, CSM_U32 Pitch) {
+   UEFI_CSM_HOST_CTX  *Host = (UEFI_CSM_HOST_CTX *)Ctx;
+   UINT32             DstW, DstH, OffX, OffY;
+@@ -1690,17 +2469,48 @@
+   OffX = (Host->GopW - DstW) / 2u;
+   OffY = (Host->GopH - DstH) / 2u;
+ 
+-  if (W != Host->LastPresentW || H != Host->LastPresentH) {
++  if (W != Host->LastPresentW || H != Host->LastPresentH ||
++      DstW != Host->LastPresentDstW || DstH != Host->LastPresentDstH) {
+     ZeroMem (Host->FbBase, (UINTN)Host->GopH * Host->FbStride * sizeof (UINT32));
+-    Host->LastPresentW   = W;
+-    Host->LastPresentH   = H;
+-    Host->LastFrameValid = FALSE;
++    Host->LastPresentW    = W;
++    Host->LastPresentH    = H;
++    Host->LastPresentDstW = DstW;
++    Host->LastPresentDstH = DstH;
++    Host->LastFrameValid  = FALSE;
++    Host->ScaleTblValid   = FALSE;
+     if (W <= (UINT32)(sizeof (Host->ScaleXEnd) / sizeof (Host->ScaleXEnd[0]))) {
+       for (UINT32 SrcX = 0u; SrcX < W; SrcX++) {
+         UINT32  EndX = (UINT32)(((UINT64)(SrcX + 1u) * (UINT64)DstW) / (UINT64)W);
+         if (EndX > DstW) EndX = DstW;
+         Host->ScaleXEnd[SrcX] = (UINT16)EndX;
+       }
++      if (DstW > W && DstH >= H && W >= 4u &&
++          DstW <= (UINT32)(sizeof (Host->ScaleDstToSrc) / sizeof (Host->ScaleDstToSrc[0]))) {
++        UINT32  Dx = 0u;
++        for (UINT32 SrcX = 0u; SrcX < W; SrcX++) {
++          UINT32  EndX = Host->ScaleXEnd[SrcX];
++          while (Dx < EndX) {
++            Host->ScaleDstToSrc[Dx++] = (UINT16)SrcX;
++          }
++        }
++        UINT32  NumGroups = DstW >> 2;
++        for (UINT32 G = 0u; G < NumGroups; G++) {
++          UINT32  D0   = G << 2;
++          UINT32  Base = Host->ScaleDstToSrc[D0];
++          if (Base + 4u > W) {
++            Base = W - 4u;
++          }
++          Host->ScaleGrpByteOff[G] = (UINT16)(Base << 2);
++          for (UINT32 K = 0u; K < 4u; K++) {
++            UINT8  Rel = (UINT8)((Host->ScaleDstToSrc[D0 + K] - Base) << 2);
++            Host->ScaleGrpTbl[G][(K << 2) + 0u] = (UINT8)(Rel + 0u);
++            Host->ScaleGrpTbl[G][(K << 2) + 1u] = (UINT8)(Rel + 1u);
++            Host->ScaleGrpTbl[G][(K << 2) + 2u] = (UINT8)(Rel + 2u);
++            Host->ScaleGrpTbl[G][(K << 2) + 3u] = (UINT8)(Rel + 3u);
++          }
++        }
++        Host->ScaleTblValid = TRUE;
++      }
+     }
+   }
+   UseShadow = (Host->LastFrame != NULL && (UINT64)W * (UINT64)H <= (UINT64)Host->LastFramePixels);
+@@ -1708,40 +2518,55 @@
+   if (DstW == W * 2u && DstH == H * 2u) {
+     UINT32  LimitW    = DstW;
+     UINT32  SrcPixels = LimitW >> 1;
+-    UINTN   RowBytes  = (UINTN)W * sizeof (UINT32);
+     for (UINT32 SrcY = 0; SrcY < H && (SrcY * 2u) < DstH; SrcY++) {
+-      const CSM_U32  *Src = Pixels + (UINTN)SrcY * Pitch;
+-      if (UseShadow) {
+-        UINT32  *Prev = Host->LastFrame + (UINTN)SrcY * W;
+-        if (Host->LastFrameValid && CompareMem (Prev, Src, RowBytes) == 0) {
++      const CSM_U32  *Src  = Pixels + (UINTN)SrcY * Pitch;
++      UINT32         *Prev = UseShadow ? (Host->LastFrame + (UINTN)SrcY * W) : NULL;
++      UINT32         Cur   = 0u;
++      if (UseShadow && Host->LastFrameValid) {
++        Cur = FindFirstDiff (Prev, Src, 0u, SrcPixels);
++        if (Cur >= SrcPixels) {
+           continue;
+         }
+-        CopyMem (Prev, Src, RowBytes);
+       }
+       AnyDirty = TRUE;
++      while (Cur < SrcPixels) {
++        UINT32  NextPos = SrcPixels;
++        UINT32  SpanEnd = (UseShadow && Host->LastFrameValid)
++                          ? ScanDirtySpanEnd (Prev, Src, Cur, SrcPixels, CSM_DIRTY_GAP_SPLIT_PX, &NextPos)
++                          : SrcPixels;
++        UINT32  SpanCnt = SpanEnd - Cur;
+ #if defined(__aarch64__) || defined(_M_ARM64)
+-      if (Host->FbIs30Bit) {
+-        PackRow30BitScale2Neon (Src, Host->RowScratch, SrcPixels);
+-      } else
++        if (Host->FbIs30Bit) {
++          PackSpan30BitScale2Neon (Src + Cur,
++                                   (Prev != NULL) ? (Prev + Cur) : NULL,
++                                   Host->RowScratch, SpanCnt);
++        } else
+ #endif
+-      {
+-        for (X = 0; X < LimitW; X += 2u) {
+-          UINT32  P = PackPixel (Host, Src[X >> 1]);
+-          Host->RowScratch[X] = P;
+-          if (X + 1u < LimitW) Host->RowScratch[X + 1u] = P;
++        {
++          for (X = 0u; X < SpanCnt; X++) {
++            UINT32  V = Src[Cur + X];
++            if (Prev != NULL) {
++              Prev[Cur + X] = V;
++            }
++            UINT32  P = PackPixel (Host, V);
++            Host->RowScratch[X * 2u]      = P;
++            Host->RowScratch[X * 2u + 1u] = P;
++          }
+         }
++        UINT32  DstOff = OffX + Cur * 2u;
++        UINT32  DstCnt = SpanCnt * 2u;
++        UINT32  *Dst0  = Host->FbBase + (UINTN)(OffY + SrcY * 2u) * Host->FbStride + DstOff;
++        CopyRowToFb (Dst0, Host->RowScratch, DstCnt);
++        if (SrcY * 2u + 1u < DstH) {
++          UINT32  *Dst1 = Dst0 + Host->FbStride;
++          CopyRowToFb (Dst1, Host->RowScratch, DstCnt);
++        }
++        Cur = (NextPos < SrcPixels) ? FindFirstDiff (Prev, Src, NextPos, SrcPixels) : SrcPixels;
+       }
+-      UINT32  *Dst0 = Host->FbBase + (UINTN)(OffY + SrcY * 2u) * Host->FbStride + OffX;
+-      CopyMem (Dst0, Host->RowScratch, (UINTN)LimitW * sizeof (UINT32));
+-      if (SrcY * 2u + 1u < DstH) {
+-        UINT32  *Dst1 = Dst0 + Host->FbStride;
+-        CopyMem (Dst1, Host->RowScratch, (UINTN)LimitW * sizeof (UINT32));
+-      }
+     }
+   } else if (DstW >= W && DstH >= H &&
+              W <= (UINT32)(sizeof (Host->ScaleXEnd) / sizeof (Host->ScaleXEnd[0]))) {
+-    UINT32  LimitW   = DstW;
+-    UINTN   RowBytes = (UINTN)W * sizeof (UINT32);
++    UINT32  LimitW = DstW;
+     for (UINT32 SrcY = 0u; SrcY < H; SrcY++) {
+       UINT32  DstY0 = (UINT32)(((UINT64)SrcY * (UINT64)DstH) / (UINT64)H);
+       UINT32  DstY1 = (UINT32)(((UINT64)(SrcY + 1u) * (UINT64)DstH) / (UINT64)H);
+@@ -1749,54 +2574,24 @@
+       if (DstY1 <= DstY0) {
+         continue;
+       }
+-      const CSM_U32  *Src = Pixels + (UINTN)SrcY * Pitch;
+-      if (UseShadow) {
+-        UINT32  *Prev = Host->LastFrame + (UINTN)SrcY * W;
+-        if (Host->LastFrameValid && CompareMem (Prev, Src, RowBytes) == 0) {
++      const CSM_U32  *Src  = Pixels + (UINTN)SrcY * Pitch;
++      UINT32         *Prev = UseShadow ? (Host->LastFrame + (UINTN)SrcY * W) : NULL;
++      if (UseShadow && Host->LastFrameValid) {
++        UINT32  Cur = FindFirstDiff (Prev, Src, 0u, W);
++        if (Cur >= W) {
+           continue;
+         }
+-        CopyMem (Prev, Src, RowBytes);
+-      }
+-      AnyDirty = TRUE;
+-      if (DstW == W) {
+-#if defined(__aarch64__) || defined(_M_ARM64)
+-        if (Host->FbIs30Bit) {
+-          PackRow30BitScale1Neon (Src, Host->RowScratch, LimitW);
+-        } else
+-#endif
+-        {
+-          for (X = 0u; X < LimitW; X++) {
+-            Host->RowScratch[X] = PackPixel (Host, Src[X]);
+-          }
++        AnyDirty = TRUE;
++        while (Cur < W) {
++          UINT32  NextPos = W;
++          UINT32  SpanEnd = ScanDirtySpanEnd (Prev, Src, Cur, W, CSM_DIRTY_GAP_SPLIT_PX, &NextPos);
++          EmitScaledSpan (Host, Src, Prev, W, LimitW, OffX, OffY, DstY0, DstY1, Cur, SpanEnd);
++          Cur = (NextPos < W) ? FindFirstDiff (Prev, Src, NextPos, W) : W;
+         }
+       } else {
+-        UINT32  DstX = 0u;
+-#if defined(__aarch64__) || defined(_M_ARM64)
+-        if (Host->FbIs30Bit) {
+-          PackRow30BitScale1Neon (Src, Host->SrcPackScratch, W);
+-          for (UINT32 SrcX = 0u; SrcX < W; SrcX++) {
+-            UINT32  P    = Host->SrcPackScratch[SrcX];
+-            UINT32  EndX = Host->ScaleXEnd[SrcX];
+-            while (DstX < EndX) {
+-              Host->RowScratch[DstX++] = P;
+-            }
+-          }
+-        } else
+-#endif
+-        {
+-          for (UINT32 SrcX = 0u; SrcX < W; SrcX++) {
+-            UINT32  P    = PackPixel (Host, Src[SrcX]);
+-            UINT32  EndX = Host->ScaleXEnd[SrcX];
+-            while (DstX < EndX) {
+-              Host->RowScratch[DstX++] = P;
+-            }
+-          }
+-        }
++        AnyDirty = TRUE;
++        EmitScaledSpan (Host, Src, Prev, W, LimitW, OffX, OffY, DstY0, DstY1, 0u, W);
+       }
+-      for (UINT32 DstY = DstY0; DstY < DstY1; DstY++) {
+-        UINT32  *Dst = Host->FbBase + (UINTN)(OffY + DstY) * Host->FbStride + OffX;
+-        CopyMem (Dst, Host->RowScratch, (UINTN)LimitW * sizeof (UINT32));
+-      }
+     }
+   } else {
+     UINT32  LimitW   = DstW;
+@@ -1804,27 +2599,25 @@
+     for (Y = 0; Y < DstH; Y++) {
+       UINT32         SrcY = (DstH == H) ? Y : (UINT32)(((UINT64)Y * (UINT64)H) / (UINT64)DstH);
+       const CSM_U32  *Src = Pixels + (UINTN)SrcY * Pitch;
+-      if (UseShadow && DstH == H) {
+-        UINT32  *Prev = Host->LastFrame + (UINTN)SrcY * W;
+-        if (Host->LastFrameValid && CompareMem (Prev, Src, RowBytes) == 0) {
+-          continue;
+-        }
+-        CopyMem (Prev, Src, RowBytes);
++      UINT32         *Prev = (UseShadow && DstH == H) ? (Host->LastFrame + (UINTN)SrcY * W) : NULL;
++      if (Prev != NULL && Host->LastFrameValid && FindFirstDiff (Prev, Src, 0u, W) >= W) {
++        continue;
+       }
+       AnyDirty = TRUE;
+-#if defined(__aarch64__) || defined(_M_ARM64)
+-      if (Host->FbIs30Bit && DstW == W) {
+-        PackRow30BitScale1Neon (Src, Host->RowScratch, LimitW);
+-      } else
+-#endif
+-      {
++      if (DstW == W) {
++        PackSpanHost (Host, Src, Prev, Host->RowScratch, LimitW);
++      } else {
++        if (Prev != NULL) {
++          CopyMem (Prev, Src, RowBytes);
++        }
++        const CSM_U32  *SampleSrc = (Prev != NULL) ? Prev : Src;
+         for (X = 0; X < LimitW; X++) {
+-          UINT32  SrcX = (DstW == W) ? X : (UINT32)(((UINT64)X * (UINT64)W) / (UINT64)DstW);
+-          Host->RowScratch[X] = PackPixel (Host, Src[SrcX]);
++          UINT32  SrcX = (UINT32)(((UINT64)X * (UINT64)W) / (UINT64)DstW);
++          Host->RowScratch[X] = PackPixel (Host, SampleSrc[SrcX]);
+         }
+       }
+       UINT32  *Dst = Host->FbBase + (UINTN)(OffY + Y) * Host->FbStride + OffX;
+-      CopyMem (Dst, Host->RowScratch, (UINTN)LimitW * sizeof (UINT32));
++      CopyRowToFb (Dst, Host->RowScratch, LimitW);
+     }
+   }
+   if (UseShadow) {
+@@ -3414,15 +4207,24 @@
+   ZeroMem ((VOID *)(UINTN)VramAddr, (UINTN)CSM_GPA_LFB_SIZE);
+   ZeroMem ((VOID *)(UINTN)ScratchAddr, ScratchBytes);
+ 
+-  // Allocate 5 MiB cached shadow frame buffer for NEON dirty-row diffing
++  // Allocate cached shadow frame buffer for NEON dirty-span diffing
+   {
+-    EFI_PHYSICAL_ADDRESS  SfAddr = 0;
+-    UINTN                 SfBytes = 1280u * 1024u * sizeof (UINT32);
+-    if (!EFI_ERROR (gBS->AllocatePages (AllocateAnyPages, EfiBootServicesData,
+-                                        EFI_SIZE_TO_PAGES (SfBytes), &SfAddr))) {
++    EFI_PHYSICAL_ADDRESS  SfAddr   = 0;
++    UINT32                SfPixels = 1920u * 1200u;
++    UINTN                 SfBytes  = (UINTN)SfPixels * sizeof (UINT32);
++    if (EFI_ERROR (gBS->AllocatePages (AllocateAnyPages, EfiBootServicesData,
++                                       EFI_SIZE_TO_PAGES (SfBytes), &SfAddr))) {
++      SfPixels = 1280u * 1024u;
++      SfBytes  = (UINTN)SfPixels * sizeof (UINT32);
++      if (EFI_ERROR (gBS->AllocatePages (AllocateAnyPages, EfiBootServicesData,
++                                         EFI_SIZE_TO_PAGES (SfBytes), &SfAddr))) {
++        SfAddr = 0;
++      }
++    }
++    if (SfAddr != 0) {
+       ZeroMem ((VOID *)(UINTN)SfAddr, SfBytes);
+       H->LastFrame       = (UINT32 *)(UINTN)SfAddr;
+-      H->LastFramePixels = 1280u * 1024u;
++      H->LastFramePixels = SfPixels;
+       H->LastFrameValid  = FALSE;
+     }
+   }

@@ -5,6 +5,10 @@
 #include "hv_g7_cow.inc"
 #include "g7_payload.h"
 
+#if defined(G7_TRIAL_CONSOLE) && !defined(G7_RAM_ONLY)
+#error "USB console requires the disposable RAM disk patch"
+#endif
+
 static bool g7_trackpad, g7_served;
 static u32 g7_initial;
 

@@ -151,9 +151,10 @@ if __name__ == "__main__":
                         help="EL1 shadow paging (default with --smp-jit --cpus 16 only)")
     parser.add_argument("--persistent", action="store_true",
                         help="J516c standalone NVMe profile with a local power guard")
-    parser.add_argument("--trial-timing", action="store_true",
-                        help="report elapsed cooling, display and I/O time in standalone trials")
+    from nvme.profiles import add_options, validate_options
+    add_options(parser)
     args = parser.parse_args()
+    validate_options(parser, args)
     if args.trial_timing and not args.persistent:
         parser.error("--trial-timing requires --persistent")
     if args.persistent and not (args.smp_jit and args.cpus == 16 and args.hw_mmu is not False):
@@ -175,7 +176,15 @@ if __name__ == "__main__":
                        cwd=output / "overlay", check=True)
         subprocess.run(["git", "apply", "--whitespace=nowarn", HERE / "nvme/mu-persistent.patch"],
                        cwd=output / "overlay", check=True)
-        if args.trial_timing:
-            subprocess.run(["git", "apply", HERE / "nvme/mu-trial-timing.patch"],
-                           cwd=output / "overlay", check=True)
+        if args.trial_console:
+            shutil.copyfile(HERE / "nvme/Glass7Console.inc", output / "overlay/Glass7Console.inc")
+        for enabled, patch in ((args.trial_timing, "mu-trial-timing"),
+                               (args.trial_console, "mu-console"),
+                               (args.fine_timer, "mu-fine-timer"),
+                               (args.adaptive_cooling, "mu-thermal-trial"),
+                               (args.live_status, "mu-live-status"),
+                               (args.fast_display, "mu-fast-display")):
+            if enabled:
+                subprocess.run(["git", "apply", HERE / "nvme" / (patch + ".patch")],
+                               cwd=output / "overlay", check=True)
     print(output / "overlay")

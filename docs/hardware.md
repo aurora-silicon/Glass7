@@ -647,7 +647,7 @@ was cross-built using the same Aura and Mu revisions. It now tracks
 elapsed time against each armed timer request and counts waits that
 exceeded the request by at least 1 ms. The regular build reproduced
 byte for byte. Four older receipts lacked DVFS samples and the decoder
-rejected them. No diagnostic boot or measured clock rate is claimed.
+rejected them. The new hardware samples are reported below.
 
 | Private artifact | SHA-256 |
 | --- | --- |
@@ -678,3 +678,83 @@ with zero color or depth mismatches. Mesa revision
 `0c1abc0aaa158b7634f426c27fe46c9f6c8dc296` generated the shader bundle.
 The render and depth library digests matched independent clean builds.
 These tests do not exercise a Windows graphics API or prove guest acceleration.
+
+### J516c console and timing probes on 31 December 2026
+
+The [bench console](../tools/console/README.md) reached the actual Windows 7
+SP1 x64 serial driver through the second USB interface on this machine.
+The guest reported build 7601, 16 logical processors and an 800 × 600
+desktop. Both hardware runs below used the same disposable guest and RAM
+writes. The firmware started the fans early in both runs.
+
+* The control boot measured responsive Explorer views at 32.671, 8.921
+  and 6.015 seconds. The first frame of the first window appeared at
+  19.375 seconds. In 180.11 seconds of complete reports, cooling waits
+  occupied 69.26 seconds, block handling 2.74 seconds and presentation
+  1.42 seconds. Actual waits averaged 2.503 ms on 2 ms requests. The
+  101 CPU samples, including boot, showed state 5 on the efficiency
+  cluster and state 14 on both performance clusters. These are hardware
+  state readings, not a measure of guest CPU utilization. The guest
+  exited normally, parked all 15 APs and closed power control. Receipt
+  SHA-256 `5601e845df8d547c8b0c83649503f05086e4b4b5deb5165191f1dc01373e46bf`.
+* The combination of adaptive cooling, the EFI timer experiment and
+  NEON display updates produced a first responsive view at 8.047 seconds.
+  The second request timed out. The last host samples showed instruction
+  progress but Windows stopped answering the console. The timed restart
+  found the disk channel open and the DVFS buffer had filled. The clean
+  completion check correctly rejected the run. This result does not
+  qualify the combination or isolate the cause. Keep all three options
+  off in regular builds. Receipt SHA-256
+  `ea731eca73f3b327d443ce6e2f9c3468845a1953265243f23dcc6415957e2f45`.
+
+After each boot the complete base, both map banks, 3,153 live lines,
+GPT pair and startup file hashes matched the preflight checks. No saved
+changes from the installed desktop were used as trial input.
+
+### Desktop presentation work
+
+A separate two-CPU host run of the same Windows edition opened and closed
+a real Explorer view through the console. The Metal adapter dispatched
+826 frames, including 820 partial updates, and verified 11 readbacks
+against integer CPU output. This is offscreen work on the development
+host. The [G15C compiler](../firmware/agx/present/COMPILER.md) produced
+identical code and bundle headers on repeat builds with Aurora Mesa
+`0c1abc0aaa158b7634f426c27fe46c9f6c8dc296`. The compiled kernel is
+776 bytes. No AGX submission or accelerated Windows desktop on the
+J516c has been verified.
+
+### Windows event log verification
+
+The next hardware boot used the control firmware and a fresh RAM seed
+with the Windows Event Log reader. The Windows 7 guest answered `system`
+in 340 ms and `application` in 346 ms over USB. Each inspected the most
+recent 256 records. The system reply identified event 7026. Application
+record 275 was already present in the original disk. Windows confirmed
+a responsive shell, acknowledged `done` and restarted normally. The
+receipt showed all workers parked, power close acknowledged and no lost
+frequency samples. Receipt SHA-256
+`d8bce642f813e18e625a465f9b53a0b0e8ab4c35d2cfd0a53cec9031361a8ad4`.
+
+The installed desktop was inspected separately while powered off. A
+read-only view combined the verified 24 GiB base with the published
+overlay lines. Its three Windows logs contained 445 additional System,
+88 Application and 18 Diagnostics-Performance records compared with the
+original image. The two new event 100 records measured 41,668 and
+82,222 ms of Explorer initialization. Those values describe logon, not
+subsequent launches of a folder. The installed system log identified
+`cdrom` in four service control events numbered 7026. The timing log
+flagged `services.exe` during both boots. The events alone do not
+establish which component caused the UI delay.
+
+### Standalone USB status
+
+A separate RAM test used the same Mu image as the installed status profile
+with the original cooling waits and display path. The host received 65
+samples, closed its reader, waited eight seconds, opened it again and
+received six more samples. The instruction counter advanced both during
+the gap and afterwards. The mode changed from 1024 × 768 to 800 × 600.
+All 71 samples had valid readings for all 16 core sensors. The largest
+sample was 69.3 °C. The test disconnected the reader in software and
+did not physically unplug the cable. These counters do not prove a
+responsive shell. Only the disposable console profile runs the Windows
+agent or permits diagnostic requests.

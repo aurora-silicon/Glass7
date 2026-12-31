@@ -8,6 +8,8 @@ import subprocess
 import sys
 import tempfile
 
+import profiles
+
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools/lab"))
 from session import CSM, PIN, TRACKPAD_SHA256, digest
@@ -30,8 +32,7 @@ def header(args):
         base = Path(temp) / "composed"
         prepare = [sys.executable, "-B", ROOT / "firmware/prepare.py", "--source",
                    args.source, "--out", base, "--smp-jit", "--cpus", "16", "--persistent"]
-        if args.trial_timing:
-            prepare.append("--trial-timing")
+        prepare.extend(profiles.flags(args))
         subprocess.run(prepare, check=True)
         for source in (base / "overlay").iterdir():
             if digest(source) != digest(args.build_tree / CSM / source.name):
@@ -40,8 +41,12 @@ def header(args):
     if sha256(image).hexdigest() != meta["firmware"]["sha256"] or sha256(touch).hexdigest() != TRACKPAD_SHA256:
         raise ValueError("firmware digest mismatch")
     with args.out.open("x") as dst:
+        if args.live_status:
+            dst.write("#define G7_LIVE_STATUS\n")
         if args.trial_capture:
             dst.write("#define G7_TRIAL_CAPTURE\n")
+        if args.trial_console:
+            dst.write("#define G7_TRIAL_CONSOLE\n")
         dst.write(f"#define G7_MU_BYTES {len(image)}\n")
         dst.write("static const u8 g7_mu_sha[] = {" + ",".join(map(str, sha256(image).digest())) + "};\n")
         dst.write("static const u8 g7_touch[] = {\n")
@@ -57,9 +62,11 @@ if __name__ == "__main__":
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--trial-capture", action="store_true",
                         help="private development boot only, retain the last 64 KiB of guest UART")
-    parser.add_argument("--trial-timing", action="store_true",
-                        help="verify Mu built with --trial-timing (requires --trial-capture)")
+    profiles.add_options(parser)
     args = parser.parse_args()
-    if args.trial_timing and not args.trial_capture:
+    profiles.validate_options(parser, args)
+    if args.live_status and args.trial_capture:
+        parser.error("--live-status excludes --trial-capture")
+    if args.trial_timing and not (args.trial_capture or args.live_status):
         parser.error("--trial-timing requires --trial-capture")
     header(args)

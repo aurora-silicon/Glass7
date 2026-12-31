@@ -1,0 +1,317 @@
+--- a/AuroraCsmUefiHost.c
++++ b/AuroraCsmUefiHost.c
+@@ -45,6 +45,7 @@
+ #include <Protocol/SimpleNetwork.h>
+ #include <Protocol/SimplePointer.h>
+ #include <Protocol/SimpleTextInEx.h>
++#include <Protocol/Timer.h>
+ 
+ #include <AuroraCsmCtl.h>
+ #include <AuroraCsmPostScreen.h>
+@@ -54,6 +55,9 @@
+ #include "AuroraCsmMachine.h"
+ 
+ STATIC EFI_GUID  mAuroraBiosCfgGuid = AURORA_BIOS_CONFIG_GUID_INIT;
++// AuroraCsm.inf omits gEfiTimerArchProtocolGuid from [Protocols], so resolve
++// EFI_TIMER_ARCH_PROTOCOL directly using the PI specification GUID.
++STATIC EFI_GUID  mTimerArchProtocolGuid = EFI_TIMER_ARCH_PROTOCOL_GUID;
+ 
+ // ---------------------------------------------------------------------------
+ // ISO Backing Store (4-Tier Architecture-Agnostic Storage Bridge + LRU Cache)
+@@ -191,6 +195,16 @@
+   UINT64                             PowerDelay;
+   EFI_EVENT                          PowerTimer;
+   BOOLEAN                            PowerTimerReady;
++  UINT64                             PowerTimerArmedNs;
++  EFI_TIMER_ARCH_PROTOCOL            *FineTimerArch;
++  UINT64                             FineTimerOrig;
++  UINT64                             FineTimerWaits;
++  UINT64                             FineTimerRearms;
++  UINT64                             FineTimerEarly;
++  CONST CHAR8                        *FineTimerState;
++  BOOLEAN                            FineTimerActive;
++  BOOLEAN                            FineTimerAttempted;
++  BOOLEAN                            FineTimerExitLogged;
+   BOOLEAN                            PowerSessionOpen;
+   BOOLEAN                            PowerReleased;
+   BOOLEAN                            PowerRepublish;
+@@ -2122,6 +2136,151 @@
+   }
+   DEBUG ((DEBUG_ERROR, "[CSM-POWER] close ack=%u\r\n", Ack ? 1u : 0u));
+   return Ack;
++}
++
++// Best-effort 1 ms UEFI timer tick while CSM runs so 2 ms cooling pauses do
++// not overrun onto the default 10 ms DXE tick. Preserve and restore on every
++// exit, never slow a faster timer, and roll back if the readiness probe stalls.
++#define G7_FINE_TIMER_TARGET_100NS  10000ULL     // 1 ms in 100 ns units
++#define G7_FINE_TIMER_PROBE_NS      50000000ULL  // 50 ms probe rollback bound
++
++STATIC
++VOID
++G7ApplyFineTimer (
++  IN OUT UEFI_CSM_HOST_CTX  *H,
++  IN     CSM_BOOT_MODE      BootMode
++  )
++{
++  EFI_TIMER_ARCH_PROTOCOL  *TimerArch = NULL;
++  EFI_STATUS               Status;
++  EFI_STATUS               ReadSt;
++  UINT64                   OrigPeriod = 0ULL;
++  UINT64                   CurPeriod  = 0ULL;
++
++  if (H == NULL || gBS == NULL ||
++      ((H->AuraCaps & AURORA_CSM_CTL_CAP_POWER) == 0ULL) ||
++      BootMode != CSM_BOOT_LEGACY_BIOS) {
++    return;
++  }
++
++  H->FineTimerAttempted = TRUE;
++  H->FineTimerState     = "skip";
++
++  if (!GetInterruptState () || H->TimerFreq < 1000000ULL ||
++      H->TimerFreq > (MAX_UINT64 / G7_FINE_TIMER_TARGET_100NS)) {
++    DEBUG ((DEBUG_ERROR, "[G7TIMER] apply=skip reason=precond irq=%u freq=%Lu\r\n",
++            GetInterruptState () ? 1u : 0u, H->TimerFreq));
++    return;
++  }
++
++  Status = gBS->LocateProtocol (&mTimerArchProtocolGuid, NULL, (VOID **)&TimerArch);
++  if (EFI_ERROR (Status) || TimerArch == NULL ||
++      TimerArch->GetTimerPeriod == NULL || TimerArch->SetTimerPeriod == NULL) {
++    DEBUG ((DEBUG_ERROR, "[G7TIMER] apply=skip reason=locate status=0x%lx\r\n",
++            (UINT64)Status));
++    return;
++  }
++
++  Status = TimerArch->GetTimerPeriod (TimerArch, &OrigPeriod);
++  if (EFI_ERROR (Status) || OrigPeriod == 0ULL ||
++      OrigPeriod > (MAX_UINT64 / H->TimerFreq)) {
++    DEBUG ((DEBUG_ERROR, "[G7TIMER] apply=skip reason=get status=0x%lx orig=%Lu\r\n",
++            (UINT64)Status, OrigPeriod));
++    return;
++  }
++
++  if (OrigPeriod <= G7_FINE_TIMER_TARGET_100NS) {
++    H->FineTimerState = "keep";
++    DEBUG ((DEBUG_ERROR, "[G7TIMER] apply=keep orig=%Lu target=%Lu\r\n",
++            OrigPeriod, G7_FINE_TIMER_TARGET_100NS));
++    return;
++  }
++
++  Status = TimerArch->SetTimerPeriod (TimerArch, G7_FINE_TIMER_TARGET_100NS);
++  if (EFI_ERROR (Status)) {
++    H->FineTimerState = "err";
++    DEBUG ((DEBUG_ERROR, "[G7TIMER] apply=err status=0x%lx orig=%Lu target=%Lu\r\n",
++            (UINT64)Status, OrigPeriod, G7_FINE_TIMER_TARGET_100NS));
++    return;
++  }
++
++  ReadSt = TimerArch->GetTimerPeriod (TimerArch, &CurPeriod);
++  if (EFI_ERROR (ReadSt) || CurPeriod == 0ULL || CurPeriod > OrigPeriod) {
++    EFI_STATUS  RevSt = TimerArch->SetTimerPeriod (TimerArch, OrigPeriod);
++    H->FineTimerState = "revert";
++    DEBUG ((DEBUG_ERROR, "[G7TIMER] apply=revert read=0x%lx orig=%Lu cur=%Lu rev=0x%lx\r\n",
++            (UINT64)ReadSt, OrigPeriod, CurPeriod, (UINT64)RevSt));
++    return;
++  }
++
++  if (CurPeriod == OrigPeriod) {
++    H->FineTimerState = "unchanged";
++    DEBUG ((DEBUG_ERROR, "[G7TIMER] apply=unchanged orig=%Lu cur=%Lu target=%Lu\r\n",
++            OrigPeriod, CurPeriod, G7_FINE_TIMER_TARGET_100NS));
++    return;
++  }
++
++  H->FineTimerArch   = TimerArch;
++  H->FineTimerOrig   = OrigPeriod;
++  H->FineTimerActive = TRUE;
++  H->FineTimerState  = "active";
++  DEBUG ((DEBUG_ERROR, "[G7TIMER] apply=ok orig=%Lu cur=%Lu target=%Lu\r\n",
++          OrigPeriod, CurPeriod, G7_FINE_TIMER_TARGET_100NS));
++}
++
++STATIC
++VOID
++G7RestoreFineTimer (
++  IN OUT UEFI_CSM_HOST_CTX  *H,
++  IN     CONST CHAR8        *Reason,
++  IN     BOOLEAN            FinalExit
++  )
++{
++  if (H == NULL) {
++    return;
++  }
++
++  if (H->FineTimerActive && H->FineTimerArch != NULL && H->FineTimerOrig != 0ULL) {
++    EFI_TIMER_ARCH_PROTOCOL  *TimerArch = H->FineTimerArch;
++    UINT64                   OrigPeriod = H->FineTimerOrig;
++    UINT64                   CurPeriod  = 0ULL;
++    EFI_STATUS               Status;
++    EFI_STATUS               ReadSt;
++    BOOLEAN                  Ok;
++
++    H->FineTimerActive = FALSE;
++    H->FineTimerArch   = NULL;
++    H->FineTimerOrig   = 0ULL;
++
++    Status = TimerArch->SetTimerPeriod (TimerArch, OrigPeriod);
++    ReadSt = (TimerArch->GetTimerPeriod != NULL)
++             ? TimerArch->GetTimerPeriod (TimerArch, &CurPeriod)
++             : EFI_UNSUPPORTED;
++    Ok = !EFI_ERROR (Status) && !EFI_ERROR (ReadSt) && (CurPeriod == OrigPeriod);
++    if (FinalExit) {
++      H->FineTimerState      = Ok ? "restored" : "restore-err";
++      H->FineTimerExitLogged = TRUE;
++      DEBUG ((DEBUG_ERROR,
++              "[G7TIMER] restore=%a reason=%a status=0x%lx read=0x%lx orig=%Lu cur=%Lu waits=%Lu rearm=%Lu early=%Lu\r\n",
++              Ok ? "ok" : "err", Reason, (UINT64)Status, (UINT64)ReadSt,
++              OrigPeriod, CurPeriod, H->FineTimerWaits, H->FineTimerRearms, H->FineTimerEarly));
++    } else {
++      H->FineTimerState = Ok ? "rolled-back" : "rollback-err";
++      DEBUG ((DEBUG_ERROR,
++              "[G7TIMER] restore=%a reason=%a status=0x%lx read=0x%lx orig=%Lu cur=%Lu\r\n",
++              Ok ? "ok" : "err", Reason, (UINT64)Status, (UINT64)ReadSt,
++              OrigPeriod, CurPeriod));
++    }
++    return;
++  }
++
++  if (FinalExit && H->FineTimerAttempted && !H->FineTimerExitLogged) {
++    H->FineTimerExitLogged = TRUE;
++    DEBUG ((DEBUG_ERROR,
++            "[G7TIMER] exit state=%a waits=%Lu rearm=%Lu early=%Lu\r\n",
++            H->FineTimerState != NULL ? H->FineTimerState : "none",
++            H->FineTimerWaits, H->FineTimerRearms, H->FineTimerEarly));
++  }
+ }
+ 
+ STATIC
+@@ -2135,7 +2294,9 @@
+     gBS->CloseEvent (H->PowerTimer);
+     H->PowerTimer = NULL;
+     H->PowerTimerReady = FALSE;
++    H->PowerTimerArmedNs = 0ULL;
+   }
++  G7RestoreFineTimer (H, "exit", TRUE);
+ }
+ 
+ // Compute conservative CSM workload delay in 100 ns units (4 ms guest slice).
+@@ -2221,30 +2382,83 @@
+   // Delay the next slice of guest work while hot. Use a firmware timer that
+   // has already fired successfully on this boot. Never spin in the guest.
+   if ((H->PowerDelay != 0ULL) && (H->PowerTimer != NULL) && GetInterruptState ()) {
++#if defined(__aarch64__) || defined(_M_ARM64)
++    UINT64   SavedVbar = 0ULL;
++    BOOLEAN  SwappedVbar = FALSE;
++    if (H->Machine->HwMmuEnabled && H->Machine->HwMmuOrigVbarEl1 != 0ULL) {
++      __asm__ volatile ("mrs %0, vbar_el1" : "=r" (SavedVbar));
++      if (SavedVbar != H->Machine->HwMmuOrigVbarEl1) {
++        __asm__ volatile ("msr vbar_el1, %0\n\tisb"
++                          : : "r" (H->Machine->HwMmuOrigVbarEl1) : "memory");
++        SwappedVbar = TRUE;
++        (VOID)QueryAuraCsmCaps (NULL, NULL, NULL);
++      }
++    }
++#endif
+     if (!H->PowerTimerReady && !EFI_ERROR (gBS->CheckEvent (H->PowerTimer))) {
+       H->PowerTimerReady = TRUE;
+       DEBUG ((DEBUG_ERROR, "[G7] EFI cooling timer ready\r\n"));
++    }
++    if (!H->PowerTimerReady && H->FineTimerActive && H->PowerTimerArmedNs != 0ULL) {
++      UINT64 ProbeNowNs = UefiNowNs (H);
++      if (ProbeNowNs >= H->PowerTimerArmedNs &&
++          (ProbeNowNs - H->PowerTimerArmedNs >= G7_FINE_TIMER_PROBE_NS)) {
++        G7RestoreFineTimer (H, "probe-timeout", FALSE);
++        (VOID)gBS->SetTimer (H->PowerTimer, TimerCancel, 0ULL);
++        (VOID)gBS->CheckEvent (H->PowerTimer);
++        if (!EFI_ERROR (gBS->SetTimer (H->PowerTimer, TimerRelative, 10000ULL))) {
++          H->PowerTimerArmedNs = UefiNowNs (H);
++        } else {
++          H->PowerTimerArmedNs = 0ULL;
++        }
++      }
+     }
++    if (H->PowerTimerReady) {
++      // DXE Core SetTimer does not clear SignalCount; cancel and drain any
++      // stale signal before arming so a wait can never exit early.
++      (VOID)gBS->SetTimer (H->PowerTimer, TimerCancel, 0ULL);
++      (VOID)gBS->CheckEvent (H->PowerTimer);
++    }
+     if (H->PowerTimerReady &&
+         !EFI_ERROR (gBS->SetTimer (H->PowerTimer, TimerRelative, H->PowerDelay))) {
+       // Mu's WaitForEvent can busy-poll without EFI_CPU2_PROTOCOL.
+       // Only sleep with IRQs enabled and a timer proven on this boot.
+       // Recheck after unrelated IRQs and renew the guest input slice.
+       __atomic_store_n (&H->Machine->GxpCooling, 1u, __ATOMIC_RELEASE);
++      UINT64 Requested = H->PowerDelay * 100ULL;
+       UINT64 StartNs = UefiNowNs (H);
+-      while (GetInterruptState () &&
+-             (UefiNowNs (H) - StartNs < H->PowerDelay * 100ULL) &&
+-             (gBS->CheckEvent (H->PowerTimer) == EFI_NOT_READY)) {
++      while (GetInterruptState ()) {
++        UINT64 CurNs = UefiNowNs (H);
++        UINT64 WaitNs = (CurNs >= StartNs) ? (CurNs - StartNs) : 0ULL;
++        if (WaitNs >= Requested) {
++          break;
++        }
++        EFI_STATUS EvSt = gBS->CheckEvent (H->PowerTimer);
++        if (EvSt == EFI_SUCCESS) {
++          // EFI system time can pass TriggerTime early on tick quantization
++          // or deferred catch-up; re-arm for the remaining time instead of
++          // finishing early or busy-spinning.
++          UINT64 Rem100Ns = (Requested - WaitNs + 99ULL) / 100ULL;
++          if (EFI_ERROR (gBS->SetTimer (H->PowerTimer, TimerRelative, MAX (Rem100Ns, 1ULL)))) {
++            break;
++          }
++          ++H->FineTimerRearms;
++        } else if (EvSt != EFI_NOT_READY) {
++          break;
++        }
+         CpuSleep ();
+       }
++      (VOID)gBS->SetTimer (H->PowerTimer, TimerCancel, 0ULL);
++      (VOID)gBS->CheckEvent (H->PowerTimer);
+       NowNs = UefiNowNs (H);
+       __atomic_store_n (&H->Machine->GxpCooling, 0u, __ATOMIC_RELEASE);
+       CsmWakeEvent ();
+       H->Machine->LastPollNs = NowNs;
+       // Only count waits which actually armed. PowerDelay uses 100 ns units.
+-      UINT64 Requested = H->PowerDelay * 100ULL;
+-      UINT64 Elapsed = NowNs - StartNs;
++      UINT64 Elapsed = (NowNs >= StartNs) ? (NowNs - StartNs) : 0ULL;
+       UINT64 Overrun = Elapsed > Requested ? Elapsed - Requested : 0;
++      if (Elapsed < Requested) ++H->FineTimerEarly;
++      ++H->FineTimerWaits;
+       G7RequestNs += Requested;
+       G7PauseNs += Elapsed;
+       G7PauseMax = MAX (G7PauseMax, Elapsed);
+@@ -2252,6 +2466,11 @@
+       if (Overrun >= 1000000ULL) ++G7Overruns;
+       ++G7PauseCalls;
+     }
++#if defined(__aarch64__) || defined(_M_ARM64)
++    if (SwappedVbar) {
++      __asm__ volatile ("msr vbar_el1, %0\n\tisb" : : "r" (SavedVbar) : "memory");
++    }
++#endif
+   }
+ 
+   // Once the operator explicitly releases SMC (|), never re-open the EL2
+@@ -2326,6 +2545,8 @@
+       if (EFI_ERROR (gBS->SetTimer (H->PowerTimer, TimerRelative, 10000ULL))) {
+         gBS->CloseEvent (H->PowerTimer);
+         H->PowerTimer = NULL;
++      } else {
++        H->PowerTimerArmedNs = UefiNowNs (H);
+       }
+     }
+   }
+@@ -3537,6 +3758,7 @@
+     Ops.HwMmuArena[v] = H->HwMmuArena[v];
+   }
+ 
++  G7ApplyFineTimer (H, BootMode);
+   UINT32 RestartCount = 0;
+ RestartGuest:
+   if (!CsmMachineInit (M, &Ops, (CSM_U8 *)(UINTN)RamAddr, RamBytes,

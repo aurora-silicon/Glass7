@@ -15,6 +15,14 @@ build/g7pnp-x64.exe: tools/g7pnp.c
 	mkdir -p build
 	$(CC64) $(FLAGS) -Wl,--entry,entry -o $@ $< $(LIBS)
 
+.PHONY: console-x64
+console-x64: build/x64/G7CON.EXE
+
+build/x64/G7CON.EXE: tools/console/g7console.c
+	mkdir -p build/x64
+	$(CC64) -Os -Werror -Wl,--no-insert-timestamp -fno-builtin -Wall -Wextra -nostdlib \
+	    -Wl,--entry,entry -Wl,--subsystem,console -o $@ $< -lntdll -luser32 -ladvapi32 -lkernel32
+
 .PHONY: lab-x64
 lab-x64: build/g7pnp-x64.exe build/x64/G7REPORT.EXE build/x64/G7WORK.EXE build/x64/G7INPUT.EXE
 

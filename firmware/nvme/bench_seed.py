@@ -1,0 +1,61 @@
+"""Encode a small disposable guest delta, bound to an existing Glass7 seal."""
+import argparse
+from hashlib import sha256
+import os
+from pathlib import Path
+import struct
+
+from bind import IMAGE, SECTOR, require
+
+LINE = 65536
+UNIT = 512
+
+
+def array(name, data):
+    rows = [",".join(map(str, data[i:i+32])) for i in range(0, len(data), 32)]
+    return "static const u8 " + name + "[] = {\n" + ",\n".join(rows) + "\n};\n"
+
+
+def generate(base, bench, seal_file, output):
+    for path, size in ((base, IMAGE), (bench, IMAGE), (seal_file, SECTOR)):
+        require(not path.is_symlink() and path.is_file() and path.stat().st_size == size,
+                "expected regular inputs with exact sizes")
+    require(not ((base.stat().st_mode | bench.stat().st_mode) & 0o222), "read-only images required")
+    require(not output.resolve().is_relative_to(Path(__file__).resolve().parents[2]),
+            "keep the seed outside the repository")
+    seal = seal_file.read_bytes()
+    require(struct.unpack_from("<8sII", seal) == (b"G7NVME01", SECTOR, 256) and
+            struct.unpack_from("<Q", seal, 24)[0] == IMAGE, "invalid seal")
+    original, seeded, changed = sha256(), sha256(), sha256()
+    data, indices = bytearray(), []
+    with base.open("rb") as a, bench.open("rb") as b:
+        for offset in range(0, IMAGE, LINE):
+            old, new = a.read(LINE), b.read(LINE)
+            require(len(old) == len(new) == LINE, "short disk read")
+            original.update(old)
+            seeded.update(new)
+            if old == new:
+                continue
+            require(offset > 0, "changed boot line")
+            changed.update(new)
+            for i in range(0, LINE, UNIT):
+                if old[i:i+UNIT] != new[i:i+UNIT]:
+                    indices.append((offset + i) // UNIT)
+                    require(len(indices) <= 512, "image delta exceeds 256 KiB")
+                    data.extend(new[i:i+UNIT])
+    require(indices and original.digest() == seal[48:80], "empty delta or wrong base image")
+    os.umask(0o077)
+    with output.open("x") as dst:
+        dst.write(array("g7_seed_seal", sha256(seal).digest()))
+        dst.write(array("g7_seed_hash", changed.digest()))
+        dst.write("static const u32 g7_sector[] = {" + ",".join(map(str, indices)) + "};\n")
+        dst.write(array("g7_seed", data))
+    print(f"sectors={len(indices)} image_sha256={seeded.hexdigest()}")
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser(description=__doc__)
+    for key in ("base", "bench", "seal", "out"):
+        p.add_argument("--" + key, type=Path, required=True)
+    args = p.parse_args()
+    generate(args.base, args.bench, args.seal, args.out)
