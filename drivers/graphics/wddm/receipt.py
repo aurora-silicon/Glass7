@@ -196,6 +196,9 @@ def check(guest, bench=None, board=None, previous=None, *, native=False):
             created = [hr("d3d9_" + stage + "_hr") for stage in ("vdecl", "vs", "ps")]
             details["shader_verified"] = (details["passed"] and details["d3d9_shader"]["passed"]
                                           and created == ["0x00000000"] * 3 and flag("d3d9_shader_ok"))
+        if any(line.startswith("d3d9_linear_") for line in lines):
+            details["linear_verified"] = (details["passed"] and hr("d3d9_linear_hr") == "0x00000000"
+                                          and number("d3d9_linear_px_match") == 7)
         result["direct3d"] = details
         result["aero_verified"] = (details["shader_verified"]
                                    and details["composed"] and details["aero"]
@@ -233,6 +236,8 @@ if __name__ == "__main__":
     group.add_argument("--bench", type=Path, help="Aurora Metal bench log")
     group.add_argument("--board", type=Path, help="paired J516c RAM receipt including UART")
     parser.add_argument("--previous", type=Path, help="prior firmware record for freshness check")
+    parser.add_argument("--require-linear", action="store_true",
+                        help="require all seven 2D texture filtering samples and Present")
     parser.add_argument("--require-native", action="store_true",
                         help="require all ten native masks and both Windows draw receipts")
     parser.add_argument("--require-d3d", action="store_true",
@@ -248,6 +253,8 @@ if __name__ == "__main__":
         result = check(args.guest, args.bench, args.board, args.previous, native=args.require_native)
         if args.require_d3d or args.require_shader or args.require_aero:
             result["passed"] &= result.get("direct3d", {}).get("passed", False)
+        if args.require_linear:
+            result["passed"] &= result.get("direct3d", {}).get("linear_verified", False)
         if args.require_shader:
             result["passed"] &= result.get("direct3d", {}).get("shader_verified", False)
         if args.require_aero:

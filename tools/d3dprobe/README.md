@@ -137,3 +137,11 @@ are ever logged.
   - `probe_ms`: elapsed wall time in milliseconds.
   - `probe_pass`: `1` if all active gates passed, else `0`.
   - `probe_complete`: always `1` on the final line of a complete run.
+
+Use `--require-linear` for a separate D3D9 texture check after the shader
+draw. The probe draws a textured quad and reads back four texel centers,
+two edge midpoints and the four-way average. It requires
+`d3d9_linear_px_match=7` and `d3d9_linear_hr=0x00000000`. The PS20
+disposable media includes this check. Pass `--require-linear` to the
+WDDM receipt tool to enforce it when replaying a capture. It tests
+magnification on the software sampler and does not qualify GPU texturing.

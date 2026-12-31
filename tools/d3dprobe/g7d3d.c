@@ -152,6 +152,7 @@ typedef struct {
     int      require_aero;
     int      require_wddm;
     int      require_shader;
+    int      require_linear;
     int      require_system_d3d9;
     int      require_hw_vp;
 } G7D3D_OPTS;
@@ -298,6 +299,7 @@ typedef struct {
     uint32_t d3d9_shader_px_ok;
     uint32_t d3d9_shader_present_hr;
     uint32_t d3d9_shader_ok;
+    uint32_t linear_hr, linear_match;
     uint32_t d3d9_hal_ok;
 
     /* Direct3D 9Ex */
@@ -679,6 +681,8 @@ static int parse_cli(void) {
             g_ctx.opts.require_wddm = 1;
         } else if (wstr_ieq_lit(arg, alen, "require-shader")) {
             g_ctx.opts.require_shader = 1;
+        } else if (wstr_ieq_lit(arg, alen, "require-linear")) {
+            g_ctx.opts.require_linear = 1;
         } else if (wstr_ieq_lit(arg, alen, "require-system-d3d9")) {
             g_ctx.opts.require_system_d3d9 = 1;
         } else if (wstr_ieq_lit(arg, alen, "require-hw-vp")) {
@@ -1582,6 +1586,58 @@ static uint32_t detect_sw_renderer_ident(const D3DADAPTER_IDENTIFIER9 *id) {
 
 /* ---- Subsystems 5 & 6: Direct3D 9 HAL & Direct3D 9Ex Probe ---- */
 
+/* Full-screen XYZRHW quad. At Win7 D3D9 integer pixel centers the two
+ * texels on each axis are centered at 32 and 96, with a 50/50 mix at 64. */
+static HRESULT probe_linear_filter(IDirect3DDevice9 *dev, uint32_t *match) {
+    struct tex_vertex { float x, y, z, rhw, u, v; };
+    static const struct tex_vertex quad[] = {
+        {0, 0, 0.5f, 1, 0, 0}, {128, 0, 0.5f, 1, 1, 0},
+        {0, 128, 0.5f, 1, 0, 1}, {128, 128, 0.5f, 1, 1, 1}
+    };
+    static const G7_PX_EXPECT samples[] = {
+        {32, 32, 255, 0, 0}, {96, 32, 0, 255, 0},
+        {32, 96, 0, 0, 255}, {96, 96, 255, 255, 255},
+        {64, 32, 128, 128, 0}, {32, 64, 128, 0, 128},
+        {64, 64, 128, 128, 128}
+    };
+    IDirect3DTexture9 *tex = NULL;
+    D3DLOCKED_RECT lr;
+    HRESULT hr = IDirect3DDevice9_CreateTexture(dev, 2, 2, 1, 0, D3DFMT_A8R8G8B8,
+                                                 D3DPOOL_MANAGED, &tex, NULL);
+    if (FAILED(hr) || !tex) return FAILED(hr) ? hr : E_FAIL;
+#define G7_FILTER_STEP(call) do { hr = (call); if (FAILED(hr)) goto done; } while (0)
+    G7_FILTER_STEP(IDirect3DTexture9_LockRect(tex, 0, &lr, NULL, 0));
+    if (!lr.pBits || lr.Pitch < 8) {
+        IDirect3DTexture9_UnlockRect(tex, 0);
+        hr = E_FAIL;
+        goto done;
+    }
+    DWORD *row = (DWORD *)lr.pBits;
+    row[0] = 0xffff0000u; row[1] = 0xff00ff00u;
+    row = (DWORD *)((BYTE *)lr.pBits + lr.Pitch);
+    row[0] = 0xff0000ffu; row[1] = 0xffffffffu;
+    G7_FILTER_STEP(IDirect3DTexture9_UnlockRect(tex, 0));
+    setup_common_d3d_states(dev);
+    G7_FILTER_STEP(IDirect3DDevice9_SetFVF(dev, D3DFVF_XYZRHW | D3DFVF_TEX1));
+    G7_FILTER_STEP(IDirect3DDevice9_SetTexture(dev, 0, (IDirect3DBaseTexture9 *)tex));
+    G7_FILTER_STEP(IDirect3DDevice9_SetTextureStageState(dev, 0, D3DTSS_COLORARG1, D3DTA_TEXTURE));
+    G7_FILTER_STEP(IDirect3DDevice9_SetSamplerState(dev, 0, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR));
+    G7_FILTER_STEP(IDirect3DDevice9_SetSamplerState(dev, 0, D3DSAMP_MINFILTER, D3DTEXF_LINEAR));
+    G7_FILTER_STEP(IDirect3DDevice9_Clear(dev, 0, NULL, D3DCLEAR_TARGET, 0xff102030u, 1, 0));
+    G7_FILTER_STEP(IDirect3DDevice9_BeginScene(dev));
+    hr = IDirect3DDevice9_DrawPrimitiveUP(dev, D3DPT_TRIANGLESTRIP, 2, quad, sizeof(quad[0]));
+    HRESULT end = IDirect3DDevice9_EndScene(dev);
+    if (FAILED(hr)) goto done;
+    if (FAILED(end)) { hr = end; goto done; }
+    G7_FILTER_STEP(verify_backbuffer_pixels(dev, samples, 7, NULL, match));
+    hr = IDirect3DDevice9_Present(dev, NULL, NULL, NULL, NULL);
+done:
+    IDirect3DDevice9_SetTexture(dev, 0, NULL);
+    IDirect3DTexture9_Release(tex);
+    return hr;
+#undef G7_FILTER_STEP
+}
+
 static void run_d3d9_device_tests(IDirect3DDevice9 *dev) {
     HRESULT hr;
 
@@ -1829,6 +1885,8 @@ static void probe_d3d9_and_ex(HWND hwnd) {
 
             if (dev) {
                 run_d3d9_device_tests(dev);
+                if (g_ctx.opts.require_linear)
+                    g_ctx.rep.linear_hr = (uint32_t)probe_linear_filter(dev, &g_ctx.rep.linear_match);
                 IDirect3DDevice9_Release(dev);
                 dev = NULL;
             }
@@ -2000,6 +2058,7 @@ static void compute_summary(ULONGLONG start_tick) {
     if (g_ctx.opts.require_aero && !r->aero_glass_ok) pass = 0;
     if (g_ctx.opts.require_wddm && !(r->wddm_detected && r->d3d9ex_ok)) pass = 0;
     if (g_ctx.opts.require_shader && !r->d3d9_shader_ok) pass = 0;
+    if (g_ctx.opts.require_linear && (r->linear_hr != S_OK || r->linear_match != 7u)) pass = 0;
     if (g_ctx.opts.require_system_d3d9 && !r->d3d9_system) pass = 0;
     if (g_ctx.opts.require_hw_vp && !(r->d3d9_vp_mode == G7D3D_VP_HW && r->d3d9_hw_capable)) pass = 0;
 
@@ -2149,6 +2208,10 @@ static void format_report(void) {
     kv_u32("d3d9_shader_px_ok", r->d3d9_shader_px_ok);
     kv_hex("d3d9_shader_present_hr", r->d3d9_shader_present_hr);
     kv_u32("d3d9_shader_ok", r->d3d9_shader_ok);
+    if (g_ctx.opts.require_linear) {
+        kv_hex("d3d9_linear_hr", r->linear_hr);
+        kv_u32("d3d9_linear_px_match", r->linear_match);
+    }
     kv_u32("d3d9_hal_ok", r->d3d9_hal_ok);
 
     /* Direct3D 9Ex */
@@ -2207,6 +2270,7 @@ static void init_unattempted_statuses(void) {
     r->d3d9_vdecl_hr         = 0xFFFFFFFFu;
     r->d3d9_vs_hr            = 0xFFFFFFFFu;
     r->d3d9_ps_hr            = 0xFFFFFFFFu;
+    r->linear_hr = 0xFFFFFFFFu;
     r->d3d9_shader_draw_hr   = 0xFFFFFFFFu;
     r->d3d9_shader_readback_hr = 0xFFFFFFFFu;
     r->d3d9_shader_present_hr  = 0xFFFFFFFFu;

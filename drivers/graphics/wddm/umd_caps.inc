@@ -158,12 +158,17 @@ static void g7_umd_fill_d3d9_caps(D3DCAPS9 *c) {
     c->MaxVertexShaderConst = 0u;
 #ifdef G7_LAB_PS20
     /* Only enable in the dedicated shader lab. The interpreter rejects
-       unsupported programs at creation and has one 2D texture input. */
+       unsupported programs at creation and has one 2D texture input.
+       Linear filtering is implemented for supported 2D XRGB/ARGB textures;
+       mip, anisotropic, cube, volume, vertex-texture and StretchRect linear
+       filter caps remain disabled. */
     c->PrimitiveMiscCaps |= G7_D3DPMISCCAPS_FOGINFVF;
     c->PixelShaderVersion = D3DPS_VERSION(2u, 0u);
     c->PixelShader1xMaxValue = 8.0f;
     c->PS20Caps.NumTemps = D3DPS20_MIN_NUMTEMPS;
     c->PS20Caps.NumInstructionSlots = D3DPS20_MIN_NUMINSTRUCTIONSLOTS;
+    c->TextureFilterCaps |= D3DPTFILTERCAPS_MINFLINEAR |
+                            D3DPTFILTERCAPS_MAGFLINEAR;
 #else
     c->PixelShaderVersion = D3DPS_VERSION(0u, 0u);
 #endif

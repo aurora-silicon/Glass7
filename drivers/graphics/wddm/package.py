@@ -63,6 +63,7 @@ def sign_media(out, work, panel, ps20):
             text = text.replace("YResolution,0x00010001,600", "YResolution,0x00010001,1117")
         if ps20 and name == "run.cmd":
             text = text.replace("D3DCHECK.EXE --timeout:", "D3DCHECK.EXE --request-composition --timeout:")
+            text = text.replace("--require-wddm >graphics.txt", "--require-wddm --require-linear >graphics.txt")
         text = text.replace("@CERT@", hashlib.sha1(cert.read_bytes()).hexdigest().upper())
         (out / name).write_bytes(text.replace("\n", "\r\n").encode("ascii"))
     unsigned, signed = work / "unsigned.cat", out / "g7w11.cat"

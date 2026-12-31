@@ -728,11 +728,17 @@ typedef struct {
     BOOLEAN use_tex0;
 } G7_RASTER_CTX;
 
+static UINT32 umd_pack_color(FLOAT r, FLOAT g, FLOAT b, FLOAT a) {
+    return (umd_f_to_u8(a) << 24u) | (umd_f_to_u8(r) << 16u) |
+           (umd_f_to_u8(g) << 8u) | umd_f_to_u8(b);
+}
+
 static INT umd_floor_to_int(FLOAT x) {
     INT i = (INT)x;
     return ((FLOAT)i > x) ? (i - 1) : i;
 }
 
+#ifndef G7_LAB_PS20
 static UINT32 umd_sample_tex0(const G7_RASTER_CTX *rc, const G7_PIPELINE_STATE *st,
                               FLOAT u, FLOAT v) {
     if (!rc->tex_ptr || rc->tex_width == 0u || rc->tex_height == 0u)
@@ -779,6 +785,339 @@ static UINT32 umd_sample_tex0(const G7_RASTER_CTX *rc, const G7_PIPELINE_STATE *
         px |= 0xFF000000u;
     return px;
 }
+#else
+/* ---- PS20=1 2D XRGB/ARGB Texture Sampler (Point + Bilinear, Min vs Mag) ----
+ *
+ * Failure modes & invariants:
+ * - Default package stability: gated strictly under G7_LAB_PS20.
+ * - Texel center offset: bilinear maps x = u * W - 0.5, y = v * H - 0.5 so
+ *   texel centers (i + 0.5) / W hit exact integer i with zero blur.
+ * - Edge addressing: resolves U and V independently (INDEPENDENTUV) across
+ *   WRAP, MIRROR, CLAMP, and BORDER. BORDER evaluates per-tap membership so
+ *   (-0.5/W, +0.5/W) and (1 - 0.5/W, 1 + 0.5/W) blend smoothly with BORDERCOLOR;
+ *   WRAP wraps tap indices modulo dim; MIRROR reflects across integer edges;
+ *   CLAMP clamps tap indices to [0, dim - 1]. All modes handle dim == 1 and NPOT.
+ * - Invalid coordinates: NaN / +/-Inf never reach integer casts and fall back
+ *   to BORDERCOLOR; large finite values are clamped (CLAMP), marked border
+ *   (BORDER), or folded cleanly without INT overflow (WRAP/MIRROR).
+ * - Format alpha: X8R8G8B8 forces fetched texel alpha to 0xFF before blending;
+ *   A8R8G8B8 interpolates alpha bilinearly; BORDERCOLOR keeps its ARGB alpha.
+ * - Min vs Mag: when MINFILTER != MAGFILTER, compares isotropic squared scale
+ *   rho^2 = max(|d(uW,vH)/dx|^2, |d(uW,vH)/dy|^2) against 2^(-2*bias) * (1+1e-6),
+ *   combining D3DDDITSS_MIPMAPLODBIAS and texldb coord.w bias; exact 1:1 maps
+ *   to MAG. Zero derivative overhead when MINFILTER == MAGFILTER.
+ */
+
+typedef struct {
+    FLOAT   du_dx;
+    FLOAT   dv_dx;
+    FLOAT   du_dy;
+    FLOAT   dv_dy;
+    BOOLEAN valid;
+} G7_TEX_DERIV;
+
+static BOOLEAN umd_is_finite_f(FLOAT x) {
+    return ((umd_ps_f2u(x) & 0x7F800000u) != 0x7F800000u) ? TRUE : FALSE;
+}
+
+static BOOLEAN umd_is_finite_d(double x) {
+    return ((umd_ps_d2u(x) & 0x7FF0000000000000ULL) != 0x7FF0000000000000ULL) ? TRUE : FALSE;
+}
+
+static void umd_unpack_argb(UINT32 px, FLOAT out[4]) {
+    out[0] = (FLOAT)((px >> 16u) & 0xFFu) * (1.0f / 255.0f);
+    out[1] = (FLOAT)((px >>  8u) & 0xFFu) * (1.0f / 255.0f);
+    out[2] = (FLOAT)( px         & 0xFFu) * (1.0f / 255.0f);
+    out[3] = (FLOAT)((px >> 24u) & 0xFFu) * (1.0f / 255.0f);
+}
+
+static UINT32 umd_fetch_texel(const G7_RASTER_CTX *rc, UINT x, UINT y,
+                              BOOLEAN is_border, UINT32 border) {
+    if (is_border)
+        return border;
+    const UINT32 *row = (const UINT32 *)(rc->tex_ptr + (SIZE_T)y * (SIZE_T)rc->tex_pitch);
+    UINT32 px = row[x];
+    if (rc->tex_is_xrgb)
+        px |= 0xFF000000u;
+    return px;
+}
+
+static BOOLEAN umd_tex_axis_point(FLOAT c, UINT addr, UINT dim,
+                                  UINT *out_idx, BOOLEAN *out_border) {
+    if (!umd_is_finite_f(c)) {
+        *out_idx = 0u;
+        *out_border = TRUE;
+        return FALSE;
+    }
+    *out_border = FALSE;
+    if (addr == D3DTADDRESS_BORDER) {
+        if (c < 0.0f || c > 1.0f) {
+            *out_idx = 0u;
+            *out_border = TRUE;
+            return TRUE;
+        }
+    } else if (addr == D3DTADDRESS_CLAMP) {
+        c = umd_clamp01(c);
+    } else if (addr == D3DTADDRESS_MIRROR) {
+        if (c >= 16777216.0f || c <= -16777216.0f) {
+            c = 0.0f;
+        } else {
+            INT fl = umd_floor_to_int(c);
+            FLOAT frac = c - (FLOAT)fl;
+            c = (fl & 1) ? (1.0f - frac) : frac;
+        }
+    } else {
+        /* Default: D3DTADDRESS_WRAP */
+        if (c >= 16777216.0f || c <= -16777216.0f) {
+            c = 0.0f;
+        } else {
+            INT fl = umd_floor_to_int(c);
+            c = c - (FLOAT)fl;
+        }
+    }
+    INT p = umd_floor_to_int(c * (FLOAT)dim);
+    if (p < 0)
+        p = 0;
+    if ((UINT)p >= dim)
+        p = (INT)(dim - 1u);
+    *out_idx = (UINT)p;
+    return TRUE;
+}
+
+static BOOLEAN umd_tex_axis_linear(FLOAT c, UINT addr, UINT dim,
+                                   UINT *out_i0, UINT *out_i1,
+                                   BOOLEAN *out_b0, BOOLEAN *out_b1,
+                                   FLOAT *out_frac) {
+    if (!umd_is_finite_f(c)) {
+        *out_i0 = 0u;
+        *out_i1 = 0u;
+        *out_b0 = TRUE;
+        *out_b1 = TRUE;
+        *out_frac = 0.0f;
+        return FALSE;
+    }
+
+    *out_b0 = FALSE;
+    *out_b1 = FALSE;
+
+    if (addr == D3DTADDRESS_BORDER) {
+        if (c <= -1.0f || c >= 2.0f) {
+            *out_i0 = 0u;
+            *out_i1 = 0u;
+            *out_b0 = TRUE;
+            *out_b1 = TRUE;
+            *out_frac = 0.0f;
+            return TRUE;
+        }
+        double x = (double)c * (double)dim - 0.5;
+        INT t0 = (INT)x;
+        if ((double)t0 > x)
+            t0 -= 1;
+        INT t1 = t0 + 1;
+        FLOAT f = (FLOAT)(x - (double)t0);
+        if (f < 0.0f) f = 0.0f;
+        if (f > 1.0f) f = 1.0f;
+
+        if (t0 < 0 || (UINT)t0 >= dim) {
+            *out_b0 = TRUE;
+            *out_i0 = 0u;
+        } else {
+            *out_i0 = (UINT)t0;
+        }
+        if (t1 < 0 || (UINT)t1 >= dim) {
+            *out_b1 = TRUE;
+            *out_i1 = 0u;
+        } else {
+            *out_i1 = (UINT)t1;
+        }
+        *out_frac = f;
+        return TRUE;
+    }
+
+    if (addr == D3DTADDRESS_CLAMP || addr == D3DTADDRESS_MIRROR) {
+        double u;
+        if (addr == D3DTADDRESS_CLAMP) {
+            u = (double)umd_clamp01(c);
+        } else {
+            if (c >= 16777216.0f || c <= -16777216.0f) {
+                u = 0.0;
+            } else {
+                INT fl = umd_floor_to_int(c);
+                double fr = (double)c - (double)fl;
+                if (fr < 0.0) fr = 0.0;
+                if (fr > 1.0) fr = 1.0;
+                u = (fl & 1) ? (1.0 - fr) : fr;
+            }
+        }
+        double x = u * (double)dim - 0.5;
+        INT t0 = (INT)x;
+        if ((double)t0 > x)
+            t0 -= 1;
+        INT t1 = t0 + 1;
+        FLOAT f = (FLOAT)(x - (double)t0);
+        if (f < 0.0f) f = 0.0f;
+        if (f > 1.0f) f = 1.0f;
+
+        if (t0 < 0) t0 = 0;
+        if ((UINT)t0 >= dim) t0 = (INT)(dim - 1u);
+        if (t1 < 0) t1 = 0;
+        if ((UINT)t1 >= dim) t1 = (INT)(dim - 1u);
+
+        *out_i0 = (UINT)t0;
+        *out_i1 = (UINT)t1;
+        *out_frac = f;
+        return TRUE;
+    }
+
+    /* Default: D3DTADDRESS_WRAP */
+    {
+        double u;
+        if (c >= 16777216.0f || c <= -16777216.0f) {
+            u = 0.0;
+        } else {
+            INT fl = umd_floor_to_int(c);
+            u = (double)c - (double)fl;
+            if (u < 0.0) u = 0.0;
+            if (u >= 1.0) u = 0.0;
+        }
+        double x = u * (double)dim - 0.5;
+        INT t0 = (INT)x;
+        if ((double)t0 > x)
+            t0 -= 1;
+        INT t1 = t0 + 1;
+        FLOAT f = (FLOAT)(x - (double)t0);
+        if (f < 0.0f) f = 0.0f;
+        if (f > 1.0f) f = 1.0f;
+
+        INT w = (INT)dim;
+        t0 %= w;
+        if (t0 < 0) t0 += w;
+        t1 %= w;
+        if (t1 < 0) t1 += w;
+
+        *out_i0 = (UINT)t0;
+        *out_i1 = (UINT)t1;
+        *out_frac = f;
+        return TRUE;
+    }
+}
+
+static BOOLEAN umd_tex0_needs_deriv(const G7_PIPELINE_STATE *st) {
+    BOOLEAN min_lin = (st->tss[0][D3DDDITSS_MINFILTER] == D3DDDITEXF_LINEAR) ? TRUE : FALSE;
+    BOOLEAN mag_lin = (st->tss[0][D3DDDITSS_MAGFILTER] == D3DDDITEXF_LINEAR) ? TRUE : FALSE;
+    return (min_lin != mag_lin) ? TRUE : FALSE;
+}
+
+static BOOLEAN umd_tex0_use_linear(const G7_RASTER_CTX *rc, const G7_PIPELINE_STATE *st,
+                                   FLOAT du_dx, FLOAT dv_dx, FLOAT du_dy, FLOAT dv_dy,
+                                   FLOAT extra_lod_bias) {
+    BOOLEAN min_lin = (st->tss[0][D3DDDITSS_MINFILTER] == D3DDDITEXF_LINEAR) ? TRUE : FALSE;
+    BOOLEAN mag_lin = (st->tss[0][D3DDDITSS_MAGFILTER] == D3DDDITEXF_LINEAR) ? TRUE : FALSE;
+    if (min_lin == mag_lin)
+        return mag_lin;
+
+    double ux = umd_is_finite_f(du_dx) ? (double)du_dx * (double)rc->tex_width  : 0.0;
+    double vx = umd_is_finite_f(dv_dx) ? (double)dv_dx * (double)rc->tex_height : 0.0;
+    double uy = umd_is_finite_f(du_dy) ? (double)du_dy * (double)rc->tex_width  : 0.0;
+    double vy = umd_is_finite_f(dv_dy) ? (double)dv_dy * (double)rc->tex_height : 0.0;
+
+    double rx2 = ux * ux + vx * vx;
+    double ry2 = uy * uy + vy * vy;
+    double rho2 = (rx2 > ry2) ? rx2 : ry2;
+    if (!umd_is_finite_d(rho2))
+        return min_lin;
+
+    FLOAT sampler_bias = umd_ps_u2f(st->tss[0][D3DDDITSS_MIPMAPLODBIAS]);
+    double bias = 0.0;
+    if (umd_is_finite_f(sampler_bias))
+        bias += (double)sampler_bias;
+    if (umd_is_finite_f(extra_lod_bias))
+        bias += (double)extra_lod_bias;
+
+    BOOLEAN is_min;
+    if (bias == 0.0) {
+        is_min = (rho2 > 1.0 + 1e-6) ? TRUE : FALSE;
+    } else if (bias >= 64.0) {
+        is_min = (rho2 > 0.0) ? TRUE : FALSE;
+    } else if (bias <= -64.0) {
+        is_min = FALSE;
+    } else {
+        double thresh = umd_ps_exp2_d(-2.0 * bias);
+        is_min = (rho2 > thresh * (1.0 + 1e-6)) ? TRUE : FALSE;
+    }
+    return is_min ? min_lin : mag_lin;
+}
+
+static UINT32 umd_sample_tex0_point_u32(const G7_RASTER_CTX *rc, const G7_PIPELINE_STATE *st,
+                                        FLOAT u, FLOAT v) {
+    UINT addr_u = st->tss[0][D3DDDITSS_ADDRESSU];
+    UINT addr_v = st->tss[0][D3DDDITSS_ADDRESSV];
+    UINT32 border = st->tss[0][D3DDDITSS_BORDERCOLOR];
+    UINT ix = 0u, iy = 0u;
+    BOOLEAN bx = FALSE, by = FALSE;
+    if (!umd_tex_axis_point(u, addr_u, rc->tex_width, &ix, &bx) ||
+        !umd_tex_axis_point(v, addr_v, rc->tex_height, &iy, &by))
+        return border;
+    return umd_fetch_texel(rc, ix, iy, (bx || by) ? TRUE : FALSE, border);
+}
+
+static void umd_sample_tex0_linear_rgba(const G7_RASTER_CTX *rc, const G7_PIPELINE_STATE *st,
+                                        FLOAT u, FLOAT v, FLOAT out_rgba[4]) {
+    UINT addr_u = st->tss[0][D3DDDITSS_ADDRESSU];
+    UINT addr_v = st->tss[0][D3DDDITSS_ADDRESSV];
+    UINT32 border = st->tss[0][D3DDDITSS_BORDERCOLOR];
+
+    UINT u0 = 0u, u1 = 0u, v0 = 0u, v1 = 0u;
+    BOOLEAN ub0 = FALSE, ub1 = FALSE, vb0 = FALSE, vb1 = FALSE;
+    FLOAT fx = 0.0f, fy = 0.0f;
+    if (!umd_tex_axis_linear(u, addr_u, rc->tex_width, &u0, &u1, &ub0, &ub1, &fx) ||
+        !umd_tex_axis_linear(v, addr_v, rc->tex_height, &v0, &v1, &vb0, &vb1, &fy)) {
+        umd_unpack_argb(border, out_rgba);
+        return;
+    }
+
+    UINT32 p00 = umd_fetch_texel(rc, u0, v0, (ub0 || vb0) ? TRUE : FALSE, border);
+    UINT32 p10 = umd_fetch_texel(rc, u1, v0, (ub1 || vb0) ? TRUE : FALSE, border);
+    UINT32 p01 = umd_fetch_texel(rc, u0, v1, (ub0 || vb1) ? TRUE : FALSE, border);
+    UINT32 p11 = umd_fetch_texel(rc, u1, v1, (ub1 || vb1) ? TRUE : FALSE, border);
+
+    FLOAT c00[4], c10[4], c01[4], c11[4];
+    umd_unpack_argb(p00, c00);
+    umd_unpack_argb(p10, c10);
+    umd_unpack_argb(p01, c01);
+    umd_unpack_argb(p11, c11);
+
+    for (UINT ch = 0u; ch < 4u; ch++) {
+        FLOAT top = c00[ch] + (c10[ch] - c00[ch]) * fx;
+        FLOAT bot = c01[ch] + (c11[ch] - c01[ch]) * fx;
+        out_rgba[ch] = top + (bot - top) * fy;
+    }
+}
+
+static void umd_sample_tex0_rgba(const G7_RASTER_CTX *rc, const G7_PIPELINE_STATE *st,
+                                 FLOAT u, FLOAT v,
+                                 FLOAT du_dx, FLOAT dv_dx, FLOAT du_dy, FLOAT dv_dy,
+                                 FLOAT lod_bias, FLOAT out_rgba[4]) {
+    if (umd_tex0_use_linear(rc, st, du_dx, dv_dx, du_dy, dv_dy, lod_bias)) {
+        umd_sample_tex0_linear_rgba(rc, st, u, v, out_rgba);
+    } else {
+        UINT32 px = umd_sample_tex0_point_u32(rc, st, u, v);
+        umd_unpack_argb(px, out_rgba);
+    }
+}
+
+static UINT32 umd_sample_tex0_filtered(const G7_RASTER_CTX *rc, const G7_PIPELINE_STATE *st,
+                                       FLOAT u, FLOAT v,
+                                       FLOAT du_dx, FLOAT dv_dx, FLOAT du_dy, FLOAT dv_dy) {
+    if (!rc->tex_ptr || rc->tex_width == 0u || rc->tex_height == 0u)
+        return 0xFFFFFFFFu;
+    if (!umd_tex0_use_linear(rc, st, du_dx, dv_dx, du_dy, dv_dy, 0.0f))
+        return umd_sample_tex0_point_u32(rc, st, u, v);
+    FLOAT rgba[4];
+    umd_sample_tex0_linear_rgba(rc, st, u, v, rgba);
+    return umd_pack_color(rgba[0], rgba[1], rgba[2], rgba[3]);
+}
+#endif
 
 static void umd_tss_arg(UINT arg, UINT32 diffuse, UINT32 texel, UINT32 tfactor, UINT32 constant,
                         UINT32 *r, UINT32 *g, UINT32 *b, UINT32 *a) {
@@ -882,14 +1221,29 @@ typedef struct {
     const G7_PIPELINE_STATE *state;
 } G7_SAMPLER;
 
-static UINT32 umd_ps_sample(void *ctx, FLOAT u, FLOAT v) {
-    const G7_SAMPLER *sampler = ctx;
-    return umd_sample_tex0(sampler->rc, sampler->state, u, v);
+static void umd_ps_sample(void *ctx, FLOAT u, FLOAT v,
+                          FLOAT du_dx, FLOAT dv_dx, FLOAT du_dy, FLOAT dv_dy,
+                          FLOAT lod_bias, FLOAT out_rgba[4]) {
+    const G7_SAMPLER *sampler = (const G7_SAMPLER *)ctx;
+    if (!sampler->rc->tex_ptr || sampler->rc->tex_width == 0u || sampler->rc->tex_height == 0u) {
+        /* D3D9 pixel shader unbound sampler returns opaque black (0, 0, 0, 1). */
+        out_rgba[0] = 0.0f;
+        out_rgba[1] = 0.0f;
+        out_rgba[2] = 0.0f;
+        out_rgba[3] = 1.0f;
+        return;
+    }
+    umd_sample_tex0_rgba(sampler->rc, sampler->state, u, v,
+                         du_dx, dv_dx, du_dy, dv_dy, lod_bias, out_rgba);
 }
-#endif
 
+static void umd_write_pixel_ex(const G7_RASTER_CTX *rc, const G7_PIPELINE_STATE *st,
+                               LONG x, LONG y, UINT32 diffuse, FLOAT u, FLOAT v, FLOAT fog,
+                               const G7_TEX_DERIV *td) {
+#else
 static void umd_write_pixel(const G7_RASTER_CTX *rc, const G7_PIPELINE_STATE *st,
                             LONG x, LONG y, UINT32 diffuse, FLOAT u, FLOAT v, FLOAT fog) {
+#endif
     if (x < rc->clip.left || x >= rc->clip.right || y < rc->clip.top || y >= rc->clip.bottom)
         return;
 
@@ -901,11 +1255,19 @@ static void umd_write_pixel(const G7_RASTER_CTX *rc, const G7_PIPELINE_STATE *st
     if (st->ps) {
         FLOAT color[4] = { ((diffuse >> 16) & 255u) / 255.0f, ((diffuse >> 8) & 255u) / 255.0f,
                            (diffuse & 255u) / 255.0f, (diffuse >> 24) / 255.0f };
-        FLOAT tc[4] = {u, v, 0.0f, 1.0f}, out[4];
+        FLOAT tc[4] = { u, v, 0.0f, 1.0f }, out[4];
+        FLOAT tc_dx[4], tc_dy[4];
+        const FLOAT *p_dx = NULL, *p_dy = NULL;
+        if (td && td->valid && rc->use_tex0 && umd_tex0_needs_deriv(st)) {
+            tc_dx[0] = td->du_dx; tc_dx[1] = td->dv_dx; tc_dx[2] = 0.0f; tc_dx[3] = 0.0f;
+            tc_dy[0] = td->du_dy; tc_dy[1] = td->dv_dy; tc_dy[2] = 0.0f; tc_dy[3] = 0.0f;
+            p_dx = tc_dx;
+            p_dy = tc_dy;
+        }
         BOOLEAN discard = FALSE;
-        G7_SAMPLER sampler = {rc, st};
+        G7_SAMPLER sampler = { rc, st };
         if (!umd_ps_execute(st->ps->code, st->ps->words, st->ps_constants,
-                            color, tc, &sampler, umd_ps_sample, out, &discard) || discard)
+                            color, tc, p_dx, p_dy, &sampler, umd_ps_sample, out, &discard) || discard)
             return;
         sr = umd_f_to_u8(out[0]);
         sg = umd_f_to_u8(out[1]);
@@ -919,7 +1281,17 @@ static void umd_write_pixel(const G7_RASTER_CTX *rc, const G7_PIPELINE_STATE *st
         sb = diffuse & 0xFFu;
         sa = (diffuse >> 24u) & 0xFFu;
     } else {
+#ifdef G7_LAB_PS20
+        UINT32 texel = rc->use_tex0
+            ? umd_sample_tex0_filtered(rc, st, u, v,
+                                       (td && td->valid) ? td->du_dx : 0.0f,
+                                       (td && td->valid) ? td->dv_dx : 0.0f,
+                                       (td && td->valid) ? td->du_dy : 0.0f,
+                                       (td && td->valid) ? td->dv_dy : 0.0f)
+            : 0xFFFFFFFFu;
+#else
         UINT32 texel = rc->use_tex0 ? umd_sample_tex0(rc, st, u, v) : 0xFFFFFFFFu;
+#endif
         UINT32 tfactor = st->rs[D3DDDIRS_TEXTUREFACTOR];
         UINT32 tconst = st->tss[0][D3DDDITSS_CONSTANT];
         UINT32 c1r, c1g, c1b, c1a, c2r, c2g, c2b, c2a;
@@ -996,12 +1368,12 @@ static void umd_write_pixel(const G7_RASTER_CTX *rc, const G7_PIPELINE_STATE *st
     *dst_px = px;
 }
 
-static UINT32 umd_pack_color(FLOAT r, FLOAT g, FLOAT b, FLOAT a) {
-    return (umd_f_to_u8(a) << 24u) | (umd_f_to_u8(r) << 16u) |
-           (umd_f_to_u8(g) << 8u) | umd_f_to_u8(b);
+#ifdef G7_LAB_PS20
+static void umd_write_pixel(const G7_RASTER_CTX *rc, const G7_PIPELINE_STATE *st,
+                            LONG x, LONG y, UINT32 diffuse, FLOAT u, FLOAT v, FLOAT fog) {
+    umd_write_pixel_ex(rc, st, x, y, diffuse, u, v, fog, NULL);
 }
 
-#ifdef G7_LAB_PS20
 #include "umd_triangle.inc"
 #endif
 
@@ -1009,7 +1381,13 @@ static void umd_raster_point(const G7_RASTER_CTX *rc, const G7_PIPELINE_STATE *s
                              const G7_SW_VERT *v) {
     LONG x = (LONG)umd_floor_to_int(v->x + 0.5f);
     LONG y = (LONG)umd_floor_to_int(v->y + 0.5f);
+#ifdef G7_LAB_PS20
+    G7_TEX_DERIV td = { 0.0f, 0.0f, 0.0f, 0.0f, TRUE };
+    umd_write_pixel_ex(rc, st, x, y, umd_pack_color(v->r, v->g, v->b, v->a),
+                       v->u, v->v, v->fog, &td);
+#else
     umd_write_pixel(rc, st, x, y, umd_pack_color(v->r, v->g, v->b, v->a), v->u, v->v, v->fog);
+#endif
 }
 
 static void umd_raster_line(const G7_RASTER_CTX *rc, const G7_PIPELINE_STATE *st,
@@ -1030,6 +1408,9 @@ static void umd_raster_line(const G7_RASTER_CTX *rc, const G7_PIPELINE_STATE *st
     BOOLEAN flat = (st->rs[D3DDDIRS_SHADEMODE] == D3DSHADE_FLAT) ? TRUE : FALSE;
     UINT32 flat_col = umd_pack_color(a->r, a->g, a->b, a->a);
     FLOAT inv = 1.0f / (FLOAT)steps;
+#ifdef G7_LAB_PS20
+    G7_TEX_DERIV td = { (b->u - a->u) * inv, (b->v - a->v) * inv, 0.0f, 0.0f, TRUE };
+#endif
 
     for (INT i = 0; i <= end; i++) {
         FLOAT t = (FLOAT)i * inv;
@@ -1041,7 +1422,11 @@ static void umd_raster_line(const G7_RASTER_CTX *rc, const G7_PIPELINE_STATE *st
                                                       a->a + (b->a - a->a) * t);
         FLOAT u = a->u + (b->u - a->u) * t;
         FLOAT v = a->v + (b->v - a->v) * t;
+#ifdef G7_LAB_PS20
+        umd_write_pixel_ex(rc, st, x, y, col, u, v, a->fog + (b->fog - a->fog) * t, &td);
+#else
         umd_write_pixel(rc, st, x, y, col, u, v, a->fog + (b->fog - a->fog) * t);
+#endif
     }
 }
 
@@ -1112,8 +1497,40 @@ static void umd_raster_triangle(const G7_RASTER_CTX *rc, const G7_PIPELINE_STATE
     BOOLEAN tl1 = umd_edge_is_top_left((double)v2.x, (double)v2.y, (double)v0.x, (double)v0.y);
     BOOLEAN tl2 = umd_edge_is_top_left((double)v0.x, (double)v0.y, (double)v1.x, (double)v1.y);
     double inv_area = 1.0 / area2;
+#ifdef G7_LAB_PS20
+    BOOLEAN interp_tc = (rc->use_tex0 || st->ps != NULL) ? TRUE : FALSE;
+    BOOLEAN persp = (interp_tc && v0.rhw > 0.0f && v1.rhw > 0.0f && v2.rhw > 0.0f)
+                        ? TRUE : FALSE;
+    BOOLEAN need_deriv = (rc->use_tex0 && umd_tex0_needs_deriv(st)) ? TRUE : FALSE;
+    double dq_x = 0.0, dq_y = 0.0, du_num_x = 0.0, du_num_y = 0.0, dv_num_x = 0.0, dv_num_y = 0.0;
+    G7_TEX_DERIV tri_td = { 0.0f, 0.0f, 0.0f, 0.0f, FALSE };
+    if (need_deriv) {
+        double dw0_x = ((double)v1.y - (double)v2.y) * inv_area;
+        double dw0_y = ((double)v2.x - (double)v1.x) * inv_area;
+        double dw1_x = ((double)v2.y - (double)v0.y) * inv_area;
+        double dw1_y = ((double)v0.x - (double)v2.x) * inv_area;
+        double dw2_x = ((double)v0.y - (double)v1.y) * inv_area;
+        double dw2_y = ((double)v1.x - (double)v0.x) * inv_area;
+        if (persp) {
+            double r0 = (double)v0.rhw, r1 = (double)v1.rhw, r2 = (double)v2.rhw;
+            dq_x = dw0_x * r0 + dw1_x * r1 + dw2_x * r2;
+            dq_y = dw0_y * r0 + dw1_y * r1 + dw2_y * r2;
+            du_num_x = dw0_x * r0 * (double)v0.u + dw1_x * r1 * (double)v1.u + dw2_x * r2 * (double)v2.u;
+            du_num_y = dw0_y * r0 * (double)v0.u + dw1_y * r1 * (double)v1.u + dw2_y * r2 * (double)v2.u;
+            dv_num_x = dw0_x * r0 * (double)v0.v + dw1_x * r1 * (double)v1.v + dw2_x * r2 * (double)v2.v;
+            dv_num_y = dw0_y * r0 * (double)v0.v + dw1_y * r1 * (double)v1.v + dw2_y * r2 * (double)v2.v;
+        } else {
+            tri_td.du_dx = (FLOAT)(dw0_x * (double)v0.u + dw1_x * (double)v1.u + dw2_x * (double)v2.u);
+            tri_td.du_dy = (FLOAT)(dw0_y * (double)v0.u + dw1_y * (double)v1.u + dw2_y * (double)v2.u);
+            tri_td.dv_dx = (FLOAT)(dw0_x * (double)v0.v + dw1_x * (double)v1.v + dw2_x * (double)v2.v);
+            tri_td.dv_dy = (FLOAT)(dw0_y * (double)v0.v + dw1_y * (double)v1.v + dw2_y * (double)v2.v);
+        }
+        tri_td.valid = TRUE;
+    }
+#else
     BOOLEAN persp = (rc->use_tex0 && v0.rhw > 0.0f && v1.rhw > 0.0f && v2.rhw > 0.0f)
                         ? TRUE : FALSE;
+#endif
 
     for (LONG py = min_y; py < max_y; py++) {
         double y = (double)py;
@@ -1142,6 +1559,36 @@ static void umd_raster_triangle(const G7_RASTER_CTX *rc, const G7_PIPELINE_STATE
                                                w0 * v0.b + w1 * v1.b + w2 * v2.b,
                                                w0 * v0.a + w1 * v1.a + w2 * v2.a);
             FLOAT u = 0.0f, v = 0.0f;
+#ifdef G7_LAB_PS20
+            G7_TEX_DERIV px_td = tri_td;
+            if (interp_tc) {
+                if (persp) {
+                    double q0 = (double)w0 * (double)v0.rhw;
+                    double q1 = (double)w1 * (double)v1.rhw;
+                    double q2 = (double)w2 * (double)v2.rhw;
+                    double q_sum = q0 + q1 + q2;
+                    if (q_sum > 0.0) {
+                        double inv_q = 1.0 / q_sum;
+                        double ud = (q0 * (double)v0.u + q1 * (double)v1.u + q2 * (double)v2.u) * inv_q;
+                        double vd = (q0 * (double)v0.v + q1 * (double)v1.v + q2 * (double)v2.v) * inv_q;
+                        u = (FLOAT)ud;
+                        v = (FLOAT)vd;
+                        if (need_deriv) {
+                            px_td.du_dx = (FLOAT)((du_num_x - ud * dq_x) * inv_q);
+                            px_td.du_dy = (FLOAT)((du_num_y - ud * dq_y) * inv_q);
+                            px_td.dv_dx = (FLOAT)((dv_num_x - vd * dq_x) * inv_q);
+                            px_td.dv_dy = (FLOAT)((dv_num_y - vd * dq_y) * inv_q);
+                        }
+                    }
+                } else {
+                    u = w0 * v0.u + w1 * v1.u + w2 * v2.u;
+                    v = w0 * v0.v + w1 * v1.v + w2 * v2.v;
+                }
+            }
+            umd_write_pixel_ex(rc, st, px, py, col, u, v,
+                               w0 * v0.fog + w1 * v1.fog + w2 * v2.fog,
+                               need_deriv ? &px_td : NULL);
+#else
             if (rc->use_tex0) {
                 if (persp) {
                     FLOAT q0 = w0 * v0.rhw;
@@ -1157,6 +1604,7 @@ static void umd_raster_triangle(const G7_RASTER_CTX *rc, const G7_PIPELINE_STATE
             }
             umd_write_pixel(rc, st, px, py, col, u, v,
                             w0 * v0.fog + w1 * v1.fog + w2 * v2.fog);
+#endif
         }
     }
 }

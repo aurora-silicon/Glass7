@@ -21,3 +21,13 @@ in the [graphics lab](../aero/).
   draw. Require the serial completion marker and link the result to the
   original capture by SHA-256. Keep paths, window contents and machine
   identifiers out of the numeric report.
+
+## Optional linear filtering trial
+
+A capability bit, a valid texture handle and a successful Present cannot
+distinguish bilinear filtering from a point sample. A uniform texture
+cannot reveal a lost UV stream. Draw a two-by-two texture with four
+distinct colors. Require exact texel centers, both edge midpoints and the
+four-way average to survive render-target readback. Check the texture
+pitch before writing, and release the binding and resource on failure.
+This trial is opt-in and runs after the existing shader probe.
