@@ -266,9 +266,10 @@ The earlier two-CPU repeat reached it between 105 and 110 seconds.
 Work grants depend on fan speed and temperature. This run establishes
 per-core execution. Sustained throughput and repeatability remain untested.
 
-To reproduce, use a fresh boot and the [offline profile](j516c.md#processor-and-display-checks)
-with `--smp-jit --cpus 16` on both preparation and staging, an installed disk
-with `--display-check` and the 16-CPU receipt command in the guide. The test
+To repeat the software configuration, use a fresh boot and the
+[offline profile](j516c.md#processor-and-display-checks) with
+`--smp-jit --cpus 16 --no-hw-mmu` on both preparation and staging, an installed
+disk with `--display-check` and the software receipt in the guide. The test
 used Mu `f7f88f02b73211e4451894990981be99b3d84dab` and the same diagnostic
 Aura build as the powered two-CPU retest. The Mu firmware SHA-256 was
 `7117e19daf7ec1dd5085e24a6b57aabebd15747e8f774ee5833387d3d76d45ce`.
@@ -333,9 +334,10 @@ had different executable code.
 | Arm shadow paging | 145–150 s | 165–170 s | 13,619 | 50.10 s | 79.5 °C |
 | Arm shadow paging repeat | 175–180 s | 195–200 s | 13,829 | 71.13 s | 80.6 °C |
 
-The mean of the shell interval midpoints fell from 245 to 182.5 seconds
-(25.5%). These times include the startup checks. USB read times and fan
-response varied. Two boots per profile measure this workload only.
+The initial 25.5% reduction in mean shell time cannot be attributed to
+shadow paging. The firmware timer that services serial input also gates
+cooling delays. The two shadow paging runs missed serial input and did
+not verify that timer. USB read times and fan response also varied.
 
 Both shadow paging runs verified the Windows affinity mask `000000000000FFFF`,
 4,096 GDI pixels, five display readbacks, mode restoration, the live SMC
@@ -346,17 +348,58 @@ close and Aura verified fan release.
 An earlier trial reached the shell but missed the serial exit command.
 The operator stopped the hypervisor after fan release. That trial lacked
 a firmware close acknowledgment and is excluded. Both completed runs
-used the new 12-second fallback after the lab completion marker. The
-reason the serial exit was missed remains open. A separate fix tags
-concurrent notifications about newly translated code pages so workers
-can detect incomplete or overwritten entries and invalidate mappings.
+used the former 12-second fallback after the lab completion marker.
+A separate fix tags concurrent notifications about newly translated code
+pages so workers can detect incomplete or overwritten entries and
+invalidate mappings.
 
-To reproduce, follow the [offline lab guide](j516c.md#processor-and-display-checks)
-with `--smp-jit --cpus 16 --hw-mmu` for preparation and staging. Require
-`--require-hw-mmu --cpus 16 --require-display` on the Windows 7 receipt.
+These historical runs used `--smp-jit --cpus 16 --hw-mmu` for preparation
+and staging and `--require-hw-mmu --cpus 16 --require-display` on the receipt.
 Mu was `f7f88f02b73211e4451894990981be99b3d84dab` and the experimental
 firmware SHA-256 was
 `c4e5536c8a69883c29a1bfc136350e283945f8dce1d53ee59dbb7f7f22a3d67f`.
+
+### Windows 7 serial exit with shadow paging, 31 December 2026
+
+Aura forwards timer interrupts to Mu when the firmware exception vectors
+and TTBR0 are active. Shadow paging installed its own vectors. This kept
+the terminal driver from polling the serial port and affected the timer
+used for cooling delays. Glass7 `c2813a8bc0bd` selects Mu's vectors while
+the boot CPU services firmware input and cooling, then restores the
+translator vectors. Neither translation table changes during this poll.
+
+On a powered J516c, the host sent Ctrl-] twice during Windows boot after
+all 16 CPUs were active. The guard recorded power closure within 0.4 s
+of the request. Firmware logged the chord and returned to setup before
+Windows could report completion. This test checks exit only. The receipt
+correctly rejected the earlier timeout-based desktop run when asked to
+verify serial input.
+
+Two fresh boots of the default 16-core profile passed the Windows 7
+desktop checks. The first used the usual guard. On the repeat, the guard
+kept monitoring power and temperature for 16.209 s after
+`GLASS7_RUN_END RC=0`, past the former 12-second deadline. Windows kept
+running. The guard sent the serial chord and verified power closure
+0.518 s later.
+
+| Host exit request | Logon script | Shell report | Peak chip |
+| --- | ---: | ---: | ---: |
+| Standard guard | 177–182 s | 212–217 s | 78.7 °C |
+| Delayed chord | 210–215 s | 240–245 s | 75.1 °C |
+
+Both runs verified the 16-CPU Windows affinity mask, 4,096 GDI pixels,
+the display mode change and restoration, the live SMC and the trackpad
+record. All cores recorded shadow page fills and restored TCR, TTBR1
+and VBAR. Both runs logged the cooling timer and ConIn exit chord,
+parked all 15 workers, closed the SMC session, released fan control and
+returned to firmware setup. These boots verified the exit path. Boot
+time varied enough that the performance benefit remains uncertain.
+
+To repeat the desktop test, follow the [offline lab guide](j516c.md#processor-and-display-checks)
+with `--smp-jit --cpus 16` at preparation and staging. Use the same
+Windows 7 Professional SP1 x64 build 7601 offline disk, 2 GiB of guest RAM,
+Mu revision and diagnostic Aura as above. The firmware SHA-256 was
+`b78a335acfab0aa4497b957b0c17d6c299400f1f852837fc798853bd5f46731c`.
 
 ### Offline AGX checks
 
