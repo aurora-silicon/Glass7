@@ -251,6 +251,43 @@ G7VbeBuildModeTable(
         count++;
     }
 
+    /* Inspect live boot DISPI geometry so native/2x panel modes across Apple Silicon
+     * Macs (e.g. 1280x832, 1512x982, 1440x932, 1728x1117, 2240x1260) work dynamically
+     * with one G7VBE.SYS binary without recompiling. */
+    {
+        ULONG liveW = (ULONG)G7VbeDispiRead(DevExt, VBE_DISPI_INDEX_XRES);
+        ULONG liveH = (ULONG)G7VbeDispiRead(DevExt, VBE_DISPI_INDEX_YRES);
+
+        if (liveW >= 640u && liveH >= 480u &&
+            liveW <= 4096u && liveH <= 4096u &&
+            (liveW & 7u) == 0u) {
+            ULONGLONG stride64 = (ULONGLONG)liveW * 4ULL;
+            ULONGLONG bytes64  = stride64 * (ULONGLONG)liveH;
+
+            if (stride64 != 0ULL && stride64 <= 0xFFFFFFFFULL &&
+                bytes64 != 0ULL && bytes64 <= (ULONGLONG)DevExt->VramSize) {
+                BOOLEAN found = FALSE;
+                for (i = 0u; i < count; i++) {
+                    if (DevExt->Modes[i].Width == liveW &&
+                        DevExt->Modes[i].Height == liveH) {
+                        found = TRUE;
+                        break;
+                    }
+                }
+                if (!found) {
+                    ULONG slot = (count < G7VBE_MAX_MODES) ? count : (G7VBE_MAX_MODES - 1u);
+                    DevExt->Modes[slot].Width      = liveW;
+                    DevExt->Modes[slot].Height     = liveH;
+                    DevExt->Modes[slot].Stride     = (ULONG)stride64;
+                    DevExt->Modes[slot].FrameBytes = (ULONG)bytes64;
+                    if (count < G7VBE_MAX_MODES) {
+                        count++;
+                    }
+                }
+            }
+        }
+    }
+
     DevExt->ModeCount = count;
 }
 

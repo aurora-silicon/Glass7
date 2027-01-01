@@ -12,6 +12,8 @@ static NTSTATUS G7Escape(IN_CONST_HANDLE hAdapter, IN_CONST_PDXGKARG_ESCAPE e) {
     ADAPTER *a = hAdapter;
     if (!e || !e->pPrivateDriverData || !a || KeGetCurrentIrql() != PASSIVE_LEVEL)
         return STATUS_NOT_SUPPORTED;
+    if (e->PrivateDriverDataSize == sizeof(G7_3D_SYNC_ESCAPE))
+        return g7_3d_escape(a, e);
     if (e->PrivateDriverDataSize == sizeof(G7_2D_SYNC_ESCAPE)) {
         G7_2D_SYNC_ESCAPE esc;
         RtlCopyMemory(&esc, e->pPrivateDriverData, sizeof(esc));

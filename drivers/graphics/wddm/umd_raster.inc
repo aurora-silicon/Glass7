@@ -441,9 +441,41 @@ static HRESULT APIENTRY G7UmdCreateVertexShaderFunc(HANDLE hDevice,
     if (!vs)
         return E_OUTOFMEMORY;
 
+    UINT words = pData->Size / sizeof(UINT);
     vs->magic = G7_MAGIC_VSHADER;
-    if (!umd_sm2_compile(pCode, pData->Size / sizeof(UINT), G7_SM2_STAGE_VS,
-                         &vs->program, NULL, NULL)) {
+    vs->raw_code = (UINT32 *)umd_alloc(pData->Size);
+    if (!vs->raw_code) {
+        vs->magic = 0u;
+        umd_free(vs);
+        return E_OUTOFMEMORY;
+    }
+    umd_copy(vs->raw_code, pCode, pData->Size);
+    vs->raw_words = words;
+    umd_r3d_sha256((const UINT8 *)pCode, pData->Size, vs->sha256);
+
+    UINT vs_ver = pCode[0];
+    UINT vs_maj = (vs_ver >> 8u) & 0xFFu;
+    UINT vs_min = vs_ver & 0xFFu;
+    BOOLEAN is_r3d_vs = (vs_ver == (UINT)D3DVS_VERSION(3u, 0u)) ? TRUE : FALSE;
+#ifdef G7_ENABLE_SM3_CAPS
+    if ((vs_ver & 0xFFFF0000u) == 0xFFFE0000u && vs_maj == 2u && vs_min > 0u)
+        is_r3d_vs = TRUE;
+#else
+    (void)vs_maj;
+    (void)vs_min;
+#endif
+    if (is_r3d_vs) {
+        if ((dev->r3d.caps & G7_3D_CAP_SM3_DYNAMIC) == 0u ||
+            !umd_r3d_validate_sm3_bytecode(pCode, words, TRUE)) {
+            umd_free(vs->raw_code);
+            vs->magic = 0u;
+            umd_free(vs);
+            return D3DDDIERR_NOTAVAILABLE;
+        }
+        vs->is_sm3 = TRUE;
+    } else if (!umd_sm2_compile(pCode, words, G7_SM2_STAGE_VS,
+                                &vs->program, NULL, NULL)) {
+        umd_free(vs->raw_code);
         vs->magic = 0u;
         umd_free(vs);
         return D3DDDIERR_NOTAVAILABLE;
@@ -473,6 +505,8 @@ static HRESULT APIENTRY G7UmdDeleteVertexShaderFunc(HANDLE hDevice, HANDLE hShad
                 if (sb->state.vs == vs)
                     sb->state.vs = NULL;
             }
+            if (vs->raw_code)
+                umd_free(vs->raw_code);
             vs->magic = 0u;
             umd_free(vs);
             return S_OK;
@@ -614,8 +648,37 @@ static HRESULT APIENTRY G7UmdCreatePixelShader(HANDLE hDevice,
     G7_PIXEL_SHADER *ps = umd_alloc(sizeof(*ps));
     if (!ps)
         return E_OUTOFMEMORY;
-    if (!umd_sm2_compile(code, data->CodeSize / sizeof(UINT), G7_SM2_STAGE_PS,
-                         &ps->program, NULL, NULL)) {
+    UINT words = data->CodeSize / sizeof(UINT);
+    ps->raw_code = (UINT32 *)umd_alloc(data->CodeSize);
+    if (!ps->raw_code) {
+        umd_free(ps);
+        return E_OUTOFMEMORY;
+    }
+    umd_copy(ps->raw_code, code, data->CodeSize);
+    ps->raw_words = words;
+    umd_r3d_sha256((const UINT8 *)code, data->CodeSize, ps->sha256);
+    UINT ps_ver = code[0];
+    UINT ps_maj = (ps_ver >> 8u) & 0xFFu;
+    UINT ps_min = ps_ver & 0xFFu;
+    BOOLEAN is_r3d_ps = (ps_ver == (UINT)D3DPS_VERSION(3u, 0u)) ? TRUE : FALSE;
+#ifdef G7_ENABLE_SM3_CAPS
+    if ((ps_ver & 0xFFFF0000u) == 0xFFFF0000u && ps_maj == 2u && ps_min > 0u)
+        is_r3d_ps = TRUE;
+#else
+    (void)ps_maj;
+    (void)ps_min;
+#endif
+    if (is_r3d_ps) {
+        if ((dev->r3d.caps & G7_3D_CAP_SM3_DYNAMIC) == 0u ||
+            !umd_r3d_validate_sm3_bytecode(code, words, FALSE)) {
+            umd_free(ps->raw_code);
+            umd_free(ps);
+            return D3DDDIERR_NOTAVAILABLE;
+        }
+        ps->is_sm3 = TRUE;
+    } else if (!umd_sm2_compile(code, words, G7_SM2_STAGE_PS,
+                                &ps->program, NULL, NULL)) {
+        umd_free(ps->raw_code);
         umd_free(ps);
         return D3DDDIERR_NOTAVAILABLE;
     }
@@ -642,7 +705,12 @@ static HRESULT APIENTRY G7UmdSetPixelShader(HANDLE hDevice, HANDLE handle) {
 static HRESULT APIENTRY G7UmdSetPixelShaderConst(HANDLE hDevice,
         CONST D3DDDIARG_SETPIXELSHADERCONST *data, CONST FLOAT *values) {
     G7_DEVICE *dev = umd_get_device(hDevice);
-    if (!dev || !data || data->Register > 32u || data->Count > 32u - data->Register ||
+#ifdef G7_LAB_PS20
+    UINT max_c = (dev && (dev->r3d.caps & G7_3D_CAP_SM3_DYNAMIC) != 0u) ? G7_MAX_PS_CONSTS : 32u;
+#else
+    UINT max_c = 32u;
+#endif
+    if (!dev || !data || data->Register > max_c || data->Count > max_c - data->Register ||
         (data->Count != 0u && !values))
         return E_INVALIDARG;
     if (data->Count != 0u) {
@@ -700,6 +768,10 @@ static HRESULT APIENTRY G7UmdDeletePixelShader(HANDLE hDevice, HANDLE handle) {
     for (G7_STATEBLOCK *sb = dev->stateblocks; sb; sb = sb->next)
         if (sb->state.ps == ps)
             sb->state.ps = NULL;
+#ifdef G7_LAB_PS20
+    if (ps->raw_code)
+        umd_free(ps->raw_code);
+#endif
     umd_free(ps);
     return S_OK;
 }
@@ -1696,6 +1768,33 @@ static void umd_fetch_texel_rgba(const G7_TEX_MIP *mip, D3DDDIFORMAT fmt,
         out[1] = (FLOAT)p[1] * (1.0f / 255.0f);
         out[2] = (FLOAT)p[0] * (1.0f / 255.0f);
         out[3] = (FLOAT)p[3] * (1.0f / 255.0f);
+        return;
+    }
+    case D3DDDIFMT_R5G6B5: {
+        const UINT8 *p = slice + (SIZE_T)ty * (SIZE_T)mip->pitch + (SIZE_T)tx * 2u;
+        UINT v = (UINT)p[0] | ((UINT)p[1] << 8u);
+        out[0] = (FLOAT)((v >> 11u) & 31u) * (1.0f / 31.0f);
+        out[1] = (FLOAT)((v >> 5u) & 63u) * (1.0f / 63.0f);
+        out[2] = (FLOAT)(v & 31u) * (1.0f / 31.0f);
+        out[3] = 1.0f;
+        return;
+    }
+    case D3DDDIFMT_A1R5G5B5: {
+        const UINT8 *p = slice + (SIZE_T)ty * (SIZE_T)mip->pitch + (SIZE_T)tx * 2u;
+        UINT v = (UINT)p[0] | ((UINT)p[1] << 8u);
+        out[0] = (FLOAT)((v >> 10u) & 31u) * (1.0f / 31.0f);
+        out[1] = (FLOAT)((v >> 5u) & 31u) * (1.0f / 31.0f);
+        out[2] = (FLOAT)(v & 31u) * (1.0f / 31.0f);
+        out[3] = (v & 0x8000u) ? 1.0f : 0.0f;
+        return;
+    }
+    case D3DDDIFMT_A4R4G4B4: {
+        const UINT8 *p = slice + (SIZE_T)ty * (SIZE_T)mip->pitch + (SIZE_T)tx * 2u;
+        UINT v = (UINT)p[0] | ((UINT)p[1] << 8u);
+        out[0] = (FLOAT)((v >> 8u) & 15u) * (1.0f / 15.0f);
+        out[1] = (FLOAT)((v >> 4u) & 15u) * (1.0f / 15.0f);
+        out[2] = (FLOAT)(v & 15u) * (1.0f / 15.0f);
+        out[3] = (FLOAT)((v >> 12u) & 15u) * (1.0f / 15.0f);
         return;
     }
     case D3DDDIFMT_L8: {
@@ -6948,6 +7047,9 @@ umd_accel2d_try_draw(G7_DEVICE *dev, const G7_VLAYOUT *vl,
     *out_hr = S_OK;
     return TRUE;
 }
+
+#define G7_UMD_RENDER3D_DRAW
+#include "umd_render3d.inc"
 #endif
 
 static HRESULT umd_draw_common(G7_DEVICE *dev, D3DPRIMITIVETYPE prim_type,
@@ -6994,7 +7096,9 @@ static HRESULT umd_draw_common(G7_DEVICE *dev, D3DPRIMITIVETYPE prim_type,
         }
     }
 
-    if (dev->accel2d_caps != 0u) {
+    if (dev->accel2d_caps != 0u &&
+        !(dev->state.vs && dev->state.vs->is_sm3) &&
+        !(dev->state.ps && dev->state.ps->is_sm3)) {
         HRESULT gpu_hr = S_OK;
         if (umd_accel2d_try_draw(dev, &vl, prim_type, prim_count, base_stream0_bytes,
                                  indexed, idx_ptr, idx_stride, idx_byte_limit,
@@ -7003,10 +7107,69 @@ static HRESULT umd_draw_common(G7_DEVICE *dev, D3DPRIMITIVETYPE prim_type,
             return gpu_hr;
         }
     }
+
+    if ((dev->r3d.caps & G7_3D_CAP_RENDER3D) != 0u ||
+        (dev->state.vs && dev->state.vs->is_sm3) ||
+        (dev->state.ps && dev->state.ps->is_sm3)) {
+        HRESULT r3d_hr = S_OK;
+        if (umd_r3d_try_draw(dev, &vl, prim_type, prim_count, base_stream0_bytes,
+                             indexed, idx_ptr, idx_stride, idx_byte_limit,
+                             start_idx_bytes, non_indexed_start_vert, base_vertex,
+                             &r3d_hr)) {
+            return r3d_hr;
+        }
+    }
+
+    UINT active_tex_mask = 0u;
+    if (dev->state.ps) {
+        active_tex_mask = dev->state.ps->program.info.ps_sampled_mask;
+    } else {
+        for (UINT i = 0u; i < G7_TEXTURE_INPUTS; ++i) {
+            if (dev->state.tss[i][D3DDDITSS_COLOROP] == D3DTOP_DISABLE)
+                break;
+            if (dev->state.textures[i] != NULL)
+                active_tex_mask |= (1u << i);
+        }
+    }
+    /* Flush pending GPU ops and drain/SYNC_READ every involved KM allocation
+     * BEFORE acquiring any pfnLockCb (avoids dxgmms1 0x10E lock-order violation
+     * from pfnEscapeCb(HardwareAccess=1) while rt0 is locked). */
+    if (dev->pending_blts.rect_count > 0u || dev->accel2d_batch.op_count > 0u ||
+        dev->r3d.op_count > 0u) {
+        HRESULT flush_hr = umd_flush_gpu(dev);
+        if (FAILED(flush_hr))
+            return flush_hr;
+    }
+    if (dev->accel2d_caps || dev->r3d.caps) {
+        umd_accel2d_prepare_subres(dev, dev->rt0, dev->rt0_sub);
+        for (UINT i = 0u; i < G7_TEXTURE_INPUTS; ++i) {
+            if ((active_tex_mask & (1u << i)) == 0u) continue;
+            G7_RESOURCE *tex = dev->state.textures[i];
+            if (!tex || tex->surf_count == 0u || tex->surf_count > G7_MAX_SUBRESOURCES)
+                continue;
+            UINT first = 0u;
+            while (first < i && ((active_tex_mask & (1u << first)) == 0u ||
+                                 tex != dev->state.textures[first]))
+                ++first;
+            if (first < i) continue;
+            for (UINT s = 0u; s < tex->surf_count; ++s) {
+                if (tex == dev->rt0 && s == dev->rt0_sub)
+                    continue;
+                umd_accel2d_prepare_subres(dev, tex, s);
+            }
+        }
+        if (dev->ds && dev->ds_sub < dev->ds->surf_count && dev->ds->is_depth_stencil) {
+            BOOLEAN pre_z = (z_enable == D3DZB_TRUE) ? TRUE : FALSE;
+            BOOLEAN pre_s = (dev->state.rs[D3DDDIRS_STENCILENABLE] != 0u &&
+                             umd_depth_has_stencil(dev->ds->format)) ? TRUE : FALSE;
+            if (pre_z || pre_s)
+                umd_accel2d_prepare_subres(dev, dev->ds, dev->ds_sub);
+        }
+    }
 #endif
 
     G7_MAPPED_SUBRES rt_map;
-    HRESULT hr = umd_map_subres(dev, dev->rt0, dev->rt0_sub, FALSE, FALSE, &rt_map);
+    HRESULT hr = umd_map_subres_ex(dev, dev->rt0, dev->rt0_sub, FALSE, FALSE, FALSE, &rt_map);
     if (FAILED(hr))
         return hr;
 
@@ -7014,6 +7177,7 @@ static HRESULT umd_draw_common(G7_DEVICE *dev, D3DPRIMITIVETYPE prim_type,
     umd_zero(&rc, sizeof(rc));
 #ifdef G7_LAB_PS20
     rc.dev = dev;
+    UINT8 *rt16_tmp = NULL;
 #endif
     rc.rt_ptr = (UINT8 *)rt_map.ptr;
     rc.rt_pitch = rt_map.pitch;
@@ -7043,6 +7207,35 @@ static HRESULT umd_draw_common(G7_DEVICE *dev, D3DPRIMITIVETYPE prim_type,
     }
 
 #ifdef G7_LAB_PS20
+    if (dev->rt0->format == D3DDDIFMT_R5G6B5) {
+        SIZE_T tmp_pitch = (SIZE_T)rt_map.width * 4u;
+        SIZE_T tmp_bytes = tmp_pitch * (SIZE_T)rt_map.height;
+        rt16_tmp = (UINT8 *)umd_alloc(tmp_bytes);
+        if (!rt16_tmp) {
+            umd_unmap_subres(dev, &rt_map);
+            return E_OUTOFMEMORY;
+        }
+        for (UINT y = 0u; y < rt_map.height; y++) {
+            const UINT16 *srow = (const UINT16 *)((const UINT8 *)rt_map.ptr + (SIZE_T)y * rt_map.pitch);
+            UINT32 *drow = (UINT32 *)(rt16_tmp + (SIZE_T)y * tmp_pitch);
+            for (UINT x = 0u; x < rt_map.width; x++) {
+                UINT v = srow[x];
+                UINT r5 = (v >> 11u) & 31u;
+                UINT g6 = (v >> 5u) & 63u;
+                UINT b5 = v & 31u;
+                UINT r8 = (r5 << 3u) | (r5 >> 2u);
+                UINT g8 = (g6 << 2u) | (g6 >> 4u);
+                UINT b8 = (b5 << 3u) | (b5 >> 2u);
+                drow[x] = 0xFF000000u | (r8 << 16u) | (g8 << 8u) | b8;
+            }
+        }
+        rc.rt_ptr = rt16_tmp;
+        rc.rt_pitch = (UINT)tmp_pitch;
+        rc.rt_is_xrgb = TRUE;
+    }
+#endif
+
+#ifdef G7_LAB_PS20
     G7_VIEWPORT vp_xform;
     if (dev->state.has_viewport) {
         vp_xform.x = (FLOAT)dev->state.viewport.X;
@@ -7064,18 +7257,6 @@ static HRESULT umd_draw_common(G7_DEVICE *dev, D3DPRIMITIVETYPE prim_type,
 #endif
     G7_MAPPED_SUBRES maps[G7_TEXTURE_INPUTS] = {0};
 #ifdef G7_LAB_PS20
-    UINT active_tex_mask = 0u;
-    if (dev->state.ps) {
-        active_tex_mask = dev->state.ps->program.info.ps_sampled_mask;
-    } else {
-        for (UINT i = 0u; i < G7_TEXTURE_INPUTS; ++i) {
-            if (dev->state.tss[i][D3DDDITSS_COLOROP] == D3DTOP_DISABLE)
-                break;
-            if (dev->state.textures[i] != NULL)
-                active_tex_mask |= (1u << i);
-        }
-    }
-
     UINT total_extra_subs = 0u;
     for (UINT i = 0u; i < G7_TEXTURE_INPUTS; ++i) {
         if ((active_tex_mask & (1u << i)) == 0u) continue;
@@ -7120,7 +7301,7 @@ static HRESULT umd_draw_common(G7_DEVICE *dev, D3DPRIMITIVETYPE prim_type,
                 if (tex == dev->rt0 && dev->rt0_sub == 0u) {
                     m = &rt_map;
                 } else {
-                    hr = umd_map_subres(dev, tex, 0u, TRUE, FALSE, &maps[i]);
+                    hr = umd_map_subres_ex(dev, tex, 0u, TRUE, FALSE, FALSE, &maps[i]);
                     if (FAILED(hr)) goto release_maps;
                     m = &maps[i];
                 }
@@ -7138,7 +7319,8 @@ static HRESULT umd_draw_common(G7_DEVICE *dev, D3DPRIMITIVETYPE prim_type,
                     if (tex == dev->rt0 && s == dev->rt0_sub) {
                         m = &rt_map;
                     } else {
-                        hr = umd_map_subres(dev, tex, s, TRUE, FALSE, &extra_maps[extra_map_count]);
+                        hr = umd_map_subres_ex(dev, tex, s, TRUE, FALSE, FALSE,
+                                               &extra_maps[extra_map_count]);
                         if (FAILED(hr)) goto release_maps;
                         m = &extra_maps[extra_map_count];
                     }
@@ -7305,7 +7487,7 @@ static HRESULT umd_draw_common(G7_DEVICE *dev, D3DPRIMITIVETYPE prim_type,
         BOOLEAN has_s = umd_depth_has_stencil(dev->ds->format);
         BOOLEAN want_s = (dev->state.rs[D3DDDIRS_STENCILENABLE] != 0u && has_s) ? TRUE : FALSE;
         if (want_z || want_s) {
-            hr = umd_map_subres(dev, dev->ds, dev->ds_sub, FALSE, FALSE, &ds_map);
+            hr = umd_map_subres_ex(dev, dev->ds, dev->ds_sub, FALSE, FALSE, FALSE, &ds_map);
             if (FAILED(hr)) goto release_maps;
             rc.ds_ptr = (UINT8 *)ds_map.ptr;
             rc.ds_pitch = ds_map.pitch;
@@ -7527,6 +7709,16 @@ static HRESULT umd_draw_common(G7_DEVICE *dev, D3DPRIMITIVETYPE prim_type,
 
 release_maps:
 #ifdef G7_LAB_PS20
+    if (rt16_tmp) {
+        SIZE_T tmp_pitch = (SIZE_T)rt_map.width * 4u;
+        for (UINT y = 0u; y < rt_map.height; y++) {
+            const UINT32 *srow = (const UINT32 *)(rt16_tmp + (SIZE_T)y * tmp_pitch);
+            UINT16 *drow = (UINT16 *)((UINT8 *)rt_map.ptr + (SIZE_T)y * rt_map.pitch);
+            for (UINT x = 0u; x < rt_map.width; x++)
+                drow[x] = umd_argb_to_rgb565(srow[x]);
+        }
+        umd_free(rt16_tmp);
+    }
     umd_unmap_subres(dev, &ds_map);
     for (UINT i = extra_map_count; i > 0u; --i)
         umd_unmap_subres(dev, &extra_maps[i - 1u]);
@@ -7649,8 +7841,11 @@ static HRESULT APIENTRY G7UmdIssueQuery(HANDLE hDevice, CONST D3DDDIARG_ISSUEQUE
         return D3DDDIERR_INVALIDHANDLE;
     if (pData->Flags.End) {
 #ifdef G7_LAB_PS20
-        if (dev->accel2d_batch.op_count > 0u || dev->pending_blts.rect_count > 0u)
+        if (dev->r3d.op_count > 0u || dev->accel2d_batch.op_count > 0u ||
+            dev->pending_blts.rect_count > 0u)
             (void)umd_flush_gpu(dev);
+        if (dev->r3d.caps)
+            umd_r3d_wait_idle(dev);
         if (dev->accel2d_caps)
             umd_accel2d_wait_idle(dev);
 #endif

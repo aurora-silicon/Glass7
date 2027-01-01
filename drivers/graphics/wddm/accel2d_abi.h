@@ -69,10 +69,13 @@ G7_2D_STATIC_ASSERT(G7_2D_REG_BASE > 0x60Cu, "accel2d must not overlap WDDM IRQ 
 G7_2D_STATIC_ASSERT(G7_2D_REG_END < 0x640u, "accel2d must not overlap Triangle V3 regs");
 
 /* Capabilities (G7_2D_REG_CAPS) */
-#define G7_2D_CAP_BLT          (1u << 0)
-#define G7_2D_CAP_QUAD2D       (1u << 1)
-#define G7_2D_CAP_BLUR8        (1u << 2)
-#define G7_2D_CAP_SYNC         (1u << 3)
+#define G7_2D_CAP_BLT              (1u << 0)
+#define G7_2D_CAP_QUAD2D           (1u << 1)
+#define G7_2D_CAP_BLUR8            (1u << 2)
+#define G7_2D_CAP_SYNC             (1u << 3)
+#ifndef G7_2D_CAP_ZEROCOPY_SCANOUT
+#define G7_2D_CAP_ZEROCOPY_SCANOUT (1u << 4)
+#endif
 #define G7_2D_CAP_VER_SHIFT    8u
 #define G7_2D_CAP_VER_MASK     (0xFFu << 8)
 #define G7_2D_CAP_BACKEND_METAL (1u << 16)

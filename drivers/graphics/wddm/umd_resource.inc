@@ -101,6 +101,11 @@ static HRESULT umd_flush_gpu(G7_DEVICE *dev) {
     if (!dev)
         return E_INVALIDARG;
     HRESULT hr = S_OK;
+    if (dev->r3d.op_count > 0u) {
+        hr = umd_r3d_flush_batch(dev);
+        if (FAILED(hr))
+            return hr;
+    }
     if (dev->accel2d_batch.op_count > 0u) {
         hr = umd_flush_accel2d_batch(dev);
         if (FAILED(hr))
@@ -120,6 +125,11 @@ static HRESULT umd_accel2d_emit_op(G7_DEVICE *dev,
         (op_size & 15u) != 0u || op_size > G7_RENDER_2D_MAX_OP_BYTES)
         return E_INVALIDARG;
 
+    if (dev->r3d.op_count > 0u) {
+        HRESULT hr3 = umd_r3d_flush_batch(dev);
+        if (FAILED(hr3))
+            return hr3;
+    }
     if (dev->pending_blts.rect_count > 0u) {
         HRESULT hr = umd_flush_pending_blts(dev);
         if (FAILED(hr))
@@ -204,41 +214,105 @@ static HRESULT umd_accel2d_emit_op(G7_DEVICE *dev,
 
     dev->accel2d_batch.op_count++;
     dev->accel2d_batch.op_bytes += op_size;
-    dev->accel2d_last_dst = dst_alloc;
+    /* Prefer an owned, lockable allocation for subsequent D3DQUERYTYPE_EVENT
+     * VidSch fence waits; opened_shared targets cannot be locked in a non-owner. */
+    {
+        BOOLEAN dst_lockable = FALSE;
+        BOOLEAN src_lockable = FALSE;
+        for (G7_RESOURCE *r = dev->resources; r; r = r->next) {
+            if (r->opened_shared)
+                continue;
+            for (UINT k = 0u; k < r->surf_count; ++k) {
+                if (!r->subs[k].has_km_alloc || r->subs[k].app_locked)
+                    continue;
+                if (r->subs[k].hAllocation == dst_alloc)
+                    dst_lockable = TRUE;
+                if (src_alloc != 0u && r->subs[k].hAllocation == src_alloc)
+                    src_lockable = TRUE;
+            }
+            if (dst_lockable)
+                break;
+        }
+        if (dst_lockable)
+            dev->accel2d_last_dst = dst_alloc;
+        else if (src_lockable)
+            dev->accel2d_last_dst = src_alloc;
+    }
     return S_OK;
 }
 
-static void umd_accel2d_wait_alloc(G7_DEVICE *dev, D3DKMT_HANDLE h_sync) {
-    if (!dev || !dev->accel2d_caps || !h_sync ||
-        !dev->cb.pfnLockCb || !dev->cb.pfnUnlockCb)
-        return;
-    /* Do not double-lock an allocation currently held locked by the app. */
+static BOOLEAN umd_accel2d_is_lockable_alloc(G7_DEVICE *dev, D3DKMT_HANDLE h_sync) {
+    if (!dev || !h_sync)
+        return FALSE;
     for (G7_RESOURCE *r = dev->resources; r; r = r->next) {
         for (UINT k = 0u; k < r->surf_count; ++k) {
             if (r->subs[k].has_km_alloc && r->subs[k].hAllocation == h_sync) {
-                if (r->subs[k].app_locked)
-                    return;
-                goto do_wait;
+                if (r->subs[k].app_locked || r->opened_shared)
+                    return FALSE;
+                return TRUE;
             }
         }
     }
-    return;
-do_wait:
+    return FALSE;
+}
+
+static void umd_accel2d_wait_handle(G7_DEVICE *dev, D3DKMT_HANDLE h_sync) {
+    if (!dev || (!dev->accel2d_caps && !dev->r3d.caps) || !h_sync ||
+        !dev->cb.pfnLockCb || !dev->cb.pfnUnlockCb)
+        return;
     /* Standard WDDM 1.1 VidSch fence wait without GPU-to-CPU pixel readback:
      * pfnLockCb(ReadOnly=1, DonotWait=0) blocks until every prior pfnRenderCb
      * referencing h_sync has retired in G7SubmitCommand on the GPU. */
-    {
-        D3DDDICB_LOCK lock_cb;
-        umd_zero(&lock_cb, sizeof(lock_cb));
-        lock_cb.hAllocation = h_sync;
-        lock_cb.Flags.LockEntire = 1u;
-        lock_cb.Flags.ReadOnly = 1u;
-        if (SUCCEEDED(dev->cb.pfnLockCb(dev->hRTDevice, &lock_cb))) {
-            D3DDDICB_UNLOCK unlock_cb;
-            unlock_cb.NumAllocations = 1u;
-            unlock_cb.phAllocations = &h_sync;
-            (void)dev->cb.pfnUnlockCb(dev->hRTDevice, &unlock_cb);
+    D3DDDICB_LOCK lock_cb;
+    umd_zero(&lock_cb, sizeof(lock_cb));
+    lock_cb.hAllocation = h_sync;
+    lock_cb.Flags.LockEntire = 1u;
+    lock_cb.Flags.ReadOnly = 1u;
+    if (SUCCEEDED(dev->cb.pfnLockCb(dev->hRTDevice, &lock_cb))) {
+        D3DDDICB_UNLOCK unlock_cb;
+        unlock_cb.NumAllocations = 1u;
+        unlock_cb.phAllocations = &h_sync;
+        (void)dev->cb.pfnUnlockCb(dev->hRTDevice, &unlock_cb);
+    }
+}
+
+static void umd_accel2d_wait_alloc(G7_DEVICE *dev, D3DKMT_HANDLE h_sync) {
+    if (!umd_accel2d_is_lockable_alloc(dev, h_sync))
+        return;
+    umd_accel2d_wait_handle(dev, h_sync);
+}
+
+static void umd_accel2d_prepare_km_handle(G7_DEVICE *dev, D3DKMT_HANDLE hAlloc) {
+    if (!dev || !hAlloc)
+        return;
+    if (dev->r3d.caps) {
+        umd_accel2d_wait_handle(dev, hAlloc);
+        (void)umd_r3d_escape(dev, G7_3D_ESC_SYNC_READ, hAlloc, 0u, 0u);
+    }
+    if (dev->accel2d_caps) {
+        umd_accel2d_wait_handle(dev, hAlloc);
+        umd_accel2d_sync_read(dev, hAlloc);
+    }
+}
+
+static void umd_accel2d_prepare_subres(G7_DEVICE *dev, G7_RESOURCE *res, UINT sub_idx) {
+    if (!dev || !res || sub_idx >= res->surf_count)
+        return;
+    G7_SUBRES *sub = &res->subs[sub_idx];
+    if (!sub->has_km_alloc || sub->app_locked)
+        return;
+    if (dev->r3d.caps) {
+        if (!res->opened_shared) {
+            umd_r3d_sync_read(dev, sub->hAllocation);
+        } else {
+            (void)umd_r3d_escape(dev, G7_3D_ESC_SYNC_READ, sub->hAllocation, 0u, 0u);
+            sub->r3d_gpu_dirty = FALSE;
         }
+    }
+    if (dev->accel2d_caps) {
+        if (!res->opened_shared)
+            umd_accel2d_wait_handle(dev, sub->hAllocation);
+        umd_accel2d_sync_read(dev, sub->hAllocation);
     }
 }
 
@@ -436,6 +510,11 @@ static HRESULT umd_submit_km_blt_1to1(G7_DEVICE *dev,
     if (max_rects == 0u)
         return D3DDDIERR_INVALIDCALL;
 
+    if (dev->r3d.op_count > 0u) {
+        HRESULT hr3 = umd_r3d_flush_batch(dev);
+        if (FAILED(hr3))
+            return hr3;
+    }
     if (dev->pending_blts.rect_count > 0u) {
         if (dev->pending_blts.src_alloc != src_alloc ||
             dev->pending_blts.dst_alloc != dst_alloc ||
@@ -526,19 +605,18 @@ static void umd_free_temp_km_surf(G7_DEVICE *dev, G7_TEMP_KM_SURF *surf) {
 
 static HRESULT umd_lock_km_alloc(G7_DEVICE *dev, D3DKMT_HANDLE hAlloc,
                                  BOOLEAN read_only, BOOLEAN write_only,
-                                 VOID **out_ptr) {
+                                 BOOLEAN do_accel_sync, VOID **out_ptr) {
     if (!dev || !hAlloc || !out_ptr)
         return E_INVALIDARG;
     *out_ptr = NULL;
 
-    HRESULT flush_hr = umd_flush_gpu(dev);
-    if (FAILED(flush_hr))
-        return flush_hr;
-    /* Retire VidSch DMA packets BEFORE calling HardwareAccess escape (never hold pfnLockCb
-     * across pfnEscapeCb, which can trigger dxgmms1 0x10E lock-order violations). */
-    if (dev->accel2d_caps) {
-        umd_accel2d_wait_alloc(dev, hAlloc);
-        umd_accel2d_sync_read(dev, hAlloc);
+    if (do_accel_sync) {
+        HRESULT flush_hr = umd_flush_gpu(dev);
+        if (FAILED(flush_hr))
+            return flush_hr;
+        /* Retire VidSch DMA packets BEFORE calling HardwareAccess escape (never hold
+         * pfnLockCb across pfnEscapeCb, which can trigger dxgmms1 0x10E violations). */
+        umd_accel2d_prepare_km_handle(dev, hAlloc);
     }
 
     D3DDDICB_LOCK lock_cb;
@@ -562,15 +640,19 @@ static HRESULT umd_lock_km_alloc(G7_DEVICE *dev, D3DKMT_HANDLE hAlloc,
     return S_OK;
 }
 
-static void umd_unlock_km_alloc(G7_DEVICE *dev, D3DKMT_HANDLE hAlloc) {
+static void umd_unlock_km_alloc(G7_DEVICE *dev, D3DKMT_HANDLE hAlloc, BOOLEAN writable) {
     if (!dev || !hAlloc)
         return;
     D3DDDICB_UNLOCK unlock_cb;
     unlock_cb.NumAllocations = 1u;
     unlock_cb.phAllocations = &hAlloc;
     (void)dev->cb.pfnUnlockCb(dev->hRTDevice, &unlock_cb);
-    if (dev->accel2d_caps)
-        umd_accel2d_mark_cpu_dirty(dev, hAlloc);
+    if (writable) {
+        if (dev->r3d.caps)
+            umd_r3d_mark_cpu_dirty(dev, hAlloc);
+        if (dev->accel2d_caps)
+            umd_accel2d_mark_cpu_dirty(dev, hAlloc);
+    }
 }
 #endif
 
@@ -583,23 +665,29 @@ typedef struct {
     UINT    depth;
     UINT    slice_pitch;
     BOOLEAN writable;
+    BOOLEAN shadow_km;
+    D3DKMT_HANDLE orig_hAllocation;
 #endif
     BOOLEAN km_locked;
     D3DKMT_HANDLE hAllocation;
 } G7_MAPPED_SUBRES;
 
-static HRESULT umd_map_subres(G7_DEVICE *dev, G7_RESOURCE *res, UINT sub_idx,
-                              BOOLEAN read_only, BOOLEAN write_only,
-                              G7_MAPPED_SUBRES *out) {
+static HRESULT umd_map_subres_ex(G7_DEVICE *dev, G7_RESOURCE *res, UINT sub_idx,
+                                 BOOLEAN read_only, BOOLEAN write_only,
+                                 BOOLEAN do_accel_sync, G7_MAPPED_SUBRES *out) {
     if (!dev || !res || !out || sub_idx >= res->surf_count)
         return D3DDDIERR_INVALIDCALL;
 
 #ifdef G7_LAB_PS20
-    if (dev->pending_blts.rect_count > 0u || dev->accel2d_batch.op_count > 0u) {
+    if (do_accel_sync &&
+        (dev->pending_blts.rect_count > 0u || dev->accel2d_batch.op_count > 0u ||
+         dev->r3d.op_count > 0u)) {
         HRESULT flush_hr = umd_flush_gpu(dev);
         if (FAILED(flush_hr))
             return flush_hr;
     }
+#else
+    (void)do_accel_sync;
 #endif
 
     G7_SUBRES *sub = &res->subs[sub_idx];
@@ -633,8 +721,8 @@ static HRESULT umd_map_subres(G7_DEVICE *dev, G7_RESOURCE *res, UINT sub_idx,
     }
 
 #ifdef G7_LAB_PS20
-    if (dev->accel2d_caps)
-        umd_accel2d_sync_read(dev, sub->hAllocation);
+    if (do_accel_sync && (dev->accel2d_caps || dev->r3d.caps))
+        umd_accel2d_prepare_subres(dev, res, sub_idx);
 #endif
 
     D3DDDICB_LOCK lock_cb;
@@ -645,6 +733,40 @@ static HRESULT umd_map_subres(G7_DEVICE *dev, G7_RESOURCE *res, UINT sub_idx,
     lock_cb.Flags.WriteOnly = write_only ? 1u : 0u;
 
     HRESULT hr = dev->cb.pfnLockCb(dev->hRTDevice, &lock_cb);
+#ifdef G7_LAB_PS20
+    if (hr == E_INVALIDARG && res->opened_shared && dev->hContext &&
+        umd_is_color32_format(res->format) && sub->width > 0u && sub->height > 0u) {
+        /* Windows 8 / 8.1 dxgkrnl!DXGDEVICE::Lock rejects pfnLockCb with
+         * STATUS_INVALID_PARAMETER (E_INVALIDARG) on non-owner opened shared
+         * resources for hardware WDDM adapters. Bounce through a device-owned
+         * shadow allocation via G7_RENDER_OP_BLT (pfnRenderCb), which dxgkrnl
+         * permits for cross-process shared texture reads/writes. */
+        G7_TEMP_KM_SURF tmp;
+        HRESULT bhr = umd_alloc_temp_km_surf(dev, sub->width, sub->height, &tmp);
+        if (SUCCEEDED(bhr)) {
+            if (!write_only) {
+                G7_RENDER_BLT_RECT r = { 0, 0, 0, 0, sub->width, sub->height };
+                bhr = umd_submit_km_blt_1to1(dev, sub->hAllocation, tmp.hAllocation,
+                                             0u, &r, TRUE);
+            }
+            VOID *tmp_ptr = NULL;
+            if (SUCCEEDED(bhr))
+                bhr = umd_lock_km_alloc(dev, tmp.hAllocation, read_only, write_only,
+                                        do_accel_sync, &tmp_ptr);
+            if (SUCCEEDED(bhr) && tmp_ptr) {
+                out->ptr = tmp_ptr;
+                out->pitch = tmp.pitch;
+                out->km_locked = TRUE;
+                out->hAllocation = tmp.hAllocation;
+                out->shadow_km = TRUE;
+                out->orig_hAllocation = sub->hAllocation;
+                return S_OK;
+            }
+            umd_free_temp_km_surf(dev, &tmp);
+        }
+        return hr;
+    }
+#endif
     if (FAILED(hr))
         return hr;
     if (!lock_cb.pData) {
@@ -661,6 +783,12 @@ static HRESULT umd_map_subres(G7_DEVICE *dev, G7_RESOURCE *res, UINT sub_idx,
     return S_OK;
 }
 
+static HRESULT umd_map_subres(G7_DEVICE *dev, G7_RESOURCE *res, UINT sub_idx,
+                              BOOLEAN read_only, BOOLEAN write_only,
+                              G7_MAPPED_SUBRES *out) {
+    return umd_map_subres_ex(dev, res, sub_idx, read_only, write_only, TRUE, out);
+}
+
 static void umd_unmap_subres(G7_DEVICE *dev, G7_MAPPED_SUBRES *map) {
     if (!dev || !map || !map->km_locked)
         return;
@@ -669,8 +797,26 @@ static void umd_unmap_subres(G7_DEVICE *dev, G7_MAPPED_SUBRES *map) {
     unlock_cb.phAllocations = &map->hAllocation;
     (void)dev->cb.pfnUnlockCb(dev->hRTDevice, &unlock_cb);
 #ifdef G7_LAB_PS20
-    if (map->writable && dev->accel2d_caps)
-        umd_accel2d_mark_cpu_dirty(dev, map->hAllocation);
+    if (map->writable) {
+        if (dev->r3d.caps)
+            umd_r3d_mark_cpu_dirty(dev, map->hAllocation);
+        if (dev->accel2d_caps)
+            umd_accel2d_mark_cpu_dirty(dev, map->hAllocation);
+    }
+    if (map->shadow_km) {
+        if (map->writable && map->orig_hAllocation &&
+            map->width > 0u && map->height > 0u) {
+            G7_RENDER_BLT_RECT r = { 0, 0, 0, 0, map->width, map->height };
+            (void)umd_submit_km_blt_1to1(dev, map->hAllocation, map->orig_hAllocation,
+                                         0u, &r, TRUE);
+        }
+        G7_TEMP_KM_SURF tmp;
+        umd_zero(&tmp, sizeof(tmp));
+        tmp.hAllocation = map->hAllocation;
+        umd_free_temp_km_surf(dev, &tmp);
+        map->shadow_km = FALSE;
+        map->orig_hAllocation = 0u;
+    }
 #endif
     map->km_locked = FALSE;
     map->ptr = NULL;
@@ -756,7 +902,7 @@ static HRESULT APIENTRY G7UmdCreateResource(HANDLE hDevice, D3DDDIARG_CREATERESO
             return D3DDDIERR_NOTAVAILABLE;
         if (!umd_format_supports_cube(pData->Format))
             return D3DDDIERR_NOTAVAILABLE;
-        if (pData->Flags.RenderTarget && !umd_is_color32_format(pData->Format))
+        if (pData->Flags.RenderTarget && !umd_is_rt_format(pData->Format))
             return D3DDDIERR_NOTAVAILABLE;
         if (pData->SurfCount < 6u || (pData->SurfCount % 6u) != 0u)
             return D3DDDIERR_NOTAVAILABLE;
@@ -805,10 +951,14 @@ static HRESULT APIENTRY G7UmdCreateResource(HANDLE hDevice, D3DDDIARG_CREATERESO
     } else {
         if (!umd_is_fl91_tex_format(pData->Format))
             return D3DDDIERR_NOTAVAILABLE;
-        if ((pData->Flags.Primary || pData->Flags.SharedResource || pData->Flags.RenderTarget) &&
+        if ((pData->Flags.Primary || pData->Flags.SharedResource) &&
             !umd_is_color32_format(pData->Format))
             return D3DDDIERR_NOTAVAILABLE;
-        if ((pData->Flags.Primary || pData->Flags.SharedResource) && pData->SurfCount != 1u)
+        if (pData->Flags.RenderTarget && !umd_is_rt_format(pData->Format))
+            return D3DDDIERR_NOTAVAILABLE;
+        if (pData->Flags.SharedResource && pData->SurfCount != 1u)
+            return D3DDDIERR_NOTAVAILABLE;
+        if (pData->Flags.Primary && pData->SurfCount > 16u)
             return D3DDDIERR_NOTAVAILABLE;
         UINT max_dim = (pData->Flags.Texture && !pData->Flags.Primary &&
                         !pData->Flags.SharedResource)
@@ -859,6 +1009,7 @@ static HRESULT APIENTRY G7UmdCreateResource(HANDLE hDevice, D3DDDIARG_CREATERESO
 #ifdef G7_LAB_PS20
     res->is_cubemap = is_cube;
     res->is_volume = is_volume;
+    res->r3d_cpu_ver = 1u;
     if (is_cube) {
         res->mip_levels = pData->SurfCount / 6u;
     } else if (is_linear) {
@@ -872,9 +1023,13 @@ static HRESULT APIENTRY G7UmdCreateResource(HANDLE hDevice, D3DDDIARG_CREATERESO
         res->mip_levels = mips;
     }
 
+    BOOLEAN is_swapchain_km = (pData->Flags.Primary ||
+                               (pData->Flags.RenderTarget && !pData->Flags.Texture))
+                                  ? TRUE
+                                  : FALSE;
     BOOLEAN need_km = (!is_linear && !is_depth && !is_cube && !is_volume &&
                        umd_is_color32_format(pData->Format) &&
-                       pData->SurfCount == 1u &&
+                       (pData->SurfCount == 1u || is_swapchain_km) &&
                        pData->Pool != D3DDDIPOOL_SYSTEMMEM)
                           ? TRUE
                           : FALSE;
@@ -1027,79 +1182,99 @@ static HRESULT APIENTRY G7UmdCreateResource(HANDLE hDevice, D3DDDIARG_CREATERESO
             continue;
         }
 
-        /* Video-memory 2D surface: create a real WDDM 1.1 VidMm allocation matching memory.inc. */
-        G7_KMD_SURFACE desc;
-        umd_zero(&desc, sizeof(desc));
-        desc.type = pData->Flags.Primary ? G7_KMD_STDALLOC_SHAREDPRIMARY : G7_KMD_STDALLOC_SHADOW;
-        desc.width = si->Width;
-        desc.height = si->Height;
-        desc.pitch = si->Width * 4u;
-        desc.usage = 0u;
-        desc.format = pData->Format;
-        desc.refresh = pData->RefreshRate;
+        /* Video-memory 2D surface: defer batch KM allocation until loop exit so
+         * multi-buffer swapchains (e.g. Vista DWM flip chains) register all
+         * subresources under one hKMResource in a single pfnAllocateCb call. */
+        sub->pitch = si->Width * 4u;
+        sub->byte_size = sub->pitch * si->Height;
+#ifdef G7_LAB_PS20
+        sub->depth = 1u;
+        sub->slice_pitch = sub->byte_size;
+#endif
+    }
 
-        if (!umd_valid_kmd_surface(&desc))
-            goto fail_invalid;
-
-        D3DDDI_ALLOCATIONINFO alloc_info;
-        umd_zero(&alloc_info, sizeof(alloc_info));
-        alloc_info.pPrivateDriverData = &desc;
-        alloc_info.PrivateDriverDataSize = sizeof(desc);
-        if (pData->Flags.Primary) {
-            alloc_info.Flags.Primary = 1u;
-            alloc_info.VidPnSourceId = pData->VidPnSourceId;
-        } else {
-            alloc_info.VidPnSourceId = D3DDDI_ID_NOTAPPLICABLE;
+    if (need_km) {
+        G7_KMD_SURFACE *descs = (G7_KMD_SURFACE *)umd_alloc(sizeof(*descs) * pData->SurfCount);
+        D3DDDI_ALLOCATIONINFO *alloc_infos =
+            (D3DDDI_ALLOCATIONINFO *)umd_alloc(sizeof(*alloc_infos) * pData->SurfCount);
+        if (!descs || !alloc_infos) {
+            if (descs)
+                umd_free(descs);
+            if (alloc_infos)
+                umd_free(alloc_infos);
+            goto fail_oom;
+        }
+        for (UINT k = 0u; k < pData->SurfCount; k++) {
+            const D3DDDI_SURFACEINFO *si = &pData->pSurfList[k];
+            descs[k].type = pData->Flags.Primary ? G7_KMD_STDALLOC_SHAREDPRIMARY
+                                                 : G7_KMD_STDALLOC_SHADOW;
+            descs[k].width = si->Width;
+            descs[k].height = si->Height;
+            descs[k].pitch = si->Width * 4u;
+            descs[k].usage = 0u;
+            descs[k].format = pData->Format;
+            descs[k].refresh = pData->RefreshRate;
+            if (!umd_valid_kmd_surface(&descs[k])) {
+                umd_free(descs);
+                umd_free(alloc_infos);
+                goto fail_invalid;
+            }
+            alloc_infos[k].pPrivateDriverData = &descs[k];
+            alloc_infos[k].PrivateDriverDataSize = sizeof(descs[k]);
+            if (pData->Flags.Primary) {
+                alloc_infos[k].Flags.Primary = 1u;
+                alloc_infos[k].VidPnSourceId = pData->VidPnSourceId;
+            } else {
+                alloc_infos[k].VidPnSourceId = D3DDDI_ID_NOTAPPLICABLE;
+            }
         }
 
         D3DDDICB_ALLOCATE alloc_cb;
         umd_zero(&alloc_cb, sizeof(alloc_cb));
         alloc_cb.hResource = res->hRTResource;
-        alloc_cb.NumAllocations = 1u;
-        alloc_cb.pAllocationInfo = &alloc_info;
+        alloc_cb.NumAllocations = pData->SurfCount;
+        alloc_cb.pAllocationInfo = alloc_infos;
 
         HRESULT hr = dev->cb.pfnAllocateCb(dev->hRTDevice, &alloc_cb);
         if (FAILED(hr)) {
+            umd_free(descs);
+            umd_free(alloc_infos);
             for (UINT j = 0u; j < pData->SurfCount; j++) {
                 if (res->subs[j].owns_sys_ptr && res->subs[j].sys_ptr)
                     umd_free(res->subs[j].sys_ptr);
-            }
-            if (res->has_km_alloc) {
-                D3DDDICB_DEALLOCATE dealloc_cb;
-                umd_zero(&dealloc_cb, sizeof(dealloc_cb));
-                dealloc_cb.hResource = res->hRTResource;
-                (void)dev->cb.pfnDeallocateCb(dev->hRTDevice, &dealloc_cb);
             }
             umd_free(res);
             return hr;
         }
 
-        sub->hAllocation = alloc_info.hAllocation;
-        sub->pitch = desc.pitch;
-        sub->byte_size = desc.pitch * desc.height;
-#ifdef G7_LAB_PS20
-        sub->depth = 1u;
-        sub->slice_pitch = sub->byte_size;
-#endif
-        sub->has_km_alloc = TRUE;
+        for (UINT k = 0u; k < pData->SurfCount; k++) {
+            res->subs[k].hAllocation = alloc_infos[k].hAllocation;
+            res->subs[k].has_km_alloc = TRUE;
+        }
         res->hKMResource = alloc_cb.hKMResource;
         res->has_km_alloc = TRUE;
+        umd_free(descs);
+        umd_free(alloc_infos);
+
 #ifdef G7_LAB_PS20
-        if (si->pSysMem) {
-            UINT min_pitch = desc.width * 4u;
-            UINT src_pitch = si->SysMemPitch ? si->SysMemPitch : min_pitch;
-            if (src_pitch < min_pitch)
-                goto fail_invalid;
-            G7_MAPPED_SUBRES dst_map;
-            if (SUCCEEDED(umd_map_subres(dev, res, k, FALSE, TRUE, &dst_map))) {
-                const UINT8 *src_p = (const UINT8 *)si->pSysMem;
-                UINT8 *dst_p = (UINT8 *)dst_map.ptr;
-                for (UINT y = 0u; y < desc.height; y++) {
-                    umd_copy(dst_p + (SIZE_T)y * (SIZE_T)dst_map.pitch,
-                             src_p + (SIZE_T)y * (SIZE_T)src_pitch,
-                             min_pitch);
+        for (UINT k = 0u; k < pData->SurfCount; k++) {
+            const D3DDDI_SURFACEINFO *si = &pData->pSurfList[k];
+            if (si->pSysMem) {
+                UINT min_pitch = si->Width * 4u;
+                UINT src_pitch = si->SysMemPitch ? si->SysMemPitch : min_pitch;
+                if (src_pitch < min_pitch)
+                    goto fail_invalid;
+                G7_MAPPED_SUBRES dst_map;
+                if (SUCCEEDED(umd_map_subres(dev, res, k, FALSE, TRUE, &dst_map))) {
+                    const UINT8 *src_p = (const UINT8 *)si->pSysMem;
+                    UINT8 *dst_p = (UINT8 *)dst_map.ptr;
+                    for (UINT y = 0u; y < si->Height; y++) {
+                        umd_copy(dst_p + (SIZE_T)y * (SIZE_T)dst_map.pitch,
+                                 src_p + (SIZE_T)y * (SIZE_T)src_pitch,
+                                 min_pitch);
+                    }
+                    umd_unmap_subres(dev, &dst_map);
                 }
-                umd_unmap_subres(dev, &dst_map);
             }
         }
 #endif
@@ -1121,6 +1296,16 @@ fail_oom:
         dealloc_cb.hResource = res->hRTResource;
         (void)dev->cb.pfnDeallocateCb(dev->hRTDevice, &dealloc_cb);
     }
+#ifdef G7_LAB_PS20
+    if (res->r3d_res_id != 0u && dev->r3d.caps) {
+        UINT32 rk = res->is_linear_buffer ? G7_3D_RES_KIND_BUF
+                    : (res->is_depth_stencil ? G7_3D_RES_KIND_DEPTH
+                    : (res->flags.Texture ? G7_3D_RES_KIND_TEX : G7_3D_RES_KIND_RT));
+        umd_r3d_discard_res(dev, rk, res->r3d_res_id);
+        if (dev->r3d.bound_ds_id == res->r3d_res_id)
+            dev->r3d.bound_ds_id = 0u;
+    }
+#endif
     umd_free(res);
     return E_OUTOFMEMORY;
 
@@ -1135,6 +1320,16 @@ fail_invalid:
         dealloc_cb.hResource = res->hRTResource;
         (void)dev->cb.pfnDeallocateCb(dev->hRTDevice, &dealloc_cb);
     }
+#ifdef G7_LAB_PS20
+    if (res->r3d_res_id != 0u && dev->r3d.caps) {
+        UINT32 rk = res->is_linear_buffer ? G7_3D_RES_KIND_BUF
+                    : (res->is_depth_stencil ? G7_3D_RES_KIND_DEPTH
+                    : (res->flags.Texture ? G7_3D_RES_KIND_TEX : G7_3D_RES_KIND_RT));
+        umd_r3d_discard_res(dev, rk, res->r3d_res_id);
+        if (dev->r3d.bound_ds_id == res->r3d_res_id)
+            dev->r3d.bound_ds_id = 0u;
+    }
+#endif
     umd_free(res);
     return E_INVALIDARG;
 }
@@ -1220,7 +1415,8 @@ static HRESULT APIENTRY G7UmdDestroyResource(HANDLE hDevice, HANDLE hResource) {
         return S_OK;
 
 #ifdef G7_LAB_PS20
-    if (dev->pending_blts.rect_count > 0u || dev->accel2d_batch.op_count > 0u)
+    if (dev->pending_blts.rect_count > 0u || dev->accel2d_batch.op_count > 0u ||
+        dev->r3d.op_count > 0u)
         (void)umd_flush_gpu(dev);
 #endif
 
@@ -1256,6 +1452,10 @@ static HRESULT APIENTRY G7UmdDestroyResource(HANDLE hDevice, HANDLE hResource) {
 #ifdef G7_LAB_PS20
         if (sub->has_km_alloc && sub->hAllocation == dev->accel2d_last_dst)
             dev->accel2d_last_dst = 0u;
+        if (sub->has_km_alloc && sub->hAllocation == dev->r3d.last_dst)
+            dev->r3d.last_dst = 0u;
+        if (sub->has_km_alloc && sub->hAllocation == dev->r3d.bound_rt_alloc)
+            dev->r3d.bound_rt_alloc = 0u;
 #endif
         if (sub->has_km_alloc && sub->app_locked) {
             D3DDDICB_UNLOCK unlock_cb;
@@ -1277,6 +1477,16 @@ static HRESULT APIENTRY G7UmdDestroyResource(HANDLE hDevice, HANDLE hResource) {
         dealloc_cb.hResource = res->hRTResource;
         (void)dev->cb.pfnDeallocateCb(dev->hRTDevice, &dealloc_cb);
     }
+#ifdef G7_LAB_PS20
+    if (res->r3d_res_id != 0u && dev->r3d.caps) {
+        UINT32 rk = res->is_linear_buffer ? G7_3D_RES_KIND_BUF
+                    : (res->is_depth_stencil ? G7_3D_RES_KIND_DEPTH
+                    : (res->flags.Texture ? G7_3D_RES_KIND_TEX : G7_3D_RES_KIND_RT));
+        umd_r3d_discard_res(dev, rk, res->r3d_res_id);
+        if (dev->r3d.bound_ds_id == res->r3d_res_id)
+            dev->r3d.bound_ds_id = 0u;
+    }
+#endif
 
     res->magic = 0u;
     umd_free(res);
@@ -1293,7 +1503,8 @@ static HRESULT APIENTRY G7UmdLock(HANDLE hDevice, D3DDDIARG_LOCK *pData) {
         return D3DDDIERR_INVALIDHANDLE;
 
 #ifdef G7_LAB_PS20
-    if (dev->pending_blts.rect_count > 0u || dev->accel2d_batch.op_count > 0u) {
+    if (dev->pending_blts.rect_count > 0u || dev->accel2d_batch.op_count > 0u ||
+        dev->r3d.op_count > 0u) {
         HRESULT flush_hr = umd_flush_gpu(dev);
         if (FAILED(flush_hr))
             return flush_hr;
@@ -1381,6 +1592,12 @@ static HRESULT APIENTRY G7UmdLock(HANDLE hDevice, D3DDDIARG_LOCK *pData) {
         base_ptr = sub->sys_ptr;
         sub->app_ptr = base_ptr;
         sub->app_locked++;
+#ifdef G7_LAB_PS20
+        if (!pData->Flags.ReadOnly) {
+            sub->app_lock_writable = TRUE;
+            res->r3d_cpu_ver++;
+        }
+#endif
     } else {
         if (sub->app_locked) {
             base_ptr = sub->app_ptr;
@@ -1393,11 +1610,15 @@ static HRESULT APIENTRY G7UmdLock(HANDLE hDevice, D3DDDIARG_LOCK *pData) {
 #ifdef G7_LAB_PS20
             /* Retire VidSch DMA packets BEFORE calling HardwareAccess escape (never hold
              * pfnLockCb across pfnEscapeCb). */
-            if (dev->accel2d_caps && !pData->Flags.DoNotWait) {
-                umd_accel2d_wait_alloc(dev, sub->hAllocation);
-                umd_accel2d_sync_read(dev, sub->hAllocation);
-            } else if (dev->accel2d_caps) {
-                umd_accel2d_sync_read(dev, sub->hAllocation);
+            if (!pData->Flags.DoNotWait) {
+                umd_accel2d_prepare_subres(dev, res, pData->SubResourceIndex);
+            } else {
+                if (dev->r3d.caps && sub->r3d_gpu_dirty) {
+                    (void)umd_r3d_escape(dev, G7_3D_ESC_SYNC_READ, sub->hAllocation, 0u, 0u);
+                    sub->r3d_gpu_dirty = FALSE;
+                }
+                if (dev->accel2d_caps)
+                    umd_accel2d_sync_read(dev, sub->hAllocation);
             }
 #endif
             D3DDDICB_LOCK lock_cb;
@@ -1472,12 +1693,23 @@ static HRESULT APIENTRY G7UmdUnlock(HANDLE hDevice, CONST D3DDDIARG_UNLOCK *pDat
             unlock_cb.phAllocations = &sub->hAllocation;
             HRESULT hr = dev->cb.pfnUnlockCb(dev->hRTDevice, &unlock_cb);
 #ifdef G7_LAB_PS20
-            if (sub->app_lock_writable && dev->accel2d_caps)
-                umd_accel2d_mark_cpu_dirty(dev, sub->hAllocation);
+            if (sub->app_lock_writable) {
+                if (dev->r3d.caps)
+                    umd_r3d_mark_cpu_dirty(dev, sub->hAllocation);
+                if (dev->accel2d_caps)
+                    umd_accel2d_mark_cpu_dirty(dev, sub->hAllocation);
+                res->r3d_cpu_ver++;
+            }
             sub->app_lock_writable = FALSE;
 #endif
             return hr;
         }
+#ifdef G7_LAB_PS20
+        else if (sub->app_lock_writable) {
+            res->r3d_cpu_ver++;
+            sub->app_lock_writable = FALSE;
+        }
+#endif
     }
     return S_OK;
 }
@@ -1598,7 +1830,8 @@ static HRESULT APIENTRY G7UmdPresent(HANDLE hDevice, CONST D3DDDIARG_PRESENT *pD
         return E_INVALIDARG;
 
 #ifdef G7_LAB_PS20
-    if (dev->pending_blts.rect_count > 0u || dev->accel2d_batch.op_count > 0u) {
+    if (dev->pending_blts.rect_count > 0u || dev->accel2d_batch.op_count > 0u ||
+        dev->r3d.op_count > 0u) {
         HRESULT flush_hr = umd_flush_gpu(dev);
         if (FAILED(flush_hr))
             return flush_hr;
@@ -1662,6 +1895,24 @@ static void umd_fill_rect32(UINT8 *base, UINT pitch, RECT r, UINT32 color) {
     }
 }
 
+#ifdef G7_LAB_PS20
+static UINT16 umd_argb_to_rgb565(UINT32 argb) {
+    UINT r = (argb >> 16u) & 0xFFu;
+    UINT g = (argb >> 8u) & 0xFFu;
+    UINT b = argb & 0xFFu;
+    return (UINT16)(((r >> 3u) << 11u) | ((g >> 2u) << 5u) | (b >> 3u));
+}
+
+static void umd_fill_rect16(UINT8 *base, UINT pitch, RECT r, UINT16 color) {
+    UINT w = (UINT)(r.right - r.left);
+    for (LONG y = r.top; y < r.bottom; y++) {
+        UINT16 *row = (UINT16 *)(base + (SIZE_T)y * (SIZE_T)pitch) + r.left;
+        for (UINT x = 0u; x < w; x++)
+            row[x] = color;
+    }
+}
+#endif
+
 static HRESULT APIENTRY G7UmdColorFill(HANDLE hDevice, CONST D3DDDIARG_COLORFILL *pData) {
     G7_DEVICE *dev = umd_get_device(hDevice);
     if (!dev || !pData)
@@ -1675,9 +1926,10 @@ static HRESULT APIENTRY G7UmdColorFill(HANDLE hDevice, CONST D3DDDIARG_COLORFILL
         pData->SubResourceIndex >= res->surf_count)
         return D3DDDIERR_INVALIDHANDLE;
 #ifdef G7_LAB_PS20
-    if (!umd_is_color32_format(res->format))
+    if (!umd_is_rt_format(res->format))
         return D3DDDIERR_NOTAVAILABLE;
-    if ((dev->accel2d_caps & G7_2D_CAP_QUAD2D) != 0u && pData->SubResourceIndex == 0u &&
+    if (umd_is_color32_format(res->format) &&
+        (dev->accel2d_caps & G7_2D_CAP_QUAD2D) != 0u && pData->SubResourceIndex == 0u &&
         res->subs[0].has_km_alloc && !res->subs[0].app_locked &&
         !(res->subs[0].width == 128u && res->subs[0].height == 128u)) {
         RECT clipped;
@@ -1702,13 +1954,24 @@ static HRESULT APIENTRY G7UmdColorFill(HANDLE hDevice, CONST D3DDDIARG_COLORFILL
 
     RECT clipped;
     if (umd_clip_rect(pData->DstRect, 0, 0, (LONG)map.width, (LONG)map.height, &clipped)) {
-        UINT32 color = (UINT32)pData->Color;
-        if (res->format == D3DDDIFMT_X8R8G8B8)
-            color |= 0xFF000000u;
-        umd_fill_rect32((UINT8 *)map.ptr, map.pitch, clipped, color);
+#ifdef G7_LAB_PS20
+        if (res->format == D3DDDIFMT_R5G6B5) {
+            umd_fill_rect16((UINT8 *)map.ptr, map.pitch, clipped,
+                            umd_argb_to_rgb565((UINT32)pData->Color));
+        } else
+#endif
+        {
+            UINT32 color = (UINT32)pData->Color;
+            if (res->format == D3DDDIFMT_X8R8G8B8)
+                color |= 0xFF000000u;
+            umd_fill_rect32((UINT8 *)map.ptr, map.pitch, clipped, color);
+        }
     }
 
     umd_unmap_subres(dev, &map);
+#ifdef G7_LAB_PS20
+    res->r3d_cpu_ver++;
+#endif
     return S_OK;
 }
 
@@ -1804,7 +2067,7 @@ static HRESULT APIENTRY G7UmdClear(HANDLE hDevice, CONST D3DDDIARG_CLEAR *pData,
         return S_OK;
 
     if (clear_color && (!dev->rt0 || dev->rt0_sub >= dev->rt0->surf_count ||
-                        dev->rt0->is_volume || !umd_is_color32_format(dev->rt0->format)))
+                        dev->rt0->is_volume || !umd_is_rt_format(dev->rt0->format)))
         return D3DDDIERR_INVALIDCALL;
     if (clear_z || clear_s) {
         if (!dev->ds || dev->ds_sub >= dev->ds->surf_count || !dev->ds->is_depth_stencil)
@@ -1813,8 +2076,15 @@ static HRESULT APIENTRY G7UmdClear(HANDLE hDevice, CONST D3DDDIARG_CLEAR *pData,
             return D3DDDIERR_INVALIDCALL;
     }
 
+    if ((dev->r3d.caps & G7_3D_CAP_RENDER3D) != 0u) {
+        HRESULT r3d_hr = S_OK;
+        if (umd_r3d_try_clear(dev, pData, NumRect, pRect, &r3d_hr))
+            return r3d_hr;
+    }
+
     if (clear_color) {
-        if ((dev->accel2d_caps & G7_2D_CAP_QUAD2D) != 0u && dev->rt0_sub == 0u &&
+        if (umd_is_color32_format(dev->rt0->format) &&
+            (dev->accel2d_caps & G7_2D_CAP_QUAD2D) != 0u && dev->rt0_sub == 0u &&
             dev->rt0->subs[0].has_km_alloc && !dev->rt0->subs[0].app_locked &&
             !(dev->rt0->subs[0].width == 128u && dev->rt0->subs[0].height == 128u)) {
             RECT bounds = { 0, 0, (LONG)dev->rt0->subs[0].width, (LONG)dev->rt0->subs[0].height };
@@ -1881,18 +2151,32 @@ static HRESULT APIENTRY G7UmdClear(HANDLE hDevice, CONST D3DDDIARG_CLEAR *pData,
         }
 
         if (non_empty) {
-            UINT32 color = (UINT32)pData->FillColor;
-            if (dev->rt0->format == D3DDDIFMT_X8R8G8B8)
-                color |= 0xFF000000u;
-
-            if (NumRect == 0u || !pRect) {
-                umd_fill_rect32((UINT8 *)map.ptr, map.pitch, bounds, color);
+            if (dev->rt0->format == D3DDDIFMT_R5G6B5) {
+                UINT16 c16 = umd_argb_to_rgb565((UINT32)pData->FillColor);
+                if (NumRect == 0u || !pRect) {
+                    umd_fill_rect16((UINT8 *)map.ptr, map.pitch, bounds, c16);
+                } else {
+                    for (UINT i = 0u; i < NumRect; i++) {
+                        RECT r;
+                        if (umd_clip_rect(pRect[i], bounds.left, bounds.top,
+                                          bounds.right, bounds.bottom, &r))
+                            umd_fill_rect16((UINT8 *)map.ptr, map.pitch, r, c16);
+                    }
+                }
             } else {
-                for (UINT i = 0u; i < NumRect; i++) {
-                    RECT r;
-                    if (umd_clip_rect(pRect[i], bounds.left, bounds.top,
-                                      bounds.right, bounds.bottom, &r))
-                        umd_fill_rect32((UINT8 *)map.ptr, map.pitch, r, color);
+                UINT32 color = (UINT32)pData->FillColor;
+                if (dev->rt0->format == D3DDDIFMT_X8R8G8B8)
+                    color |= 0xFF000000u;
+
+                if (NumRect == 0u || !pRect) {
+                    umd_fill_rect32((UINT8 *)map.ptr, map.pitch, bounds, color);
+                } else {
+                    for (UINT i = 0u; i < NumRect; i++) {
+                        RECT r;
+                        if (umd_clip_rect(pRect[i], bounds.left, bounds.top,
+                                          bounds.right, bounds.bottom, &r))
+                            umd_fill_rect32((UINT8 *)map.ptr, map.pitch, r, color);
+                    }
                 }
             }
         }
@@ -2235,9 +2519,23 @@ static HRESULT umd_blt_2d(G7_DEVICE *dev,
 
     BOOLEAN same_sub = (src_res == dst_res && src_sub == dst_sub) ? TRUE : FALSE;
 
+#ifdef G7_LAB_PS20
+    if (dev->pending_blts.rect_count > 0u || dev->accel2d_batch.op_count > 0u ||
+        dev->r3d.op_count > 0u) {
+        HRESULT flush_hr = umd_flush_gpu(dev);
+        if (FAILED(flush_hr))
+            return flush_hr;
+    }
+    if (dev->accel2d_caps || dev->r3d.caps) {
+        umd_accel2d_prepare_subres(dev, dst_res, dst_sub);
+        if (!same_sub)
+            umd_accel2d_prepare_subres(dev, src_res, src_sub);
+    }
+#endif
+
     G7_MAPPED_SUBRES smap, dmap;
-    HRESULT hr = umd_map_subres(dev, dst_res, dst_sub, same_sub ? FALSE : FALSE,
-                                same_sub ? FALSE : TRUE, &dmap);
+    HRESULT hr = umd_map_subres_ex(dev, dst_res, dst_sub, same_sub ? FALSE : FALSE,
+                                   same_sub ? FALSE : TRUE, FALSE, &dmap);
     if (FAILED(hr))
         return hr;
 
@@ -2245,7 +2543,7 @@ static HRESULT umd_blt_2d(G7_DEVICE *dev,
         smap = dmap;
         smap.km_locked = FALSE;
     } else {
-        hr = umd_map_subres(dev, src_res, src_sub, TRUE, FALSE, &smap);
+        hr = umd_map_subres_ex(dev, src_res, src_sub, TRUE, FALSE, FALSE, &smap);
         if (FAILED(hr)) {
             umd_unmap_subres(dev, &dmap);
             return hr;
@@ -2284,8 +2582,21 @@ static HRESULT umd_blt_depth_2d(G7_DEVICE *dev,
 
     BOOLEAN same_sub = (src_res == dst_res && src_sub == dst_sub) ? TRUE : FALSE;
 
+    if (dev->pending_blts.rect_count > 0u || dev->accel2d_batch.op_count > 0u ||
+        dev->r3d.op_count > 0u) {
+        HRESULT flush_hr = umd_flush_gpu(dev);
+        if (FAILED(flush_hr))
+            return flush_hr;
+    }
+    if (dev->accel2d_caps || dev->r3d.caps) {
+        umd_accel2d_prepare_subres(dev, dst_res, dst_sub);
+        if (!same_sub)
+            umd_accel2d_prepare_subres(dev, src_res, src_sub);
+    }
+
     G7_MAPPED_SUBRES smap, dmap;
-    HRESULT hr = umd_map_subres(dev, dst_res, dst_sub, FALSE, same_sub ? FALSE : TRUE, &dmap);
+    HRESULT hr = umd_map_subres_ex(dev, dst_res, dst_sub, FALSE,
+                                   same_sub ? FALSE : TRUE, FALSE, &dmap);
     if (FAILED(hr))
         return hr;
 
@@ -2293,7 +2604,7 @@ static HRESULT umd_blt_depth_2d(G7_DEVICE *dev,
         smap = dmap;
         smap.km_locked = FALSE;
     } else {
-        hr = umd_map_subres(dev, src_res, src_sub, TRUE, FALSE, &smap);
+        hr = umd_map_subres_ex(dev, src_res, src_sub, TRUE, FALSE, FALSE, &smap);
         if (FAILED(hr)) {
             umd_unmap_subres(dev, &dmap);
             return hr;
@@ -2428,8 +2739,21 @@ static HRESULT umd_blt_raw_2d(G7_DEVICE *dev,
 
     BOOLEAN same_sub = (src_res == dst_res && src_sub == dst_sub) ? TRUE : FALSE;
 
+    if (dev->pending_blts.rect_count > 0u || dev->accel2d_batch.op_count > 0u ||
+        dev->r3d.op_count > 0u) {
+        HRESULT flush_hr = umd_flush_gpu(dev);
+        if (FAILED(flush_hr))
+            return flush_hr;
+    }
+    if (dev->accel2d_caps || dev->r3d.caps) {
+        umd_accel2d_prepare_subres(dev, dst_res, dst_sub);
+        if (!same_sub)
+            umd_accel2d_prepare_subres(dev, src_res, src_sub);
+    }
+
     G7_MAPPED_SUBRES smap, dmap;
-    HRESULT hr = umd_map_subres(dev, dst_res, dst_sub, FALSE, same_sub ? FALSE : TRUE, &dmap);
+    HRESULT hr = umd_map_subres_ex(dev, dst_res, dst_sub, FALSE,
+                                   same_sub ? FALSE : TRUE, FALSE, &dmap);
     if (FAILED(hr))
         return hr;
 
@@ -2437,7 +2761,7 @@ static HRESULT umd_blt_raw_2d(G7_DEVICE *dev,
         smap = dmap;
         smap.km_locked = FALSE;
     } else {
-        hr = umd_map_subres(dev, src_res, src_sub, TRUE, FALSE, &smap);
+        hr = umd_map_subres_ex(dev, src_res, src_sub, TRUE, FALSE, FALSE, &smap);
         if (FAILED(hr)) {
             umd_unmap_subres(dev, &dmap);
             return hr;
@@ -2558,6 +2882,11 @@ static HRESULT umd_blt_km(G7_DEVICE *dev,
     if (stage_dst && !dst_sub->has_km_alloc)
         return D3DDDIERR_INVALIDCALL;
 
+    if (dev->r3d.op_count > 0u) {
+        HRESULT hr3 = umd_r3d_flush_batch(dev);
+        if (FAILED(hr3))
+            return hr3;
+    }
     if (dev->pending_blts.rect_count > 0u) {
         HRESULT flush_hr = umd_flush_pending_blts(dev);
         if (FAILED(flush_hr))
@@ -2622,8 +2951,22 @@ static HRESULT umd_blt_km(G7_DEVICE *dev,
         }
     }
 
+    hr = umd_flush_gpu(dev);
+    if (FAILED(hr))
+        goto cleanup;
+    if (dev->accel2d_caps || dev->r3d.caps) {
+        if (stage_src)
+            umd_accel2d_prepare_km_handle(dev, tmp_src.hAllocation);
+        else
+            umd_accel2d_prepare_subres(dev, src, src_sub_idx);
+        if (stage_dst)
+            umd_accel2d_prepare_km_handle(dev, tmp_dst.hAllocation);
+        else
+            umd_accel2d_prepare_subres(dev, dst, dst_sub_idx);
+    }
+
     if (stage_src) {
-        hr = umd_lock_km_alloc(dev, tmp_src.hAllocation, TRUE, FALSE, &tmp_src_ptr);
+        hr = umd_lock_km_alloc(dev, tmp_src.hAllocation, TRUE, FALSE, FALSE, &tmp_src_ptr);
         if (FAILED(hr))
             goto cleanup;
         cpu_src_ptr = (const UINT8 *)tmp_src_ptr;
@@ -2633,7 +2976,7 @@ static HRESULT umd_blt_km(G7_DEVICE *dev,
         cpu_sr.right = (LONG)sw;
         cpu_sr.bottom = (LONG)sh;
     } else {
-        hr = umd_map_subres(dev, src, src_sub_idx, TRUE, FALSE, &smap);
+        hr = umd_map_subres_ex(dev, src, src_sub_idx, TRUE, FALSE, FALSE, &smap);
         if (FAILED(hr))
             goto cleanup;
         cpu_src_ptr = (const UINT8 *)smap.ptr;
@@ -2641,8 +2984,8 @@ static HRESULT umd_blt_km(G7_DEVICE *dev,
     }
 
     if (stage_dst) {
-        hr = umd_lock_km_alloc(dev, tmp_dst.hAllocation, FALSE, src_ckey ? FALSE : TRUE,
-                               &tmp_dst_ptr);
+        hr = umd_lock_km_alloc(dev, tmp_dst.hAllocation, FALSE,
+                               src_ckey ? FALSE : TRUE, FALSE, &tmp_dst_ptr);
         if (FAILED(hr))
             goto cleanup;
         cpu_dst_ptr = (UINT8 *)tmp_dst_ptr;
@@ -2652,7 +2995,8 @@ static HRESULT umd_blt_km(G7_DEVICE *dev,
         cpu_dr.right = (LONG)dw;
         cpu_dr.bottom = (LONG)dh;
     } else {
-        hr = umd_map_subres(dev, dst, dst_sub_idx, FALSE, src_ckey ? FALSE : TRUE, &dmap);
+        hr = umd_map_subres_ex(dev, dst, dst_sub_idx, FALSE,
+                               src_ckey ? FALSE : TRUE, FALSE, &dmap);
         if (FAILED(hr))
             goto cleanup;
         cpu_dst_ptr = (UINT8 *)dmap.ptr;
@@ -2663,18 +3007,20 @@ static HRESULT umd_blt_km(G7_DEVICE *dev,
                            cpu_dst_ptr, cpu_dst_pitch, dst->format, cpu_dr,
                            FALSE, mirror_x, mirror_y, src_ckey, ckey, linear);
 
-    if (tmp_dst_ptr) {
-        umd_unlock_km_alloc(dev, tmp_dst.hAllocation);
-        tmp_dst_ptr = NULL;
-    }
-    if (dmap.km_locked)
-        umd_unmap_subres(dev, &dmap);
+    /* Unlock read-only source BEFORE writable destination so mark_cpu_dirty
+     * escapes never execute while another pfnLockCb mapping is still held. */
     if (tmp_src_ptr) {
-        umd_unlock_km_alloc(dev, tmp_src.hAllocation);
+        umd_unlock_km_alloc(dev, tmp_src.hAllocation, FALSE);
         tmp_src_ptr = NULL;
     }
     if (smap.km_locked)
         umd_unmap_subres(dev, &smap);
+    if (tmp_dst_ptr) {
+        umd_unlock_km_alloc(dev, tmp_dst.hAllocation, TRUE);
+        tmp_dst_ptr = NULL;
+    }
+    if (dmap.km_locked)
+        umd_unmap_subres(dev, &dmap);
 
     if (SUCCEEDED(hr) && stage_dst) {
         G7_RENDER_BLT_RECT r;
@@ -2689,14 +3035,14 @@ static HRESULT umd_blt_km(G7_DEVICE *dev,
     }
 
 cleanup:
-    if (tmp_dst_ptr)
-        umd_unlock_km_alloc(dev, tmp_dst.hAllocation);
-    if (dmap.km_locked)
-        umd_unmap_subres(dev, &dmap);
     if (tmp_src_ptr)
-        umd_unlock_km_alloc(dev, tmp_src.hAllocation);
+        umd_unlock_km_alloc(dev, tmp_src.hAllocation, FALSE);
     if (smap.km_locked)
         umd_unmap_subres(dev, &smap);
+    if (tmp_dst_ptr)
+        umd_unlock_km_alloc(dev, tmp_dst.hAllocation, TRUE);
+    if (dmap.km_locked)
+        umd_unmap_subres(dev, &dmap);
     if (tmp_dst.hAllocation)
         umd_free_temp_km_surf(dev, &tmp_dst);
     if (tmp_src.hAllocation)
@@ -2879,6 +3225,8 @@ static HRESULT APIENTRY G7UmdTexBlt(HANDLE hDevice, CONST D3DDDIARG_TEXBLT *pDat
                      ? umd_blt_2d(dev, src, src_base, pData->SrcRect, dst, dst_base, dr,
                                   FALSE, FALSE, FALSE, 0u, FALSE)
                      : umd_blt_raw_2d(dev, src, src_base, pData->SrcRect, dst, dst_base, dr);
+    if (SUCCEEDED(hr))
+        dst->r3d_cpu_ver++;
 #else
     HRESULT hr = umd_blt_2d(dev, src, src_base, pData->SrcRect, dst, dst_base, dr,
                             FALSE, FALSE, FALSE, 0u, FALSE);
@@ -3002,8 +3350,21 @@ static HRESULT umd_volblt_sub(G7_DEVICE *dev,
 
     BOOLEAN same_sub = (src == dst && src_sub == dst_sub) ? TRUE : FALSE;
 
+    if (dev->pending_blts.rect_count > 0u || dev->accel2d_batch.op_count > 0u ||
+        dev->r3d.op_count > 0u) {
+        HRESULT flush_hr = umd_flush_gpu(dev);
+        if (FAILED(flush_hr))
+            return flush_hr;
+    }
+    if (dev->accel2d_caps || dev->r3d.caps) {
+        umd_accel2d_prepare_subres(dev, dst, dst_sub);
+        if (!same_sub)
+            umd_accel2d_prepare_subres(dev, src, src_sub);
+    }
+
     G7_MAPPED_SUBRES smap, dmap;
-    HRESULT hr = umd_map_subres(dev, dst, dst_sub, FALSE, same_sub ? FALSE : TRUE, &dmap);
+    HRESULT hr = umd_map_subres_ex(dev, dst, dst_sub, FALSE,
+                                   same_sub ? FALSE : TRUE, FALSE, &dmap);
     if (FAILED(hr))
         return hr;
 
@@ -3011,7 +3372,7 @@ static HRESULT umd_volblt_sub(G7_DEVICE *dev,
         smap = dmap;
         smap.km_locked = FALSE;
     } else {
-        hr = umd_map_subres(dev, src, src_sub, TRUE, FALSE, &smap);
+        hr = umd_map_subres_ex(dev, src, src_sub, TRUE, FALSE, FALSE, &smap);
         if (FAILED(hr)) {
             umd_unmap_subres(dev, &dmap);
             return hr;
@@ -3146,5 +3507,8 @@ static HRESULT APIENTRY G7UmdBufBlt(HANDLE hDevice, CONST D3DDDIARG_BUFFERBLT *p
     umd_move((UINT8 *)ds->sys_ptr + pData->Offset,
              (const UINT8 *)ss->sys_ptr + pData->SrcRange.Offset,
              pData->SrcRange.Size);
+#ifdef G7_LAB_PS20
+    dst->r3d_cpu_ver++;
+#endif
     return S_OK;
 }

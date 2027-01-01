@@ -4,6 +4,14 @@
  */
 #include <ntddk.h>
 #include <dispmprt.h>
+_Static_assert(FIELD_OFFSET(DRIVER_INITIALIZATION_DATA, DxgkDdiDescribePageTable) == 496,
+               "Vista x64 DRIVER_INITIALIZATION_DATA size");
+_Static_assert(sizeof(DRIVER_INITIALIZATION_DATA) == 568,
+               "Win7 x64 DRIVER_INITIALIZATION_DATA size");
+_Static_assert(FIELD_OFFSET(DXGK_DRIVERCAPS, WDDMVersion) == 336,
+               "Vista x64 DXGK_DRIVERCAPS size");
+_Static_assert(sizeof(DXGK_DRIVERCAPS) == 528,
+               "Win7 x64 DXGK_DRIVERCAPS size");
 #ifdef G7_LAB_TRIANGLE
 #include "triangle.h"
 #include "render_cmd.h"
@@ -40,13 +48,30 @@ typedef struct {
 #define G7_DMA_PRIV_BYTES 12288u
 #endif
 
+#ifdef G7_LAB_TRIANGLE
+#define G7_KMD_RENDER3D_TYPES
+#include "kmd_render3d.inc"
+#endif
+
+#define G7_MAX_MODES 16u
+
+typedef struct {
+    UINT w, h;
+} G7_MODE;
+
 typedef struct {
     DXGKRNL_INTERFACE k;
     PHYSICAL_ADDRESS base;
     ULONG bytes;
     USHORT *regs;
     UINT offset;
-    BOOLEAN mode, visible, irq;
+    UINT pref_w, pref_h;
+    UINT cur_w, cur_h;
+    UINT cur_total_w, cur_total_h;
+    UINT mode_count;
+    G7_MODE modes[G7_MAX_MODES];
+    BOOLEAN mode, visible, irq, has_pci_irq;
+    KSPIN_LOCK finish_lock;
     volatile UINT completed;
 #ifdef G7_LAB_TRIANGLE
     volatile UINT vsync_addr;
@@ -65,10 +90,26 @@ typedef struct {
     UINT32 *aperture_pfn;
     UINT64 accel2d_lru;
     G7_2D_HOST_SLOT accel2d_slots[G7_2D_MAX_SURFACES];
+    KSPIN_LOCK render3d_lock;
+    BOOLEAN render3d;
+    UINT32 render3d_version;
+    UINT32 render3d_caps;
+    UINT32 render3d_seq;
+    PVOID render3d_ring;
+    PHYSICAL_ADDRESS render3d_ring_pa;
+    UINT32 render3d_ring_bytes;
+    PVOID render3d_stage;
+    PHYSICAL_ADDRESS render3d_stage_pa;
+    UINT32 render3d_stage_bytes;
+    UINT64 render3d_lru;
+    G7_3D_HOST_SLOT render3d_slots[G7_3D_MAX_SLOTS];
+    G7_3D_WB_ENTRY render3d_wb[G7_3D_MAX_WRITEBACKS];
 #endif
     PUCHAR fb;
     PUCHAR aperture[APERTURE_PAGES];
 } ADAPTER;
+
+static void g7_init_modes(ADAPTER *a);
 
 #ifdef G7_LAB_TRIANGLE
 #define G7_2D_REG(a, off)        ((volatile ULONG *)((PUCHAR)(a)->regs + (off)))
@@ -265,6 +306,8 @@ static void g7_2d_sync_range(ADAPTER *a, UINT32 seg, UINT32 base, UINT32 bytes,
     }
     KeReleaseSpinLock(&a->accel2d_lock, old_irql);
 }
+#define G7_KMD_RENDER3D_CORE
+#include "kmd_render3d.inc"
 #endif
 static void trace(const char *s, ULONG value) {
 #ifdef G7_QEMU_TRACE
@@ -287,8 +330,10 @@ static NTSTATUS G7AddDevice(IN_CONST_PDEVICE_OBJECT p, OUT_PPVOID context) {
     if (!a)
         return STATUS_INSUFFICIENT_RESOURCES;
     RtlZeroMemory(a, sizeof(*a));
+    KeInitializeSpinLock(&a->finish_lock);
 #ifdef G7_LAB_TRIANGLE
     KeInitializeSpinLock(&a->accel2d_lock);
+    g7_3d_init_adapter(a);
     a->aperture_pfn = ExAllocatePoolWithTag(NonPagedPool, APERTURE_PAGES * sizeof(UINT32), 'pW7G');
     if (!a->aperture_pfn) {
         ExFreePoolWithTag(a, 'dW7G');
@@ -306,16 +351,25 @@ static NTSTATUS G7StartDevice(IN_CONST_PVOID ctx, IN_PDXGK_START_INFO start,
     NTSTATUS status;
     PHYSICAL_ADDRESS regs = {0};
     trace("StartDevice", k->Version);
-    a->k = *k;
+    RtlZeroMemory(&a->k, sizeof(a->k));
+    {
+        SIZE_T k_size = (k->Size && k->Size < sizeof(a->k)) ? k->Size : sizeof(a->k);
+        RtlCopyMemory(&a->k, k, k_size);
+    }
     status = k->DxgkCbGetDeviceInformation(k->DeviceHandle, &info);
     if (!NT_SUCCESS(status))
         return status;
     if (!info.TranslatedResourceList)
         return STATUS_DEVICE_CONFIGURATION_ERROR;
+    a->has_pci_irq = FALSE;
     for (ULONG i = 0; i < info.TranslatedResourceList->Count; i++) {
         PCM_PARTIAL_RESOURCE_LIST list = &info.TranslatedResourceList->List[i].PartialResourceList;
         for (ULONG j = 0; j < list->Count; j++) {
             PCM_PARTIAL_RESOURCE_DESCRIPTOR d = &list->PartialDescriptors[j];
+            if (d->Type == CmResourceTypeInterrupt) {
+                a->has_pci_irq = TRUE;
+                continue;
+            }
             if (d->Type != CmResourceTypeMemory)
                 continue;
             trace("bar", d->u.Memory.Start.LowPart);
@@ -328,6 +382,7 @@ static NTSTATUS G7StartDevice(IN_CONST_PVOID ctx, IN_PDXGK_START_INFO start,
                 regs = d->u.Memory.Start;
         }
     }
+    trace("pci_irq", a->has_pci_irq);
     if (!a->base.QuadPart || !regs.QuadPart)
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     a->regs = MmMapIoSpace(regs, 4096, MmNonCached);
@@ -353,6 +408,9 @@ static NTSTATUS G7StartDevice(IN_CONST_PVOID ctx, IN_PDXGK_START_INFO start,
         WRITE_REGISTER_ULONG(io + 2, 1);
     }
     trace("doorbell", a->irq);
+    g7_init_modes(a);
+    trace("pref_w", a->pref_w);
+    trace("pref_h", a->pref_h);
 #ifdef G7_LAB_TRIANGLE
     a->accel2d = FALSE;
     a->accel2d_caps = 0;
@@ -400,6 +458,8 @@ static NTSTATUS G7StartDevice(IN_CONST_PVOID ctx, IN_PDXGK_START_INFO start,
         }
     }
     trace("accel2d", a->accel2d ? a->accel2d_caps : 0);
+    g7_3d_start(a);
+    trace("render3d", a->render3d ? a->render3d_caps : 0);
 #endif
     *sources = 1;
     *children = 1;
@@ -409,6 +469,7 @@ static NTSTATUS G7StopDevice(IN_CONST_PVOID ctx) {
     ADAPTER *a = ctx;
     trace("StopDevice", 0);
 #ifdef G7_LAB_TRIANGLE
+    g7_3d_stop(a);
     {
         KIRQL old_irql;
         KeAcquireSpinLock(&a->accel2d_lock, &old_irql);
@@ -500,20 +561,20 @@ static NTSTATUS G7QueryAdapterInfo(IN_CONST_HANDLE ctx, IN_CONST_PDXGKARG_QUERYA
         return STATUS_INVALID_PARAMETER;
     if (q->Type == DXGKQAITYPE_DRIVERCAPS) {
         DXGK_DRIVERCAPS *caps = q->pOutputData;
-        if (q->OutputDataSize < sizeof(*caps))
+        if (q->OutputDataSize < FIELD_OFFSET(DXGK_DRIVERCAPS, WDDMVersion))
             return STATUS_BUFFER_TOO_SMALL;
-        RtlZeroMemory(caps, sizeof(*caps));
+        BOOLEAN win7_caps = (a->k.Version >= DXGKDDI_INTERFACE_VERSION_WIN7 &&
+                             q->OutputDataSize >= sizeof(*caps))
+                                ? TRUE
+                                : FALSE;
+        /* Zero the full caller-provided buffer so Vista (336 B), Win7 (528 B), and
+         * Win8/8.1 (WDDM 1.2/1.3 >528 B) never see uninitialized trailing capability bits. */
+        RtlZeroMemory(q->pOutputData, q->OutputDataSize);
         caps->HighestAcceptableAddress.QuadPart = 0xffffffff;
         caps->MaxAllocationListSlotId = 255;
         caps->GpuEngineTopology.NbAsymetricProcessingNodes = 1;
         caps->SchedulingCaps.MultiEngineAware = 1;
         caps->ApertureSegmentCommitLimit = APERTURE_BYTES;
-        caps->PresentationCaps.SupportKernelModeCommandBuffer = 1;
-        caps->PresentationCaps.NoSameBitmapOverlappedBitBlt = 1;
-        caps->PresentationCaps.NoSameBitmapAlphaBlend = 1;
-        caps->PresentationCaps.NoSameBitmapStretchBlt = 1;
-        caps->PresentationCaps.NoSameBitmapTransparentBlt = 1;
-        caps->PresentationCaps.AlignmentShift = 2;
 #ifdef G7_LAB_TRIANGLE
         caps->GammaRampCaps.Gamma_Rgb256x3x16 = 1;
         caps->FlipCaps.FlipImmediateMmIo = 1;
@@ -524,16 +585,26 @@ static NTSTATUS G7QueryAdapterInfo(IN_CONST_HANDLE ctx, IN_CONST_PDXGKARG_QUERYA
             caps->MaxQueuedFlipOnVSync = 1;
         }
 #endif
-        caps->WDDMVersion = DXGKDDI_WDDMv1;
+        if (win7_caps) {
+            caps->PresentationCaps.SupportKernelModeCommandBuffer = 1;
+            caps->PresentationCaps.NoSameBitmapOverlappedBitBlt = 1;
+            caps->PresentationCaps.NoSameBitmapAlphaBlend = 1;
+            caps->PresentationCaps.NoSameBitmapStretchBlt = 1;
+            caps->PresentationCaps.NoSameBitmapTransparentBlt = 1;
+            caps->PresentationCaps.AlignmentShift = 2;
+            caps->WDDMVersion = DXGKDDI_WDDMv1;
+        }
         return STATUS_SUCCESS;
     }
     if (q->Type == DXGKQAITYPE_QUERYSEGMENT) {
         DXGK_QUERYSEGMENTOUT *seg = q->pOutputData;
         if (q->OutputDataSize < sizeof(*seg))
             return STATUS_BUFFER_TOO_SMALL;
+        BOOLEAN vista_ded_sys = (a->k.Version < DXGKDDI_INTERFACE_VERSION_WIN7) ? TRUE : FALSE;
+        UINT nb_seg = vista_ded_sys ? 3u : 2u;
         if (seg->pSegmentDescriptor) {
             DXGK_SEGMENTDESCRIPTOR *v = seg->pSegmentDescriptor;
-            if (seg->NbSegment < 2)
+            if (seg->NbSegment < nb_seg)
                 return STATUS_INVALID_PARAMETER;
             RtlZeroMemory(v, sizeof(*v));
             v->CpuTranslatedAddress = a->base;
@@ -546,13 +617,29 @@ static NTSTATUS G7QueryAdapterInfo(IN_CONST_HANDLE ctx, IN_CONST_PDXGKARG_QUERYA
             v->CommitLimit = APERTURE_BYTES;
             v->Flags.Aperture = 1;
             v->Flags.CacheCoherent = 1;
+            if (vista_ded_sys) {
+                /* Vista SP2 dwmapi.dll (ord 118) requires 0.5 * VideoMemorySize >= 5*W*H*4
+                 * for transparent Aero Glass (19.2 MiB at 800x600x32, 77.2 MiB at 1728x1117x32),
+                 * and WinSAT sets VideoMemorySize = DedicatedVideoMemory + DedicatedSystemMemory.
+                 * Expose a 64 MiB PopulatedFromSystemMemory segment on WDDM 1.0 so BAR0 (16 MiB)
+                 * + 64 MiB = 80 MiB without changing Win7/Win8.1's 2-segment layout or Segment 1/2 IDs. */
+                v++;
+                RtlZeroMemory(v, sizeof(*v));
+                v->BaseAddress.QuadPart = APERTURE_BASE + APERTURE_BYTES;
+                v->Size = 64u * 1024 * 1024;
+                v->Flags.PopulatedFromSystemMemory = 1;
+            }
         }
-        seg->NbSegment = 2;
+        seg->NbSegment = nb_seg;
         seg->PagingBufferSegmentId = 0;
         seg->PagingBufferSize = 65536;
         seg->PagingBufferPrivateDataSize = 0;
         return STATUS_SUCCESS;
     }
+#ifdef G7_LAB_TRIANGLE
+    if (q->Type == DXGKQAITYPE_UMDRIVERPRIVATE)
+        return g7_3d_query_adapter_priv(a, q);
+#endif
     return STATUS_NOT_SUPPORTED;
 }
 static NTSTATUS G7CreateDevice(IN_CONST_HANDLE a, INOUT_PDXGKARG_CREATEDEVICE d) {
@@ -587,11 +674,28 @@ static NTSTATUS G7QueryCurrentFence(IN_CONST_HANDLE a, INOUT_PDXGKARG_QUERYCURRE
 }
 #include "modes.inc"
 #include "memory.inc"
+#ifdef G7_LAB_TRIANGLE
+#define G7_KMD_RENDER3D_DDI
+#include "kmd_render3d.inc"
+#endif
 #include "present.inc"
 #include "dispatch.inc"
 NTSTATUS DriverEntry(PDRIVER_OBJECT object, PUNICODE_STRING key) {
     DRIVER_INITIALIZATION_DATA init = {0};
-    init.Version = DXGKDDI_INTERFACE_VERSION_WIN7;
+    RTL_OSVERSIONINFOEXW os = {0};
+    os.dwOSVersionInfoSize = sizeof(os);
+    if (!NT_SUCCESS(RtlGetVersion((PRTL_OSVERSIONINFOW)&os))) {
+        RtlZeroMemory(&os, sizeof(os));
+        os.dwOSVersionInfoSize = sizeof(RTL_OSVERSIONINFOW);
+        (void)RtlGetVersion((PRTL_OSVERSIONINFOW)&os);
+    }
+    BOOLEAN is_vista = (os.dwMajorVersion == 6u && os.dwMinorVersion == 0u) ? TRUE : FALSE;
+    if (is_vista) {
+        init.Version = (os.wServicePackMajor >= 1u) ? DXGKDDI_INTERFACE_VERSION_VISTA_SP1
+                                                    : DXGKDDI_INTERFACE_VERSION_VISTA;
+    } else {
+        init.Version = DXGKDDI_INTERFACE_VERSION_WIN7;
+    }
     init.DxgkDdiAddDevice = G7AddDevice;
     init.DxgkDdiStartDevice = G7StartDevice;
     init.DxgkDdiStopDevice = G7StopDevice;
@@ -646,8 +750,10 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT object, PUNICODE_STRING key) {
     init.DxgkDdiPresent = G7Present;
     init.DxgkDdiCreateContext = G7CreateContext;
     init.DxgkDdiDestroyContext = G7DestroyContext;
-    init.DxgkDdiRenderKm = G7RenderKm;
-    init.DxgkDdiQueryVidPnHWCapability = G7QueryVidPnHWCapability;
+    if (!is_vista) {
+        init.DxgkDdiRenderKm = G7RenderKm;
+        init.DxgkDdiQueryVidPnHWCapability = G7QueryVidPnHWCapability;
+    }
 
     trace("Entry", init.Version);
     NTSTATUS status = DxgkInitialize(object, key, &init);

@@ -67,6 +67,8 @@ static BOOLEAN umd_lower_add(G7_LANE a, G7_LANE b, G7_LANE *v) {
  * of the destination register. Commit the write mask only after all reads. */
 static BOOLEAN umd_lower_stage(G7_LOWER *ir, const G7_SM2_PROGRAM *program,
                                const FLOAT constants[][4], BOOLEAN vs) {
+    if ((program->info.flags & G7_SM2_FLAG_HAS_RELADDR) != 0u)
+        return FALSE;
     umd_zero(ir, sizeof(*ir));
     for (UINT i = 0; i < program->info.def_count; i++) {
         const G7_VS_DEF *def = &program->defs[i];

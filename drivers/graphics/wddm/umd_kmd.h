@@ -53,6 +53,8 @@ _Static_assert(sizeof(D3DDDIARG_OPENADAPTER) == 40u, "Win7 x64 D3DDDIARG_OPENADA
 _Static_assert(sizeof(D3DDDI_ADAPTERFUNCS) == 24u, "Win7 x64 D3DDDI_ADAPTERFUNCS size");
 _Static_assert(sizeof(D3DDDI_ADAPTERCALLBACKS) == 16u, "Win7 x64 D3DDDI_ADAPTERCALLBACKS size");
 _Static_assert(sizeof(D3DDDI_DEVICECALLBACKS) == 176u, "Win7 x64 D3DDDI_DEVICECALLBACKS size");
+#define G7_VISTA_DEVICEFUNCS_SIZE offsetof(D3DDDI_DEVICEFUNCS, pfnCreateVideoProcessor)
+_Static_assert(G7_VISTA_DEVICEFUNCS_SIZE == 792u, "Vista x64 D3DDDI_DEVICEFUNCS size");
 _Static_assert(sizeof(D3DDDI_DEVICEFUNCS) == 968u, "Win7 x64 D3DDDI_DEVICEFUNCS size");
 _Static_assert(sizeof(D3DCAPS9) == 304u, "Win7 x64 D3DCAPS9 size");
 _Static_assert(sizeof(FORMATOP) == 20u, "Win7 x64 FORMATOP size");
@@ -124,6 +126,11 @@ typedef struct G7_VDECL_S      G7_VDECL;
 typedef struct G7_QUERY_S      G7_QUERY;
 typedef struct G7_STATEBLOCK_S G7_STATEBLOCK;
 
+#ifdef G7_LAB_PS20
+#define G7_UMD_RENDER3D_TYPES
+#include "umd_render3d.inc"
+#endif
+
 typedef struct {
     D3DKMT_HANDLE hAllocation;
     UINT          width;
@@ -139,6 +146,8 @@ typedef struct {
     UINT          app_locked;
 #ifdef G7_LAB_PS20
     BOOLEAN       app_lock_writable;
+    BOOLEAN       r3d_gpu_dirty;
+    BOOLEAN       r3d_cpu_dirty;
 #endif
     BOOLEAN       has_km_alloc;
     BOOLEAN       owns_sys_ptr;
@@ -161,6 +170,9 @@ struct G7_RESOURCE_S {
 #ifdef G7_LAB_PS20
     BOOLEAN              is_cubemap;
     BOOLEAN              is_volume;
+    UINT32               r3d_res_id;
+    UINT32               r3d_cpu_ver;
+    UINT32               r3d_gpu_ver;
 #endif
     G7_SUBRES            subs[G7_MAX_SUBRESOURCES];
 };
@@ -229,6 +241,10 @@ typedef struct G7_VERTEX_SHADER {
     UINT magic;
     struct G7_VERTEX_SHADER *next;
     G7_SM2_PROGRAM program;
+    UINT32 *raw_code;
+    UINT32  raw_words;
+    UINT8   sha256[32];
+    BOOLEAN is_sm3;
 } G7_VERTEX_SHADER;
 #endif
 
@@ -236,12 +252,20 @@ typedef struct G7_PIXEL_SHADER {
     struct G7_PIXEL_SHADER *next;
 #ifdef G7_LAB_PS20
     G7_SM2_PROGRAM program;
+    UINT32 *raw_code;
+    UINT32  raw_words;
+    UINT8   sha256[32];
+    BOOLEAN is_sm3;
 #endif
 } G7_PIXEL_SHADER;
 
 typedef struct {
     G7_PIXEL_SHADER *ps;
+#ifdef G7_LAB_PS20
+    FLOAT            ps_constants[G7_MAX_PS_CONSTS][4];
+#else
     FLOAT            ps_constants[32][4];
+#endif
 #ifdef G7_LAB_PS20
     INT              ps_const_i[16][4];
     BOOL             ps_bool[16];
@@ -283,6 +307,11 @@ struct G7_ADAPTER_S {
     UINT                   interface_ver;
     UINT                   runtime_ver;
     D3DDDI_ADAPTERCALLBACKS cb;
+#ifdef G7_LAB_PS20
+    UINT32                 render3d_version;
+    UINT32                 render3d_caps;
+    UINT32                 render3d_stage_bytes;
+#endif
 };
 
 struct G7_DEVICE_S {
@@ -316,6 +345,7 @@ struct G7_DEVICE_S {
     } accel2d_batch;
     D3DKMT_HANDLE             accel2d_last_dst;
     VOID                     *accel2d_work;
+    G7_R3D_DEVICE             r3d;
 #endif
     BOOLEAN               in_scene;
     BOOLEAN               recording_sb;
@@ -388,9 +418,16 @@ static BOOLEAN umd_is_dxt_format(D3DDDIFORMAT fmt) {
            fmt == D3DDDIFMT_DXT5;
 }
 
+static BOOLEAN umd_is_rt_format(D3DDDIFORMAT fmt) {
+    return umd_is_color32_format(fmt) || fmt == D3DDDIFMT_R5G6B5;
+}
+
 static BOOLEAN umd_is_fl91_tex_format(D3DDDIFORMAT fmt) {
     return fmt == D3DDDIFMT_X8R8G8B8 ||
            fmt == D3DDDIFMT_A8R8G8B8 ||
+           fmt == D3DDDIFMT_R5G6B5 ||
+           fmt == D3DDDIFMT_A1R5G5B5 ||
+           fmt == D3DDDIFMT_A4R4G4B4 ||
            fmt == D3DDDIFMT_L8 ||
            fmt == D3DDDIFMT_A8 ||
            fmt == D3DDDIFMT_V8U8 ||
@@ -402,6 +439,9 @@ static BOOLEAN umd_is_fl91_tex_format(D3DDDIFORMAT fmt) {
 static BOOLEAN umd_format_supports_cube(D3DDDIFORMAT fmt) {
     return fmt == D3DDDIFMT_X8R8G8B8 ||
            fmt == D3DDDIFMT_A8R8G8B8 ||
+           fmt == D3DDDIFMT_R5G6B5 ||
+           fmt == D3DDDIFMT_A1R5G5B5 ||
+           fmt == D3DDDIFMT_A4R4G4B4 ||
            fmt == D3DDDIFMT_L8 ||
            fmt == D3DDDIFMT_Q8W8V8U8 ||
            umd_is_dxt_format(fmt);
@@ -410,6 +450,9 @@ static BOOLEAN umd_format_supports_cube(D3DDDIFORMAT fmt) {
 static BOOLEAN umd_format_supports_volume(D3DDDIFORMAT fmt) {
     return fmt == D3DDDIFMT_X8R8G8B8 ||
            fmt == D3DDDIFMT_A8R8G8B8 ||
+           fmt == D3DDDIFMT_R5G6B5 ||
+           fmt == D3DDDIFMT_A1R5G5B5 ||
+           fmt == D3DDDIFMT_A4R4G4B4 ||
            fmt == D3DDDIFMT_L8;
 }
 
@@ -426,6 +469,9 @@ static UINT umd_format_texel_bytes(D3DDDIFORMAT fmt) {
     case D3DDDIFMT_Q8W8V8U8:
     case D3DDDIFMT_V16U16:
         return 4u;
+    case D3DDDIFMT_R5G6B5:
+    case D3DDDIFMT_A1R5G5B5:
+    case D3DDDIFMT_A4R4G4B4:
     case D3DDDIFMT_V8U8:
         return 2u;
     case D3DDDIFMT_L8:

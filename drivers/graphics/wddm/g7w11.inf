@@ -7,13 +7,19 @@ DriverVer=12/31/2026,8.15.1.1
 CatalogFile=g7w11.cat
 
 [Manufacturer]
-%Provider%=Models,NTamd64.6.1,NTamd64.6.2
+%Provider%=Models,NTamd64.6.0,NTamd64.6.1,NTamd64.6.2,NTamd64.6.3
+
+[Models.NTamd64.6.0]
+%Adapter%=Glass7,PCI\VEN_1234&DEV_1111
 
 [Models.NTamd64.6.1]
 %Adapter%=Glass7,PCI\VEN_1234&DEV_1111
 
 [Models.NTamd64.6.2]
-; This experimental package is qualified only in a Win7 SP1 x64 lab.
+%Adapter%=Glass7,PCI\VEN_1234&DEV_1111
+
+[Models.NTamd64.6.3]
+%Adapter%=Glass7,PCI\VEN_1234&DEV_1111
 
 [SourceDisksNames]
 1=%Media%

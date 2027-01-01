@@ -1,7 +1,7 @@
 /* Honest WDDM 1.1 D3D9 / D3D9Ex capability reporting for Glass7 UMD. */
 
 #ifdef G7_LAB_PS20
-static const FORMATOP g7_umd_formats[16] = {
+static const FORMATOP g7_umd_formats[19] = {
 #else
 static const FORMATOP g7_umd_formats[2] = {
 #endif
@@ -47,6 +47,41 @@ static const FORMATOP g7_umd_formats[2] = {
         .PrivateFormatBitCount = 0u,
     },
 #ifdef G7_LAB_PS20
+    {
+        /* 16-bit RGB565 (required by Win8/8.1 d3d10level9.dll for B5G6R5_UNORM FL 9_1). */
+        .Format = D3DDDIFMT_R5G6B5,
+        .Operations = FORMATOP_SAME_FORMAT_RENDERTARGET |
+                      FORMATOP_OFFSCREEN_RENDERTARGET |
+                      FORMATOP_OFFSCREENPLAIN |
+                      FORMATOP_TEXTURE |
+                      FORMATOP_VOLUMETEXTURE |
+                      FORMATOP_CUBETEXTURE,
+        .FlipMsTypes = 0u,
+        .BltMsTypes = 0u,
+        .PrivateFormatBitCount = 0u,
+    },
+    {
+        /* 16-bit A1R5G5B5 (required by Win8/8.1 d3d10level9.dll for B5G5R5A1_UNORM FL 9_1). */
+        .Format = D3DDDIFMT_A1R5G5B5,
+        .Operations = FORMATOP_OFFSCREENPLAIN |
+                      FORMATOP_TEXTURE |
+                      FORMATOP_VOLUMETEXTURE |
+                      FORMATOP_CUBETEXTURE,
+        .FlipMsTypes = 0u,
+        .BltMsTypes = 0u,
+        .PrivateFormatBitCount = 0u,
+    },
+    {
+        /* 16-bit A4R4G4B4 (required by Win8/8.1 d3d10level9.dll for B4G4R4A4_UNORM FL 9_1). */
+        .Format = D3DDDIFMT_A4R4G4B4,
+        .Operations = FORMATOP_OFFSCREENPLAIN |
+                      FORMATOP_TEXTURE |
+                      FORMATOP_VOLUMETEXTURE |
+                      FORMATOP_CUBETEXTURE,
+        .FlipMsTypes = 0u,
+        .BltMsTypes = 0u,
+        .PrivateFormatBitCount = 0u,
+    },
     {
         /* 8-bit luminance (maps to DXGI_FORMAT_R8_UNORM in 10Level9 FL 9_1). */
         .Format = D3DDDIFMT_L8,
@@ -183,18 +218,27 @@ static const D3DDDIQUERYTYPE g7_umd_queries[1] = {
     D3DDDIQUERYTYPE_EVENT,
 };
 
-static void g7_umd_fill_d3d9_caps(D3DCAPS9 *c) {
+static void g7_umd_fill_d3d9_caps(D3DCAPS9 *c, const G7_ADAPTER *ad) {
+    (void)ad;
     umd_zero(c, sizeof(*c));
 
     c->DeviceType = D3DDEVTYPE_HAL;
     c->AdapterOrdinal = 0u;
 
+    /* Vista SP2 and Win7 SP1 d3d9.dll test (Caps & DDCAPS_BLT) during adapter
+       enumeration; omitting DDCAPS_BLT (0x00000040) marks the adapter as lacking
+       DDraw/primary support, skips primary surface creation in CSwapChain::Init
+       and CDriverSurface, and crashes Vista Dwm.exe at D3D9SetDisplayModeLH
+       (d3d9.dll+0x202f4) on a NULL primary handle. IDirect3D9::GetDeviceCaps
+       masks Caps with 0x02020000 before returning to apps, so apps still see only
+       D3DCAPS_READ_SCANLINE. G7UmdBlt genuinely implements color-fill/copy/stretch blts. */
+#define G7_DDCAPS_BLT 0x00000040u
 #ifdef G7_LAB_PS20
     /* KMD implements G7GetScanLine via 60 Hz QPC cadence in the lab profile. */
-    c->Caps = D3DCAPS_READ_SCANLINE;
+    c->Caps = G7_DDCAPS_BLT | D3DCAPS_READ_SCANLINE;
 #else
     /* No hardware overlays or scanline readback in current miniport. */
-    c->Caps = 0u;
+    c->Caps = G7_DDCAPS_BLT;
 #endif
     /* Win7 requires DYNAMICTEXTURES for a DX9 driver. Lock/Unlock
        maps the allocation synchronously, including dynamic color textures. */
@@ -421,12 +465,17 @@ static void g7_umd_fill_d3d9_caps(D3DCAPS9 *c) {
     c->NumberOfAdaptersInGroup = 1u;
 #ifdef G7_LAB_PS20
     c->DeclTypes = D3DDTCAPS_UBYTE4 | D3DDTCAPS_UBYTE4N | D3DDTCAPS_SHORT2N | D3DDTCAPS_SHORT4N;
+#ifdef G7_ENABLE_SM3_CAPS
+    if (ad && (ad->render3d_caps & G7_3D_CAP_SM3_DYNAMIC) != 0u)
+        umd_r3d_apply_sm3_caps(c, ad->render3d_caps);
+#endif
 #endif
     c->NumSimultaneousRTs = 1u;
 }
 
 static HRESULT APIENTRY G7UmdGetCaps(HANDLE hAdapter, CONST D3DDDIARG_GETCAPS *pData) {
-    if (!umd_get_adapter(hAdapter) || !pData)
+    G7_ADAPTER *ad = umd_get_adapter(hAdapter);
+    if (!ad || !pData)
         return E_INVALIDARG;
 
     switch (pData->Type) {
@@ -502,7 +551,7 @@ static HRESULT APIENTRY G7UmdGetCaps(HANDLE hAdapter, CONST D3DDDIARG_GETCAPS *p
     case D3DDDICAPS_GETD3D9CAPS: {
         if (!pData->pData || pData->DataSize < sizeof(D3DCAPS9))
             return E_INVALIDARG;
-        g7_umd_fill_d3d9_caps((D3DCAPS9 *)pData->pData);
+        g7_umd_fill_d3d9_caps((D3DCAPS9 *)pData->pData, ad);
         return S_OK;
     }
 

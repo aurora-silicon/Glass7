@@ -142,6 +142,10 @@ void *memmove(void *dst, const void *src, size_t n) {
 #include "umd_depth.inc"
 #endif
 #include "umd_resource.inc"
+#ifdef G7_LAB_PS20
+#define G7_UMD_RENDER3D_CORE
+#include "umd_render3d.inc"
+#endif
 #include "umd_raster.inc"
 
 /* ---- Honest error-returning stubs for unsupported D3D9 / DXVA / Overlay / Crypto DDIs ---- */
@@ -404,6 +408,7 @@ static HRESULT APIENTRY G7UmdDestroyDevice(HANDLE hDevice) {
 
 #ifdef G7_LAB_PS20
     (void)umd_flush_gpu(dev);
+    umd_r3d_destroy_device(dev);
     if (dev->accel2d_work) {
         umd_free(dev->accel2d_work);
         dev->accel2d_work = NULL;
@@ -499,10 +504,12 @@ static HRESULT APIENTRY G7UmdCreateDevice(HANDLE hAdapter, D3DDDIARG_CREATEDEVIC
         if (!dev->accel2d_work)
             dev->accel2d_caps = 0u;
     }
+    umd_r3d_init_device(dev);
 #endif
 
+    BOOLEAN is_win7_rt = (ad->runtime_ver >= D3D_UMD_INTERFACE_VERSION_WIN7) ? TRUE : FALSE;
     D3DDDI_DEVICEFUNCS *f = pCreateData->pDeviceFuncs;
-    umd_zero(f, sizeof(*f));
+    umd_zero(f, is_win7_rt ? sizeof(*f) : G7_VISTA_DEVICEFUNCS_SIZE);
 
     f->pfnSetRenderState = G7UmdSetRenderState;
     f->pfnUpdateWInfo = G7UmdUnsupUpdateWInfo;
@@ -638,29 +645,31 @@ static HRESULT APIENTRY G7UmdCreateDevice(HANDLE hAdapter, D3DDDIARG_CREATEDEVIC
     f->pfnUnlockAsync = NULL;
     f->pfnRename = NULL;
 
-    /* Win7 WDDM 1.1 additions. */
-    f->pfnCreateVideoProcessor = G7UmdUnsupDxvaHdCreateVP;
-    f->pfnSetVideoProcessBltState = G7UmdUnsupDxvaHdSetBltState;
-    f->pfnGetVideoProcessBltStatePrivate = G7UmdUnsupDxvaHdGetBltStatePriv;
-    f->pfnSetVideoProcessStreamState = G7UmdUnsupDxvaHdSetStreamState;
-    f->pfnGetVideoProcessStreamStatePrivate = G7UmdUnsupDxvaHdGetStreamStatePriv;
-    f->pfnVideoProcessBltHD = G7UmdUnsupDxvaHdBlt;
-    f->pfnDestroyVideoProcessor = G7UmdUnsupDxvaHdDestroyVP;
-    f->pfnCreateAuthenticatedChannel = G7UmdUnsupCreateAuthChannel;
-    f->pfnAuthenticatedChannelKeyExchange = G7UmdUnsupAuthKeyExchange;
-    f->pfnQueryAuthenticatedChannel = G7UmdUnsupQueryAuthChannel;
-    f->pfnConfigureAuthenticatedChannel = G7UmdUnsupConfigAuthChannel;
-    f->pfnDestroyAuthenticatedChannel = G7UmdUnsupDestroyAuthChannel;
-    f->pfnCreateCryptoSession = G7UmdUnsupCreateCrypto;
-    f->pfnCryptoSessionKeyExchange = G7UmdUnsupCryptoKeyExchange;
-    f->pfnDestroyCryptoSession = G7UmdUnsupDestroyCrypto;
-    f->pfnEncryptionBlt = G7UmdUnsupEncryptionBlt;
-    f->pfnGetPitch = G7UmdGetPitch;
-    f->pfnStartSessionKeyRefresh = G7UmdUnsupStartKeyRefresh;
-    f->pfnFinishSessionKeyRefresh = G7UmdUnsupFinishKeyRefresh;
-    f->pfnGetEncryptionBltKey = G7UmdUnsupGetEncBltKey;
-    f->pfnDecryptionBlt = G7UmdUnsupDecryptionBlt;
-    f->pfnResolveSharedResource = G7UmdResolveSharedResource;
+    /* Win7 WDDM 1.1 additions (must never be written on Vista 792-byte tables). */
+    if (is_win7_rt) {
+        f->pfnCreateVideoProcessor = G7UmdUnsupDxvaHdCreateVP;
+        f->pfnSetVideoProcessBltState = G7UmdUnsupDxvaHdSetBltState;
+        f->pfnGetVideoProcessBltStatePrivate = G7UmdUnsupDxvaHdGetBltStatePriv;
+        f->pfnSetVideoProcessStreamState = G7UmdUnsupDxvaHdSetStreamState;
+        f->pfnGetVideoProcessStreamStatePrivate = G7UmdUnsupDxvaHdGetStreamStatePriv;
+        f->pfnVideoProcessBltHD = G7UmdUnsupDxvaHdBlt;
+        f->pfnDestroyVideoProcessor = G7UmdUnsupDxvaHdDestroyVP;
+        f->pfnCreateAuthenticatedChannel = G7UmdUnsupCreateAuthChannel;
+        f->pfnAuthenticatedChannelKeyExchange = G7UmdUnsupAuthKeyExchange;
+        f->pfnQueryAuthenticatedChannel = G7UmdUnsupQueryAuthChannel;
+        f->pfnConfigureAuthenticatedChannel = G7UmdUnsupConfigAuthChannel;
+        f->pfnDestroyAuthenticatedChannel = G7UmdUnsupDestroyAuthChannel;
+        f->pfnCreateCryptoSession = G7UmdUnsupCreateCrypto;
+        f->pfnCryptoSessionKeyExchange = G7UmdUnsupCryptoKeyExchange;
+        f->pfnDestroyCryptoSession = G7UmdUnsupDestroyCrypto;
+        f->pfnEncryptionBlt = G7UmdUnsupEncryptionBlt;
+        f->pfnGetPitch = G7UmdGetPitch;
+        f->pfnStartSessionKeyRefresh = G7UmdUnsupStartKeyRefresh;
+        f->pfnFinishSessionKeyRefresh = G7UmdUnsupFinishKeyRefresh;
+        f->pfnGetEncryptionBltKey = G7UmdUnsupGetEncBltKey;
+        f->pfnDecryptionBlt = G7UmdUnsupDecryptionBlt;
+        f->pfnResolveSharedResource = G7UmdResolveSharedResource;
+    }
 
     pCreateData->hDevice = (HANDLE)dev;
     return S_OK;
@@ -690,11 +699,16 @@ __declspec(dllexport) HRESULT APIENTRY OpenAdapter(D3DDDIARG_OPENADAPTER *pOpenD
     ad->interface_ver = pOpenData->Interface;
     ad->runtime_ver = pOpenData->Version;
     ad->cb = *pOpenData->pAdapterCallbacks;
+#ifdef G7_LAB_PS20
+    umd_r3d_query_adapter(ad);
+#endif
 
     pOpenData->pAdapterFuncs->pfnGetCaps = G7UmdGetCaps;
     pOpenData->pAdapterFuncs->pfnCreateDevice = G7UmdCreateDevice;
     pOpenData->pAdapterFuncs->pfnCloseAdapter = G7UmdCloseAdapter;
-    pOpenData->DriverVersion = D3D_UMD_INTERFACE_VERSION;
+    pOpenData->DriverVersion = (pOpenData->Version >= D3D_UMD_INTERFACE_VERSION_WIN7)
+                                   ? D3D_UMD_INTERFACE_VERSION_WIN7
+                                   : D3D_UMD_INTERFACE_VERSION_VISTA;
     pOpenData->hAdapter = (HANDLE)ad;
     return S_OK;
 }

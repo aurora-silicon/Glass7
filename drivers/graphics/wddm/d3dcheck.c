@@ -1020,16 +1020,23 @@ static LONG kmt_query(PFN_D3DKMTQueryAdapterInfo p_query, KMT_HANDLE h_ad,
     return p_query(&qa);
 }
 
-/* Windows 7 dwmcore imports D3D10CreateDevice1. Try the 9_1 floor on
- * the matching adapter. No WARP fallback and no inference of composition. */
+/* Windows 7 dwmcore imports D3D10CreateDevice1; Windows 8/8.1 dwmcore uses
+ * D3D11CreateDevice. Try the 9_1 floor on the matching adapter. No WARP
+ * fallback and no inference of composition. */
 static void probe_compositor_device(IDXGIAdapter *adapter) {
     typedef HRESULT (WINAPI *CreateFn)(IDXGIAdapter *, D3D10_DRIVER_TYPE, HMODULE,
                                         UINT, D3D10_FEATURE_LEVEL1, UINT, ID3D10Device1 **);
+    typedef HRESULT (WINAPI *Create11Fn)(IDXGIAdapter *, UINT, HMODULE, UINT,
+                                         const UINT *, UINT, UINT,
+                                         IUnknown **, UINT *, IUnknown **);
     static const WCHAR suffix[] = L"\\d3d10_1.dll";
+    static const WCHAR suffix11[] = L"\\d3d11.dll";
     WCHAR path[MAX_PATH];
     CreateFn create = NULL;
     ID3D10Device1 *dev = NULL;
     uint32_t status = CHK_UNATTEMPTED, level = 0;
+    uint32_t d11_hr = CHK_UNATTEMPTED, d11_lvl = 0;
+    uint32_t d11_dwm_hr = CHK_UNATTEMPTED, d11_dwm_lvl = 0;
     UINT n = GetSystemDirectoryW(path, MAX_PATH);
     g_step = "d3d10_1";
     if (n && n < MAX_PATH - sizeof(suffix) / sizeof(*suffix)) {
@@ -1093,6 +1100,61 @@ static void probe_compositor_device(IDXGIAdapter *adapter) {
     lb_reset("d3d10_1");
     lb_kv_hex("fl91_hr", status);
     lb_kv_hex("level", level);
+    lb_emit();
+
+    /* Direct3D 11 FL 9_1 probe on the explicit hardware IDXGIAdapter (required
+     * by Windows 8 / 8.1 dwmcore.dll; DriverType MUST be D3D_DRIVER_TYPE_UNKNOWN
+     * when pAdapter != NULL, preventing silent WARP fallback). */
+    g_step = "d3d11";
+    if (n && n < MAX_PATH - sizeof(suffix11) / sizeof(*suffix11)) {
+        HMODULE mod11;
+        for (UINT i = 0; i < sizeof(suffix11) / sizeof(*suffix11); ++i)
+            path[n+i] = suffix11[i];
+        mod11 = LoadLibraryW(path);
+        if (mod11) {
+            Create11Fn create11 = NULL;
+            load_proc(mod11, "D3D11CreateDevice", &create11);
+            if (create11) {
+                static const UINT fl91_only[1] = { 0x9100u };
+                IUnknown *dev11 = NULL, *ctx11 = NULL;
+                UINT out_fl = 0;
+                /* DriverType=0 (UNKNOWN), Flags=0x20 (BGRA_SUPPORT), SDK=7 (D3D11_SDK_VERSION) */
+                HRESULT hr = create11(adapter, 0u, NULL, 0x20u, fl91_only, 1u, 7u,
+                                      &dev11, &out_fl, &ctx11);
+                d11_hr = (uint32_t)hr;
+                if (SUCCEEDED(hr)) {
+                    d11_lvl = out_fl;
+                    if (ctx11) IUnknown_Release(ctx11);
+                    if (dev11) IUnknown_Release(dev11);
+                }
+                if (g_ctx.os_ver.dwMajorVersion == 6 && g_ctx.os_ver.dwMinorVersion >= 2) {
+                    static const UINT fl_cascade[6] = {
+                        0xb000u, 0xa100u, 0xa000u, 0x9300u, 0x9200u, 0x9100u
+                    };
+                    dev11 = NULL;
+                    ctx11 = NULL;
+                    out_fl = 0;
+                    /* BGRA_SUPPORT | SINGLETHREADED (0x21) matching Win8/8.1 DWM */
+                    hr = create11(adapter, 0u, NULL, 0x21u, fl_cascade, 6u, 7u,
+                                  &dev11, &out_fl, &ctx11);
+                    d11_dwm_hr = (uint32_t)hr;
+                    if (SUCCEEDED(hr)) {
+                        d11_dwm_lvl = out_fl;
+                        if (ctx11) IUnknown_Release(ctx11);
+                        if (dev11) IUnknown_Release(dev11);
+                    }
+                }
+            }
+            FreeLibrary(mod11);
+        }
+    }
+    lb_reset("d3d11");
+    lb_kv_hex("fl91_hr", d11_hr);
+    lb_kv_hex("level", d11_lvl);
+    if (g_ctx.os_ver.dwMajorVersion == 6 && g_ctx.os_ver.dwMinorVersion >= 2) {
+        lb_kv_hex("dwm_hr", d11_dwm_hr);
+        lb_kv_hex("dwm_level", d11_dwm_lvl);
+    }
     lb_emit();
     g_step = "dxgi";
 }

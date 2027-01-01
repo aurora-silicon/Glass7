@@ -4,7 +4,7 @@ if /i not "%~dp0"=="C:\Glass7\" exit /b 64
 if /i not "%PROCESSOR_ARCHITECTURE%"=="AMD64" exit /b 64
 cd /d C:\Glass7\G7LAB || exit /b 64
 if not exist disposable.nt6 exit /b 65
-ver | findstr /l /c:"6.1.7601" >nul || exit /b 64
+ver | findstr /l /c:"6.0.6002" /c:"6.1.7601" /c:"6.2.9200" /c:"6.3.9600" >nul || exit /b 64
 if exist wddm.done exit /b 65
 if exist wddm.ready goto verify
 if exist wddm.attempt exit /b 65
@@ -26,6 +26,7 @@ copy /y D:\D3DCHECK.EXE . >nul || goto failed
 copy /y D:\G7D3D.EXE . >nul || goto failed
 copy /y D:\G7GFX.EXE . >nul || goto failed
 copy /y D:\G7GLASS.EXE . >nul || goto failed
+if exist D:\G7D11.EXE copy /y D:\G7D11.EXE . >nul
 > wddm.ready echo 1
 rem Clean shutdown, then boot the installed lab copy with writes discarded.
 shutdown.exe /s /t 2
@@ -50,11 +51,18 @@ echo G7W11 shell=0 >\\.\COM1
 goto end
 :draw
 echo G7W11 shell=1 >\\.\COM1
-G7GFX.EXE surface /hold:2200 >screen.txt 2>&1
+set "dwm_umd=0"
+tasklist /fi "IMAGENAME eq dwm.exe" /m g7umd.dll /nh 2>nul | findstr /i "dwm.exe" >nul && set "dwm_umd=1"
+set "dwm_warp=0"
+tasklist /fi "IMAGENAME eq dwm.exe" /m d3d10warp.dll /nh 2>nul | findstr /i "dwm.exe" >nul && set "dwm_warp=1"
+echo G7W11 dwm_umd=%dwm_umd% dwm_warp=%dwm_warp% >\\.\COM1
+set "gfx_hold=2200"
+ver | findstr /l /c:"6.2.9200" /c:"6.3.9600" >nul && set "gfx_hold=0"
+G7GFX.EXE surface /hold:%gfx_hold% >screen.txt 2>&1
 findstr /b /l "LIVE_ READBACK_ RESTORED= RESULT= REASON=" screen.txt >\\.\COM1
 D3DCHECK.EXE --timeout:15000 >d3dcheck.txt 2>&1
 rem Drain the COM1 bridge in ~500-byte bursts when D3DCHECK finishes rapidly.
-findstr /b /l /c:"D3DCHECK begin " /c:"D3DCHECK env " /c:"D3DCHECK dwm_display " /c:"D3DCHECK kmt " /c:"D3DCHECK dwm_device " /c:"D3DCHECK d3d10_1 " d3dcheck.txt >\\.\COM1
+findstr /b /l /c:"D3DCHECK begin " /c:"D3DCHECK env " /c:"D3DCHECK dwm_display " /c:"D3DCHECK kmt " /c:"D3DCHECK dwm_device " /c:"D3DCHECK d3d10_1 " /c:"D3DCHECK d3d11 " d3dcheck.txt >\\.\COM1
 ping -n 2 127.0.0.1 >nul
 findstr /b /l /c:"D3DCHECK dxgi " /c:"D3DCHECK wnd " /c:"D3DCHECK theme " /c:"D3DCHECK dwm " /c:"D3DCHECK dwm_col " /c:"D3DCHECK glass " d3dcheck.txt >\\.\COM1
 ping -n 2 127.0.0.1 >nul

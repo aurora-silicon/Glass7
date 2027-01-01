@@ -88,6 +88,7 @@ typedef struct {
 typedef enum {
     G7_SM2_OP_NOP = 0,
     G7_SM2_OP_MOV,
+    G7_SM2_OP_MOVA,
     G7_SM2_OP_ADD,
     G7_SM2_OP_SUB,
     G7_SM2_OP_MUL,
@@ -136,6 +137,7 @@ typedef enum {
     G7_SM2_REG_TEMP,
     G7_SM2_REG_INPUT,
     G7_SM2_REG_CONST,
+    G7_SM2_REG_ADDR,
     G7_SM2_REG_TEXTURE,
     G7_SM2_REG_SAMPLER,
     G7_SM2_REG_CONSTBOOL,
@@ -191,6 +193,7 @@ typedef struct {
     UINT8 reg_num;
     UINT8 swizzle;
     UINT8 src_mod;
+    UINT8 rel_addr; /* 0 = absolute; 1..4 = +a0.x..+a0.w (VS cN[a0.<c>]) */
 } G7_SM2_SRC;
 
 typedef struct {
@@ -218,6 +221,7 @@ typedef struct {
 #define G7_SM2_FLAG_OC0_DIRECT_ALU    (1u << 12u)
 #define G7_SM2_FLAG_OC0_SAT           (1u << 13u)
 #define G7_SM2_FLAG_OC0_PARTIAL       (1u << 14u)
+#define G7_SM2_FLAG_HAS_RELADDR       (1u << 15u)
 
 #define G7_SM2_VS_SEM_POS0            (1u << 0u)
 #define G7_SM2_VS_SEM_COLOR0          (1u << 1u)

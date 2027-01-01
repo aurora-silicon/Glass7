@@ -39,6 +39,24 @@ static inline INT umd_sm2_floor_to_int(FLOAT x) {
     return ((FLOAT)i > x) ? (i - 1) : i;
 }
 
+static inline INT umd_sm2_round_to_int(FLOAT x) {
+    if (umd_ps_is_nan(x))
+        return 0;
+    if (x >= 2147483520.0f)
+        return 2147483520;
+    if (x <= -2147483648.0f)
+        return (-2147483647 - 1);
+    if (x >= 8388608.0f || x <= -8388608.0f)
+        return (INT)x;
+    INT fl = umd_sm2_floor_to_int(x);
+    FLOAT frac = x - (FLOAT)fl;
+    if (frac > 0.5f)
+        return fl + 1;
+    if (frac < 0.5f)
+        return fl;
+    return (fl & 1) ? (fl + 1) : fl;
+}
+
 static inline UINT umd_sm2_op_matrix_rows(UINT8 op) {
     switch (op) {
     case G7_SM2_OP_M4x4: return 4u;
@@ -309,22 +327,65 @@ static BOOLEAN umd_sm2_decode_alu_dst(BOOLEAN is_ps, BOOLEAN is_ps1x, BOOLEAN is
         out_dst->dst_mod = dmod;
         return TRUE;
     }
+    if (rt == (UINT)D3DSPR_ADDR && rn == 0u && op == (UINT8)G7_SM2_OP_MOVA &&
+        (dmod & G7_SM2_DSTMOD_SAT) == 0u) {
+        info->flags |= G7_SM2_FLAG_HAS_RELADDR;
+        out_dst->reg_type = (UINT8)G7_SM2_REG_ADDR;
+        out_dst->reg_num = 0u;
+        out_dst->write_mask = (UINT8)wmask;
+        out_dst->dst_mod = dmod;
+        return TRUE;
+    }
     return FALSE;
+}
+
+static BOOLEAN umd_sm2_decode_rel_token(BOOLEAN is_ps, BOOLEAN is_vs11,
+                                        UINT tok, const UINT *code, UINT *cur, UINT end,
+                                        UINT8 *out_rel_addr) {
+    *out_rel_addr = 0u;
+    if ((tok & (UINT)D3DSHADER_ADDRESSMODE_MASK) == 0u)
+        return TRUE;
+    if (is_ps || (tok & (UINT)D3DSHADER_ADDRESSMODE_MASK) != (UINT)D3DSHADER_ADDRMODE_RELATIVE)
+        return FALSE;
+    if (is_vs11) {
+        *out_rel_addr = 1u; /* vs_1_1 implicit a0.x (no extra relative token) */
+        return TRUE;
+    }
+    if (!code || !cur || *cur >= end)
+        return FALSE;
+    UINT rtok = code[(*cur)++];
+    if (!umd_ps_validate_src_bits(rtok) ||
+        (rtok & (UINT)D3DSP_SRCMOD_MASK) != (UINT)D3DSPSM_NONE ||
+        umd_ps_reg_type(rtok) != (UINT)D3DSPR_ADDR ||
+        umd_ps_reg_num(rtok) != 0u)
+        return FALSE;
+    UINT8 rswz = (UINT8)((rtok & (UINT)D3DSP_SWIZZLE_MASK) >> D3DSP_SWIZZLE_SHIFT);
+    if (!G7_SM2_SWZ_IS_REP(rswz))
+        return FALSE;
+    *out_rel_addr = (UINT8)((rswz & 3u) + 1u);
+    return TRUE;
 }
 
 static BOOLEAN umd_sm2_decode_alu_src(BOOLEAN is_ps, BOOLEAN is_vs11,
                                       BOOLEAN is_ps1x, BOOLEAN is_ps14,
-                                      UINT tok, G7_SM2_INFO *info,
+                                      UINT tok, const UINT *code, UINT *cur, UINT end,
+                                      G7_SM2_INFO *info,
                                       G7_SM2_SRC *out_src) {
-    if (!umd_sm2_validate_src_bits(tok, FALSE))
+    UINT8 rel_addr = 0u;
+    if (!umd_sm2_decode_rel_token(is_ps, is_vs11, tok, code, cur, end, &rel_addr))
+        return FALSE;
+    UINT base_tok = tok & ~(UINT)D3DSHADER_ADDRESSMODE_MASK;
+    if (!umd_sm2_validate_src_bits(base_tok, FALSE))
         return FALSE;
     UINT8 smod = 0u;
-    if (!umd_sm2_decode_srcmod(tok & (UINT)D3DSP_SRCMOD_MASK, &smod))
+    if (!umd_sm2_decode_srcmod(base_tok & (UINT)D3DSP_SRCMOD_MASK, &smod))
         return FALSE;
-    UINT rt = umd_ps_reg_type(tok);
-    UINT rn = umd_ps_reg_num(tok);
-    UINT8 swz = (UINT8)((tok & (UINT)D3DSP_SWIZZLE_MASK) >> D3DSP_SWIZZLE_SHIFT);
+    UINT rt = umd_ps_reg_type(base_tok);
+    UINT rn = umd_ps_reg_num(base_tok);
+    UINT8 swz = (UINT8)((base_tok & (UINT)D3DSP_SWIZZLE_MASK) >> D3DSP_SWIZZLE_SHIFT);
     UINT out_rn = rn;
+    if (rel_addr != 0u && rt != (UINT)D3DSPR_CONST)
+        return FALSE;
 
     if (rt == (UINT)D3DSPR_TEMP) {
         UINT limit = (is_ps1x && !is_ps14) ? UMD_SM2_PS1X_TEMP_MAX : UMD_SM2_MAX_TEMPS;
@@ -336,9 +397,16 @@ static BOOLEAN umd_sm2_decode_alu_src(BOOLEAN is_ps, BOOLEAN is_vs11,
         UINT limit = is_ps ? UMD_SM2_MAX_PS_CONSTS : UMD_SM2_MAX_VS_CONSTS;
         if (rn >= limit)
             return FALSE;
-        umd_sm2_const_bit_set(info->const_read_bits, rn);
-        if (rn > info->max_const_reg)
-            info->max_const_reg = rn;
+        if (rel_addr != 0u) {
+            info->flags |= G7_SM2_FLAG_HAS_RELADDR;
+            for (UINT cr = 0u; cr < limit; cr++)
+                umd_sm2_const_bit_set(info->const_read_bits, cr);
+            info->max_const_reg = limit - 1u;
+        } else {
+            umd_sm2_const_bit_set(info->const_read_bits, rn);
+            if (rn > info->max_const_reg)
+                info->max_const_reg = rn;
+        }
         out_src->reg_type = (UINT8)G7_SM2_REG_CONST;
     } else if (rt == (UINT)D3DSPR_INPUT) {
         if (is_ps) {
@@ -379,28 +447,45 @@ static BOOLEAN umd_sm2_decode_alu_src(BOOLEAN is_ps, BOOLEAN is_vs11,
     out_src->reg_num = (UINT8)out_rn;
     out_src->swizzle = swz;
     out_src->src_mod = smod;
+    out_src->rel_addr = rel_addr;
     return TRUE;
 }
 
-static BOOLEAN umd_sm2_decode_matrix_src(BOOLEAN is_ps, UINT tok, UINT rows,
-                                         G7_SM2_INFO *info, G7_SM2_SRC *out_src) {
-    if (!umd_ps_validate_src_bits(tok))
+static BOOLEAN umd_sm2_decode_matrix_src(BOOLEAN is_ps, BOOLEAN is_vs11,
+                                         UINT tok, const UINT *code, UINT *cur, UINT end,
+                                         UINT rows, G7_SM2_INFO *info, G7_SM2_SRC *out_src) {
+    UINT8 rel_addr = 0u;
+    if (!umd_sm2_decode_rel_token(is_ps, is_vs11, tok, code, cur, end, &rel_addr))
+        return FALSE;
+    UINT base_tok = tok & ~(UINT)D3DSHADER_ADDRESSMODE_MASK;
+    if (!umd_ps_validate_src_bits(base_tok))
         return FALSE;
     UINT8 smod = 0u;
-    if (!umd_sm2_decode_srcmod(tok & (UINT)D3DSP_SRCMOD_MASK, &smod))
+    if (!umd_sm2_decode_srcmod(base_tok & (UINT)D3DSP_SRCMOD_MASK, &smod))
         return FALSE;
-    UINT rt = umd_ps_reg_type(tok);
-    UINT rn = umd_ps_reg_num(tok);
-    UINT8 swz = (UINT8)((tok & (UINT)D3DSP_SWIZZLE_MASK) >> D3DSP_SWIZZLE_SHIFT);
+    UINT rt = umd_ps_reg_type(base_tok);
+    UINT rn = umd_ps_reg_num(base_tok);
+    UINT8 swz = (UINT8)((base_tok & (UINT)D3DSP_SWIZZLE_MASK) >> D3DSP_SWIZZLE_SHIFT);
+    if (rel_addr != 0u && rt != (UINT)D3DSPR_CONST)
+        return FALSE;
 
     if (rt == (UINT)D3DSPR_CONST) {
         UINT limit = is_ps ? UMD_SM2_MAX_PS_CONSTS : UMD_SM2_MAX_VS_CONSTS;
-        if (rn > limit || rows > limit - rn)
-            return FALSE;
-        for (UINT r = 0u; r < rows; r++) {
-            umd_sm2_const_bit_set(info->const_read_bits, rn + r);
-            if (rn + r > info->max_const_reg)
-                info->max_const_reg = rn + r;
+        if (rel_addr != 0u) {
+            if (rn >= limit)
+                return FALSE;
+            info->flags |= G7_SM2_FLAG_HAS_RELADDR;
+            for (UINT cr = 0u; cr < limit; cr++)
+                umd_sm2_const_bit_set(info->const_read_bits, cr);
+            info->max_const_reg = limit - 1u;
+        } else {
+            if (rn > limit || rows > limit - rn)
+                return FALSE;
+            for (UINT r = 0u; r < rows; r++) {
+                umd_sm2_const_bit_set(info->const_read_bits, rn + r);
+                if (rn + r > info->max_const_reg)
+                    info->max_const_reg = rn + r;
+            }
         }
         out_src->reg_type = (UINT8)G7_SM2_REG_CONST;
     } else if (rt == (UINT)D3DSPR_TEMP) {
@@ -416,6 +501,7 @@ static BOOLEAN umd_sm2_decode_matrix_src(BOOLEAN is_ps, UINT tok, UINT rows,
     out_src->reg_num = (UINT8)rn;
     out_src->swizzle = swz;
     out_src->src_mod = smod;
+    out_src->rel_addr = rel_addr;
     return TRUE;
 }
 
@@ -1892,6 +1978,10 @@ static BOOLEAN umd_sm2_compile_ex(const UINT *code, UINT words,
         switch (opcode) {
         /* Unary */
         case (UINT)D3DSIO_MOV:  ir_op = (UINT8)G7_SM2_OP_MOV;  src_cnt = 1u; break;
+        case (UINT)D3DSIO_MOVA:
+            if (is_ps || is_vs11) { umd_sm2_set_err(err_out, G7_SM2_ERR_OPCODE, op_word); return FALSE; }
+            ir_op = (UINT8)G7_SM2_OP_MOVA; src_cnt = 1u; allow_odepth = FALSE;
+            break;
         case (UINT)D3DSIO_RCP:  ir_op = (UINT8)G7_SM2_OP_RCP;  src_cnt = 1u; nonlinear = TRUE; break;
         case (UINT)D3DSIO_RSQ:  ir_op = (UINT8)G7_SM2_OP_RSQ;  src_cnt = 1u; nonlinear = TRUE; break;
         case (UINT)D3DSIO_EXP:  ir_op = (UINT8)G7_SM2_OP_EXP;  src_cnt = 1u; nonlinear = TRUE; break;
@@ -1982,7 +2072,11 @@ static BOOLEAN umd_sm2_compile_ex(const UINT *code, UINT words,
             }
         }
 
-        if (inst_len != src_cnt + 1u) {
+        if (is_vs11 && ir_op == (UINT8)G7_SM2_OP_MOV && inst_len >= 1u &&
+            umd_ps_reg_type(code[idx]) == (UINT)D3DSPR_ADDR)
+            ir_op = (UINT8)G7_SM2_OP_MOVA;
+
+        if (inst_len < src_cnt + 1u || ((is_ps || is_vs11) && inst_len != src_cnt + 1u)) {
             umd_sm2_set_err(err_out, G7_SM2_ERR_OPCODE, op_word);
             return FALSE;
         }
@@ -1995,19 +2089,34 @@ static BOOLEAN umd_sm2_compile_ex(const UINT *code, UINT words,
             umd_sm2_set_err(err_out, G7_SM2_ERR_DST, op_word);
             return FALSE;
         }
+        if (ir_op == (UINT8)G7_SM2_OP_MOVA && insn.dst.reg_type != (UINT8)G7_SM2_REG_ADDR) {
+            umd_sm2_set_err(err_out, G7_SM2_ERR_DST, op_word);
+            return FALSE;
+        }
+        UINT cur = idx + 1u;
+        UINT end = idx + inst_len;
         for (UINT s = 0u; s < src_cnt; s++) {
+            if (cur >= end) {
+                umd_sm2_set_err(err_out, G7_SM2_ERR_OPCODE, op_word);
+                return FALSE;
+            }
+            UINT src_tok = code[cur++];
             BOOLEAN ok;
             if (is_matrix && s == 1u)
-                ok = umd_sm2_decode_matrix_src(is_ps, code[idx + 1u + s],
+                ok = umd_sm2_decode_matrix_src(is_ps, is_vs11, src_tok, code, &cur, end,
                                                umd_sm2_op_matrix_rows(ir_op),
                                                &info, &insn.src[s]);
             else
                 ok = umd_sm2_decode_alu_src(is_ps, is_vs11, is_ps1x, is_ps14,
-                                            code[idx + 1u + s], &info, &insn.src[s]);
+                                            src_tok, code, &cur, end, &info, &insn.src[s]);
             if (!ok) {
                 umd_sm2_set_err(err_out, G7_SM2_ERR_SRC, op_word);
                 return FALSE;
             }
+        }
+        if (cur != end) {
+            umd_sm2_set_err(err_out, G7_SM2_ERR_OPCODE, op_word);
+            return FALSE;
         }
 
         if (nonlinear)
@@ -2053,30 +2162,44 @@ static inline BOOLEAN umd_sm2_lookup_def(const G7_VS_DEF *defs, UINT def_count,
     return FALSE;
 }
 
-static inline BOOLEAN umd_sm2_ir_read_vs_src(const G7_SM2_PROGRAM *prog,
-                                             const FLOAT r[UMD_SM2_MAX_TEMPS][4],
-                                             const FLOAT v_in[UMD_SM2_MAX_VS_INPUTS][4],
-                                             const FLOAT constants[UMD_SM2_MAX_VS_CONSTS][4],
-                                             G7_SM2_SRC src,
-                                             FLOAT out[4]) {
+static inline BOOLEAN umd_sm2_ir_read_vs_src_ex(const G7_SM2_PROGRAM *prog,
+                                                const FLOAT r[UMD_SM2_MAX_TEMPS][4],
+                                                const INT a0[4],
+                                                const FLOAT v_in[UMD_SM2_MAX_VS_INPUTS][4],
+                                                const FLOAT constants[UMD_SM2_MAX_VS_CONSTS][4],
+                                                G7_SM2_SRC src,
+                                                INT reg_offset,
+                                                FLOAT out[4]) {
     static const FLOAT zero4[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
     const FLOAT *base = zero4;
 
     switch (src.reg_type) {
-    case G7_SM2_REG_TEMP:
-        if (src.reg_num >= UMD_SM2_MAX_TEMPS)
+    case G7_SM2_REG_TEMP: {
+        INT rn = (INT)src.reg_num + reg_offset;
+        if (rn < 0 || rn >= (INT)UMD_SM2_MAX_TEMPS)
             return FALSE;
-        base = r[src.reg_num];
+        base = r[rn];
         break;
+    }
     case G7_SM2_REG_INPUT:
         if (src.reg_num >= UMD_SM2_MAX_VS_INPUTS)
             return FALSE;
         base = v_in ? v_in[src.reg_num] : zero4;
         break;
     case G7_SM2_REG_CONST: {
-        UINT rn = src.reg_num;
-        if (rn >= UMD_SM2_MAX_VS_CONSTS)
+        INT eff = (INT)src.reg_num + reg_offset;
+        if (src.rel_addr != 0u) {
+            if (src.rel_addr > 4u)
+                return FALSE;
+            eff += a0[src.rel_addr - 1u];
+            if (eff < 0 || eff >= (INT)UMD_SM2_MAX_VS_CONSTS) {
+                base = zero4;
+                break;
+            }
+        } else if (eff < 0 || eff >= (INT)UMD_SM2_MAX_VS_CONSTS) {
             return FALSE;
+        }
+        UINT rn = (UINT)eff;
         if (umd_sm2_const_bit_get(prog->info.def_const_bits, rn)) {
             if (!umd_sm2_lookup_def(prog->defs, prog->info.def_count, rn, &base))
                 return FALSE;
@@ -2095,6 +2218,16 @@ static inline BOOLEAN umd_sm2_ir_read_vs_src(const G7_SM2_PROGRAM *prog,
             return FALSE;
     }
     return TRUE;
+}
+
+static inline BOOLEAN umd_sm2_ir_read_vs_src(const G7_SM2_PROGRAM *prog,
+                                             const FLOAT r[UMD_SM2_MAX_TEMPS][4],
+                                             const INT a0[4],
+                                             const FLOAT v_in[UMD_SM2_MAX_VS_INPUTS][4],
+                                             const FLOAT constants[UMD_SM2_MAX_VS_CONSTS][4],
+                                             G7_SM2_SRC src,
+                                             FLOAT out[4]) {
+    return umd_sm2_ir_read_vs_src_ex(prog, r, a0, v_in, constants, src, 0, out);
 }
 
 static inline BOOLEAN umd_sm2_ir_write_vs_dst(FLOAT r[UMD_SM2_MAX_TEMPS][4],
@@ -2155,6 +2288,7 @@ static BOOLEAN umd_sm2_exec_vs_impl(
         return FALSE;
 
     FLOAT r[UMD_SM2_MAX_TEMPS][4];
+    INT a0[4] = { 0, 0, 0, 0 };
     umd_zero(r, sizeof(r));
 
     out->pos[0] = 0.0f; out->pos[1] = 0.0f; out->pos[2] = 0.0f; out->pos[3] = 1.0f;
@@ -2187,44 +2321,55 @@ static BOOLEAN umd_sm2_exec_vs_impl(
         FLOAT s0[4], s1[4], s2[4], res[4];
 
         switch (in->op) {
+        case G7_SM2_OP_MOVA:
+            if (!umd_sm2_ir_read_vs_src(prog, r, a0, v_in, constants, in->src[0], s0))
+                return FALSE;
+            if (in->dst.reg_type != (UINT8)G7_SM2_REG_ADDR || in->dst.reg_num != 0u)
+                return FALSE;
+            for (UINT c = 0u; c < 4u; c++) {
+                if ((in->dst.write_mask & (1u << c)) != 0u)
+                    a0[c] = umd_sm2_round_to_int(s0[c]);
+            }
+            continue;
+
         case G7_SM2_OP_MOV:
-            if (!umd_sm2_ir_read_vs_src(prog, r, v_in, constants, in->src[0], s0))
+            if (!umd_sm2_ir_read_vs_src(prog, r, a0, v_in, constants, in->src[0], s0))
                 return FALSE;
             for (UINT c = 0u; c < 4u; c++) res[c] = s0[c];
             break;
 
         case G7_SM2_OP_ADD:
-            if (!umd_sm2_ir_read_vs_src(prog, r, v_in, constants, in->src[0], s0) ||
-                !umd_sm2_ir_read_vs_src(prog, r, v_in, constants, in->src[1], s1))
+            if (!umd_sm2_ir_read_vs_src(prog, r, a0, v_in, constants, in->src[0], s0) ||
+                !umd_sm2_ir_read_vs_src(prog, r, a0, v_in, constants, in->src[1], s1))
                 return FALSE;
             for (UINT c = 0u; c < 4u; c++) res[c] = s0[c] + s1[c];
             break;
 
         case G7_SM2_OP_SUB:
-            if (!umd_sm2_ir_read_vs_src(prog, r, v_in, constants, in->src[0], s0) ||
-                !umd_sm2_ir_read_vs_src(prog, r, v_in, constants, in->src[1], s1))
+            if (!umd_sm2_ir_read_vs_src(prog, r, a0, v_in, constants, in->src[0], s0) ||
+                !umd_sm2_ir_read_vs_src(prog, r, a0, v_in, constants, in->src[1], s1))
                 return FALSE;
             for (UINT c = 0u; c < 4u; c++) res[c] = s0[c] - s1[c];
             break;
 
         case G7_SM2_OP_MUL:
-            if (!umd_sm2_ir_read_vs_src(prog, r, v_in, constants, in->src[0], s0) ||
-                !umd_sm2_ir_read_vs_src(prog, r, v_in, constants, in->src[1], s1))
+            if (!umd_sm2_ir_read_vs_src(prog, r, a0, v_in, constants, in->src[0], s0) ||
+                !umd_sm2_ir_read_vs_src(prog, r, a0, v_in, constants, in->src[1], s1))
                 return FALSE;
             for (UINT c = 0u; c < 4u; c++) res[c] = s0[c] * s1[c];
             break;
 
         case G7_SM2_OP_MAD:
-            if (!umd_sm2_ir_read_vs_src(prog, r, v_in, constants, in->src[0], s0) ||
-                !umd_sm2_ir_read_vs_src(prog, r, v_in, constants, in->src[1], s1) ||
-                !umd_sm2_ir_read_vs_src(prog, r, v_in, constants, in->src[2], s2))
+            if (!umd_sm2_ir_read_vs_src(prog, r, a0, v_in, constants, in->src[0], s0) ||
+                !umd_sm2_ir_read_vs_src(prog, r, a0, v_in, constants, in->src[1], s1) ||
+                !umd_sm2_ir_read_vs_src(prog, r, a0, v_in, constants, in->src[2], s2))
                 return FALSE;
             for (UINT c = 0u; c < 4u; c++) res[c] = s0[c] * s1[c] + s2[c];
             break;
 
         case G7_SM2_OP_DP3: {
-            if (!umd_sm2_ir_read_vs_src(prog, r, v_in, constants, in->src[0], s0) ||
-                !umd_sm2_ir_read_vs_src(prog, r, v_in, constants, in->src[1], s1))
+            if (!umd_sm2_ir_read_vs_src(prog, r, a0, v_in, constants, in->src[0], s0) ||
+                !umd_sm2_ir_read_vs_src(prog, r, a0, v_in, constants, in->src[1], s1))
                 return FALSE;
             FLOAT d = s0[0] * s1[0] + s0[1] * s1[1] + s0[2] * s1[2];
             res[0] = res[1] = res[2] = res[3] = d;
@@ -2232,8 +2377,8 @@ static BOOLEAN umd_sm2_exec_vs_impl(
         }
 
         case G7_SM2_OP_DP4: {
-            if (!umd_sm2_ir_read_vs_src(prog, r, v_in, constants, in->src[0], s0) ||
-                !umd_sm2_ir_read_vs_src(prog, r, v_in, constants, in->src[1], s1))
+            if (!umd_sm2_ir_read_vs_src(prog, r, a0, v_in, constants, in->src[0], s0) ||
+                !umd_sm2_ir_read_vs_src(prog, r, a0, v_in, constants, in->src[1], s1))
                 return FALSE;
             FLOAT d = s0[0] * s1[0] + s0[1] * s1[1] + s0[2] * s1[2] + s0[3] * s1[3];
             res[0] = res[1] = res[2] = res[3] = d;
@@ -2241,62 +2386,62 @@ static BOOLEAN umd_sm2_exec_vs_impl(
         }
 
         case G7_SM2_OP_MIN:
-            if (!umd_sm2_ir_read_vs_src(prog, r, v_in, constants, in->src[0], s0) ||
-                !umd_sm2_ir_read_vs_src(prog, r, v_in, constants, in->src[1], s1))
+            if (!umd_sm2_ir_read_vs_src(prog, r, a0, v_in, constants, in->src[0], s0) ||
+                !umd_sm2_ir_read_vs_src(prog, r, a0, v_in, constants, in->src[1], s1))
                 return FALSE;
             for (UINT c = 0u; c < 4u; c++) res[c] = (s0[c] < s1[c]) ? s0[c] : s1[c];
             break;
 
         case G7_SM2_OP_MAX:
-            if (!umd_sm2_ir_read_vs_src(prog, r, v_in, constants, in->src[0], s0) ||
-                !umd_sm2_ir_read_vs_src(prog, r, v_in, constants, in->src[1], s1))
+            if (!umd_sm2_ir_read_vs_src(prog, r, a0, v_in, constants, in->src[0], s0) ||
+                !umd_sm2_ir_read_vs_src(prog, r, a0, v_in, constants, in->src[1], s1))
                 return FALSE;
             for (UINT c = 0u; c < 4u; c++) res[c] = (s0[c] >= s1[c]) ? s0[c] : s1[c];
             break;
 
         case G7_SM2_OP_SLT:
-            if (!umd_sm2_ir_read_vs_src(prog, r, v_in, constants, in->src[0], s0) ||
-                !umd_sm2_ir_read_vs_src(prog, r, v_in, constants, in->src[1], s1))
+            if (!umd_sm2_ir_read_vs_src(prog, r, a0, v_in, constants, in->src[0], s0) ||
+                !umd_sm2_ir_read_vs_src(prog, r, a0, v_in, constants, in->src[1], s1))
                 return FALSE;
             for (UINT c = 0u; c < 4u; c++) res[c] = (s0[c] < s1[c]) ? 1.0f : 0.0f;
             break;
 
         case G7_SM2_OP_SGE:
-            if (!umd_sm2_ir_read_vs_src(prog, r, v_in, constants, in->src[0], s0) ||
-                !umd_sm2_ir_read_vs_src(prog, r, v_in, constants, in->src[1], s1))
+            if (!umd_sm2_ir_read_vs_src(prog, r, a0, v_in, constants, in->src[0], s0) ||
+                !umd_sm2_ir_read_vs_src(prog, r, a0, v_in, constants, in->src[1], s1))
                 return FALSE;
             for (UINT c = 0u; c < 4u; c++) res[c] = (s0[c] >= s1[c]) ? 1.0f : 0.0f;
             break;
 
         case G7_SM2_OP_LRP:
-            if (!umd_sm2_ir_read_vs_src(prog, r, v_in, constants, in->src[0], s0) ||
-                !umd_sm2_ir_read_vs_src(prog, r, v_in, constants, in->src[1], s1) ||
-                !umd_sm2_ir_read_vs_src(prog, r, v_in, constants, in->src[2], s2))
+            if (!umd_sm2_ir_read_vs_src(prog, r, a0, v_in, constants, in->src[0], s0) ||
+                !umd_sm2_ir_read_vs_src(prog, r, a0, v_in, constants, in->src[1], s1) ||
+                !umd_sm2_ir_read_vs_src(prog, r, a0, v_in, constants, in->src[2], s2))
                 return FALSE;
             for (UINT c = 0u; c < 4u; c++) res[c] = s0[c] * (s1[c] - s2[c]) + s2[c];
             break;
 
         case G7_SM2_OP_SGN:
-            if (!umd_sm2_ir_read_vs_src(prog, r, v_in, constants, in->src[0], s0))
+            if (!umd_sm2_ir_read_vs_src(prog, r, a0, v_in, constants, in->src[0], s0))
                 return FALSE;
             for (UINT c = 0u; c < 4u; c++)
                 res[c] = (s0[c] < 0.0f) ? -1.0f : ((s0[c] > 0.0f) ? 1.0f : 0.0f);
             break;
 
         case G7_SM2_OP_FRC:
-            if (!umd_sm2_ir_read_vs_src(prog, r, v_in, constants, in->src[0], s0))
+            if (!umd_sm2_ir_read_vs_src(prog, r, a0, v_in, constants, in->src[0], s0))
                 return FALSE;
             for (UINT c = 0u; c < 4u; c++) res[c] = umd_ps_frc(s0[c]);
             break;
 
         case G7_SM2_OP_ABS:
-            if (!umd_sm2_ir_read_vs_src(prog, r, v_in, constants, in->src[0], s0))
+            if (!umd_sm2_ir_read_vs_src(prog, r, a0, v_in, constants, in->src[0], s0))
                 return FALSE;
             for (UINT c = 0u; c < 4u; c++) res[c] = umd_ps_abs(s0[c]);
             break;
 
         case G7_SM2_OP_RCP:
-            if (!umd_sm2_ir_read_vs_src(prog, r, v_in, constants, in->src[0], s0))
+            if (!umd_sm2_ir_read_vs_src(prog, r, a0, v_in, constants, in->src[0], s0))
                 return FALSE;
             if (G7_SM2_SWZ_IS_REP(in->src[0].swizzle)) {
                 FLOAT v = umd_ps_rcp(s0[0]);
@@ -2307,7 +2452,7 @@ static BOOLEAN umd_sm2_exec_vs_impl(
             break;
 
         case G7_SM2_OP_RSQ:
-            if (!umd_sm2_ir_read_vs_src(prog, r, v_in, constants, in->src[0], s0))
+            if (!umd_sm2_ir_read_vs_src(prog, r, a0, v_in, constants, in->src[0], s0))
                 return FALSE;
             if (G7_SM2_SWZ_IS_REP(in->src[0].swizzle)) {
                 FLOAT v = umd_ps_rsq(s0[0]);
@@ -2318,7 +2463,7 @@ static BOOLEAN umd_sm2_exec_vs_impl(
             break;
 
         case G7_SM2_OP_EXP:
-            if (!umd_sm2_ir_read_vs_src(prog, r, v_in, constants, in->src[0], s0))
+            if (!umd_sm2_ir_read_vs_src(prog, r, a0, v_in, constants, in->src[0], s0))
                 return FALSE;
             if (G7_SM2_SWZ_IS_REP(in->src[0].swizzle)) {
                 FLOAT v = umd_ps_exp2(s0[0]);
@@ -2329,7 +2474,7 @@ static BOOLEAN umd_sm2_exec_vs_impl(
             break;
 
         case G7_SM2_OP_EXPP: {
-            if (!umd_sm2_ir_read_vs_src(prog, r, v_in, constants, in->src[0], s0))
+            if (!umd_sm2_ir_read_vs_src(prog, r, a0, v_in, constants, in->src[0], s0))
                 return FALSE;
             FLOAT x = s0[0];
             FLOAT fl = (umd_ps_is_nan(x) || x >= 8388608.0f || x <= -8388608.0f)
@@ -2343,7 +2488,7 @@ static BOOLEAN umd_sm2_exec_vs_impl(
 
         case G7_SM2_OP_LOG:
         case G7_SM2_OP_LOGP:
-            if (!umd_sm2_ir_read_vs_src(prog, r, v_in, constants, in->src[0], s0))
+            if (!umd_sm2_ir_read_vs_src(prog, r, a0, v_in, constants, in->src[0], s0))
                 return FALSE;
             if (G7_SM2_SWZ_IS_REP(in->src[0].swizzle)) {
                 FLOAT v = umd_ps_log2(s0[0]);
@@ -2354,8 +2499,8 @@ static BOOLEAN umd_sm2_exec_vs_impl(
             break;
 
         case G7_SM2_OP_POW:
-            if (!umd_sm2_ir_read_vs_src(prog, r, v_in, constants, in->src[0], s0) ||
-                !umd_sm2_ir_read_vs_src(prog, r, v_in, constants, in->src[1], s1))
+            if (!umd_sm2_ir_read_vs_src(prog, r, a0, v_in, constants, in->src[0], s0) ||
+                !umd_sm2_ir_read_vs_src(prog, r, a0, v_in, constants, in->src[1], s1))
                 return FALSE;
             if (G7_SM2_SWZ_IS_REP(in->src[0].swizzle) && G7_SM2_SWZ_IS_REP(in->src[1].swizzle)) {
                 FLOAT v = umd_ps_pow(s0[0], s1[0]);
@@ -2366,7 +2511,7 @@ static BOOLEAN umd_sm2_exec_vs_impl(
             break;
 
         case G7_SM2_OP_NRM: {
-            if (!umd_sm2_ir_read_vs_src(prog, r, v_in, constants, in->src[0], s0))
+            if (!umd_sm2_ir_read_vs_src(prog, r, a0, v_in, constants, in->src[0], s0))
                 return FALSE;
             FLOAT len_sq = s0[0] * s0[0] + s0[1] * s0[1] + s0[2] * s0[2];
             FLOAT inv_len = umd_ps_rsq(len_sq);
@@ -2378,8 +2523,8 @@ static BOOLEAN umd_sm2_exec_vs_impl(
         }
 
         case G7_SM2_OP_CRS:
-            if (!umd_sm2_ir_read_vs_src(prog, r, v_in, constants, in->src[0], s0) ||
-                !umd_sm2_ir_read_vs_src(prog, r, v_in, constants, in->src[1], s1))
+            if (!umd_sm2_ir_read_vs_src(prog, r, a0, v_in, constants, in->src[0], s0) ||
+                !umd_sm2_ir_read_vs_src(prog, r, a0, v_in, constants, in->src[1], s1))
                 return FALSE;
             res[0] = s0[1] * s1[2] - s0[2] * s1[1];
             res[1] = s0[2] * s1[0] - s0[0] * s1[2];
@@ -2388,8 +2533,8 @@ static BOOLEAN umd_sm2_exec_vs_impl(
             break;
 
         case G7_SM2_OP_DST:
-            if (!umd_sm2_ir_read_vs_src(prog, r, v_in, constants, in->src[0], s0) ||
-                !umd_sm2_ir_read_vs_src(prog, r, v_in, constants, in->src[1], s1))
+            if (!umd_sm2_ir_read_vs_src(prog, r, a0, v_in, constants, in->src[0], s0) ||
+                !umd_sm2_ir_read_vs_src(prog, r, a0, v_in, constants, in->src[1], s1))
                 return FALSE;
             res[0] = 1.0f;
             res[1] = s0[1] * s1[1];
@@ -2398,7 +2543,7 @@ static BOOLEAN umd_sm2_exec_vs_impl(
             break;
 
         case G7_SM2_OP_LIT: {
-            if (!umd_sm2_ir_read_vs_src(prog, r, v_in, constants, in->src[0], s0))
+            if (!umd_sm2_ir_read_vs_src(prog, r, a0, v_in, constants, in->src[0], s0))
                 return FALSE;
             FLOAT power = s0[3];
             if (power < -127.9961f) power = -127.9961f;
@@ -2411,7 +2556,7 @@ static BOOLEAN umd_sm2_exec_vs_impl(
         }
 
         case G7_SM2_OP_SINCOS: {
-            if (!umd_sm2_ir_read_vs_src(prog, r, v_in, constants, in->src[0], s0))
+            if (!umd_sm2_ir_read_vs_src(prog, r, a0, v_in, constants, in->src[0], s0))
                 return FALSE;
             FLOAT cv = 0.0f, sv = 0.0f;
             umd_ps_sincos(s0[0], &cv, &sv);
@@ -2427,20 +2572,19 @@ static BOOLEAN umd_sm2_exec_vs_impl(
         case G7_SM2_OP_M3x4:
         case G7_SM2_OP_M3x3:
         case G7_SM2_OP_M3x2: {
-            if (!umd_sm2_ir_read_vs_src(prog, r, v_in, constants, in->src[0], s0))
+            if (!umd_sm2_ir_read_vs_src(prog, r, a0, v_in, constants, in->src[0], s0))
                 return FALSE;
             UINT rows = umd_sm2_op_matrix_rows(in->op);
             UINT dot_len = umd_sm2_op_matrix_dot_len(in->op);
             G7_SM2_SRC msrc = in->src[1];
             UINT limit = (msrc.reg_type == G7_SM2_REG_CONST) ? UMD_SM2_MAX_VS_CONSTS :
                          (msrc.reg_type == G7_SM2_REG_TEMP)  ? UMD_SM2_MAX_TEMPS : 0u;
-            if ((UINT)msrc.reg_num > limit || rows > limit - (UINT)msrc.reg_num)
+            if (msrc.rel_addr == 0u &&
+                ((UINT)msrc.reg_num > limit || rows > limit - (UINT)msrc.reg_num))
                 return FALSE;
             res[0] = res[1] = res[2] = res[3] = 0.0f;
             for (UINT row = 0u; row < rows; row++) {
-                G7_SM2_SRC rsrc = msrc;
-                rsrc.reg_num = (UINT8)(msrc.reg_num + row);
-                if (!umd_sm2_ir_read_vs_src(prog, r, v_in, constants, rsrc, s1))
+                if (!umd_sm2_ir_read_vs_src_ex(prog, r, a0, v_in, constants, msrc, (INT)row, s1))
                     return FALSE;
                 FLOAT d = s0[0] * s1[0] + s0[1] * s1[1] + s0[2] * s1[2];
                 if (dot_len == 4u)

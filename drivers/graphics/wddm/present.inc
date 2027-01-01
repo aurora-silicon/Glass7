@@ -408,6 +408,9 @@ static NTSTATUS G7Render(IN_CONST_HANDLE ctx, INOUT_PDXGKARG_RENDER q) {
         return STATUS_INVALID_USER_BUFFER;
     }
 
+    if (magic == G7_RENDER_3D_MAGIC)
+        return g7_3d_render_validate(a, q);
+
     if (magic == G7_RENDER_2D_MAGIC) {
         if (!a->accel2d)
             return STATUS_DEVICE_NOT_READY;
@@ -795,6 +798,8 @@ static NTSTATUS G7Patch(IN_CONST_HANDLE ctx, IN_CONST_PDXGKARG_PATCH p) {
         return STATUS_INVALID_PARAMETER;
     PUCHAR priv_ptr = (PUCHAR)p->pDmaBufferPrivateData + priv_off;
     PUCHAR dma_ptr = (PUCHAR)p->pDmaBuffer + dma_off;
+    if (*(const UINT32 *)priv_ptr == G7_PRIV_MAGIC_RENDER3D)
+        return g7_3d_patch(p, priv_ptr, dma_ptr);
     if (*(const UINT32 *)priv_ptr == G7_PRIV_MAGIC_ACCEL2D) {
         if (p->DmaBufferPrivateDataSize - priv_off < sizeof(G7_ACCEL2D_PRIV))
             return STATUS_INVALID_PARAMETER;
@@ -967,9 +972,17 @@ static NTSTATUS finish(ADAPTER *a, UINT fence, BOOLEAN preempt) {
         return STATUS_SUCCESS;
     }
     FINISH f = {a, fence, preempt};
-    BOOLEAN done = FALSE;
-    NTSTATUS s = a->k.DxgkCbSynchronizeExecution(a->k.DeviceHandle, notify, &f, 0, &done);
-    return NT_SUCCESS(s) && !done ? STATUS_UNSUCCESSFUL : s;
+    if (a->has_pci_irq) {
+        BOOLEAN done = FALSE;
+        NTSTATUS s = a->k.DxgkCbSynchronizeExecution(a->k.DeviceHandle, notify, &f, 0, &done);
+        if (NT_SUCCESS(s) && done)
+            return STATUS_SUCCESS;
+    }
+    KIRQL old_irql;
+    KeAcquireSpinLock(&a->finish_lock, &old_irql);
+    notify(&f);
+    KeReleaseSpinLock(&a->finish_lock, old_irql);
+    return STATUS_SUCCESS;
 }
 #ifdef G7_LAB_TRIANGLE
 typedef struct {
@@ -1078,6 +1091,8 @@ static BOOLEAN g7_2d_exec_ops(ADAPTER *a,
     UINT32 op_idx = 0u;
     UINT32 op_off = 0u;
     BOOLEAN all_ok = TRUE;
+    BOOLEAN zerocopy_primary =
+        ((G7_2D_READ(a, G7_2D_REG_CAPS) & G7_2D_CAP_ZEROCOPY_SCANOUT) != 0u) ? TRUE : FALSE;
 
     while (op_idx < op_count) {
         /* Greedily pack the longest prefix of ops fitting in 64 KiB desc page & 64 MiB pool. */
@@ -1129,9 +1144,11 @@ static BOOLEAN g7_2d_exec_ops(ADAPTER *a,
                 BOOLEAN is_new_in_sub = ((touched_mask & bit) == 0ull) ? TRUE : FALSE;
                 if (is_new_in_sub)
                     add_pool += prep[k].pool_bytes;
-                BOOLEAN live_cpu = (surfs[k].is_gdi || surfs[k].seg == G7_2D_SEG_VRAM)
-                                       ? TRUE
-                                       : FALSE;
+                BOOLEAN live_cpu =
+                    (surfs[k].is_gdi ||
+                     (surfs[k].seg == G7_2D_SEG_VRAM && !zerocopy_primary))
+                        ? TRUE
+                        : FALSE;
                 BOOLEAN need_sync_after = (pass == 0u && live_cpu) ? TRUE : FALSE;
                 INT hslot = g7_2d_find_slot_locked(a, surfs[k].surf_id);
                 BOOLEAN matches = (hslot >= 0 &&
@@ -1282,13 +1299,18 @@ static BOOLEAN g7_2d_exec_ops(ADAPTER *a,
             sd.format = surfs[k].format;
             sd.seg = surfs[k].seg;
             if (surfs[k].seg == G7_2D_SEG_VRAM) {
+                INT cur_slot = g7_2d_find_slot_locked(a, surfs[k].surf_id);
+                BOOLEAN already_gpu_dirty =
+                    (cur_slot >= 0 && a->accel2d_slots[cur_slot].maybe_gpu_dirty) ? TRUE : FALSE;
                 sd.pfn_count = 0u;
                 sd.pfn_offset = surfs[k].base;
                 sd.byte_offset = 0u;
                 /* Win32k/GDI can paint Primary VRAM directly on CPU; refresh before sub-rect ops
-                 * and always sync writes back to VRAM immediately for scanout & GetPixel. */
-                sd.flags |= G7_2D_SURF_FLAG_CPU_DIRTY;
-                if ((dst_mask & (1ull << k)) != 0ull)
+                 * when not already GPU-authoritative, and omit SYNC_AFTER on Primary VRAM draws
+                 * when firmware advertises G7_2D_CAP_ZEROCOPY_SCANOUT (GDI keeps SYNC_AFTER). */
+                if (!already_gpu_dirty)
+                    sd.flags |= G7_2D_SURF_FLAG_CPU_DIRTY;
+                if ((dst_mask & (1ull << k)) != 0ull && !zerocopy_primary)
                     sd.flags |= G7_2D_SURF_FLAG_SYNC_AFTER;
             } else {
                 sd.pfn_count = prep[k].pfn_count;
@@ -1365,6 +1387,18 @@ static BOOLEAN g7_2d_exec_ops(ADAPTER *a,
         }
 
         if (!retired) {
+            /* If the host/firmware batch failed non-fatally (e.g. G7_2D_ERR_POOL_FULL)
+             * after register_surfaces_from_batch() inserted new surf_ids, unregister
+             * any newly-sent surf_id absent from a->accel2d_slots[] so host slots
+             * cannot leak across failed batches. */
+            if (a->accel2d) {
+                for (UINT32 k = 0u; k < surf_count; ++k) {
+                    if ((send_desc_mask & (1ull << k)) == 0ull)
+                        continue;
+                    if (g7_2d_find_slot_locked(a, surfs[k].surf_id) < 0)
+                        (void)g7_2d_sync_op_locked(a, G7_2D_SYNC_UNREGISTER, surfs[k].surf_id);
+                }
+            }
             all_ok = FALSE;
             break;
         }
@@ -1398,10 +1432,14 @@ static BOOLEAN g7_2d_exec_ops(ADAPTER *a,
                 hs->format = surfs[k].format;
                 hs->pfn_hash = prep[k].pfn_hash;
                 hs->last_use = ++a->accel2d_lru;
-                if ((dst_mask & (1ull << k)) != 0ull)
-                    hs->maybe_gpu_dirty = (surfs[k].seg == G7_2D_SEG_VRAM || surfs[k].is_gdi)
-                                              ? FALSE
-                                              : TRUE;
+                if ((dst_mask & (1ull << k)) != 0ull) {
+                    BOOLEAN synced_after =
+                        (surfs[k].is_gdi ||
+                         (surfs[k].seg == G7_2D_SEG_VRAM && !zerocopy_primary))
+                            ? TRUE
+                            : FALSE;
+                    hs->maybe_gpu_dirty = synced_after ? FALSE : TRUE;
+                }
             }
         }
     }
@@ -1514,16 +1552,32 @@ static NTSTATUS G7SubmitCommand(IN_CONST_HANDLE ctx, IN_CONST_PDXGKARG_SUBMITCOM
             q->DmaBufferPrivateDataSize - priv_off < sizeof(BATCH))
             return STATUS_NOT_SUPPORTED;
         const UCHAR *priv_ptr = (const UCHAR *)q->pDmaBufferPrivateData + priv_off;
+        if (*(const UINT32 *)priv_ptr == G7_PRIV_MAGIC_RENDER3D) {
+            if (q->DmaBufferPrivateDataSize - priv_off < sizeof(G7_RENDER3D_PRIV))
+                return STATUS_INVALID_PARAMETER;
+            (void)g7_3d_submit(a, (const G7_RENDER3D_PRIV *)priv_ptr);
+            return finish(a, q->SubmissionFenceId, FALSE);
+        }
         if (*(const UINT32 *)priv_ptr == G7_PRIV_MAGIC_ACCEL2D) {
             if (q->DmaBufferPrivateDataSize - priv_off < sizeof(G7_ACCEL2D_PRIV))
                 return STATUS_INVALID_PARAMETER;
             const G7_ACCEL2D_PRIV *priv = (const G7_ACCEL2D_PRIV *)priv_ptr;
+            if (a->render3d && (a->render3d_caps & G7_3D_CAP_SHARED_VM_WITH_2D) == 0u) {
+                for (UINT32 k = 0u; k < priv->surf_count; ++k) {
+                    BOOLEAN synced = FALSE;
+                    (void)g7_3d_sync_read(a, priv->surfs[k].surf_id, &synced);
+                    if (synced && a->accel2d)
+                        (void)g7_2d_mark_cpu_dirty(a, priv->surfs[k].surf_id);
+                }
+            }
             (void)g7_2d_exec_ops(a, priv->surfs, priv->surf_count, priv->ops, priv->op_count,
                                  priv->op_bytes);
             return finish(a, q->SubmissionFenceId, FALSE);
         }
         const BATCH *batch = (const BATCH *)priv_ptr;
         if (batch->flip) {
+            if (a->render3d && batch->src_surf_id != 0u)
+                (void)g7_3d_sync_read(a, batch->src_surf_id, NULL);
             if (a->accel2d && batch->src_surf_id != 0u)
                 (void)g7_2d_sync_read(a, batch->src_surf_id);
             UINT src_base = batch->src_base;
@@ -1545,8 +1599,25 @@ static NTSTATUS G7SubmitCommand(IN_CONST_HANDLE ctx, IN_CONST_PDXGKARG_SUBMITCOM
             }
             return finish(a, q->SubmissionFenceId, FALSE);
         }
+        if (a->render3d && (a->render3d_caps & G7_3D_CAP_SHARED_VM_WITH_2D) == 0u) {
+            BOOLEAN s_sync = FALSE, d_sync = FALSE;
+            if (batch->src_surf_id != 0u)
+                (void)g7_3d_sync_read(a, batch->src_surf_id, &s_sync);
+            if (batch->dst_surf_id != 0u && batch->dst_surf_id != batch->src_surf_id)
+                (void)g7_3d_sync_read(a, batch->dst_surf_id, &d_sync);
+            if (s_sync && a->accel2d)
+                (void)g7_2d_mark_cpu_dirty(a, batch->src_surf_id);
+            if (d_sync && a->accel2d)
+                (void)g7_2d_mark_cpu_dirty(a, batch->dst_surf_id);
+        }
         if (a->accel2d && g7_2d_exec_batch_blt(a, batch))
             return finish(a, q->SubmissionFenceId, FALSE);
+        if (a->render3d) {
+            if (batch->src_surf_id != 0u)
+                (void)g7_3d_sync_read(a, batch->src_surf_id, NULL);
+            if (batch->dst_surf_id != 0u && batch->dst_surf_id != batch->src_surf_id)
+                (void)g7_3d_sync_read(a, batch->dst_surf_id, NULL);
+        }
         if (a->accel2d) {
             if (batch->src_surf_id != 0u)
                 (void)g7_2d_sync_read(a, batch->src_surf_id);
@@ -1556,6 +1627,8 @@ static NTSTATUS G7SubmitCommand(IN_CONST_HANDLE ctx, IN_CONST_PDXGKARG_SUBMITCOM
         NTSTATUS s = blit(a, batch);
         if (!NT_SUCCESS(s))
             return s;
+        if (a->render3d && batch->dst_surf_id != 0u)
+            (void)g7_3d_mark_cpu_dirty(a, batch->dst_surf_id);
         if (a->accel2d && batch->dst_surf_id != 0u)
             (void)g7_2d_mark_cpu_dirty(a, batch->dst_surf_id);
 #else

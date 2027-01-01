@@ -48,6 +48,8 @@ static NTSTATUS G7ResetFromTimeout(IN_CONST_HANDLE hAdapter) {
     trace("!ResetFromTimeout", 0);
 #ifdef G7_LAB_TRIANGLE
     ADAPTER *a = hAdapter;
+    if (a && a->render3d)
+        g7_3d_reset_from_timeout(a);
     if (a && a->accel2d)
         (void)g7_2d_sync_read(a, 0u);
     return STATUS_SUCCESS;
@@ -77,18 +79,6 @@ static NTSTATUS G7Escape(IN_CONST_HANDLE hAdapter, IN_CONST_PDXGKARG_ESCAPE pEsc
 static NTSTATUS G7CollectDbgInfo(IN_CONST_HANDLE hAdapter,
                                  IN_CONST_PDXGKARG_COLLECTDBGINFO pCollectDbgInfo) {
     trace("!CollectDbgInfo", 0);
-    return STATUS_NOT_SUPPORTED;
-}
-static NTSTATUS G7RecommendFunctionalVidPn(
-    IN_CONST_HANDLE hAdapter,
-    IN_CONST_PDXGKARG_RECOMMENDFUNCTIONALVIDPN_CONST pRecommendFunctionalVidPn) {
-    trace("!RecommendFunctionalVidPn", 0);
-    return STATUS_NOT_SUPPORTED;
-}
-static NTSTATUS
-G7RecommendVidPnTopology(IN_CONST_HANDLE hAdapter,
-                         IN_CONST_PDXGKARG_RECOMMENDVIDPNTOPOLOGY_CONST pRecommendVidPnTopology) {
-    trace("!RecommendVidPnTopology", 0);
     return STATUS_NOT_SUPPORTED;
 }
 static NTSTATUS G7GetScanLine(IN_CONST_HANDLE hAdapter, INOUT_PDXGKARG_GETSCANLINE pGetScanLine) {
