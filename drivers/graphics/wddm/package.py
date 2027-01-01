@@ -40,7 +40,7 @@ def catalog(folder):
     )
 
 
-def sign_media(out, work, panel, ps20, stress=False):
+def sign_media(out, work, panel, ps20, stress=False, aero=False):
     # The isolated SP1 image lacks the SHA-2 servicing update. Only public
     # material goes on the CD. Do not retain a reusable signing key.
     pem, key, cert = work / "lab.pem", work / "lab.key", out / "lab.cer"
@@ -66,6 +66,18 @@ def sign_media(out, work, panel, ps20, stress=False):
             if stress:
                 text = text.replace("--request-composition --timeout:15000",
                                     "--request-composition --queue-stress --timeout:90000")
+            if aero:
+                text = text.replace(
+                    "echo G7W11 shell=1 >\\\\.\\COM1\n",
+                    "echo G7W11 shell=1 >\\\\.\\COM1\n"
+                    "winsat dwm >winsat.txt 2>&1\n"
+                    "echo G7W11 winsat_rc=%errorlevel% >\\\\.\\COM1\n"
+                    "findstr /i \"Throughput\" winsat.txt >\\\\.\\COM1\n"
+                    "ping -n 2 127.0.0.1 >nul\n"
+                    "net stop uxsms >nul 2>&1\n"
+                    "net start uxsms >nul 2>&1\n"
+                    "ping -n 15 127.0.0.1 >nul\n",
+                )
             text = text.replace("--require-wddm >graphics.txt", "--require-wddm --require-linear --require-depth >graphics.txt")
         text = text.replace("@CERT@", hashlib.sha1(cert.read_bytes()).hexdigest().upper())
         (out / name).write_bytes(text.replace("\n", "\r\n").encode("ascii"))
@@ -87,9 +99,12 @@ def main():
     parser.add_argument("--panel", action="store_true", help="package the PANEL=1 1728x1117 build")
     parser.add_argument("--ps20", action="store_true", help="package the PS20=1 experimental shader build")
     parser.add_argument("--queue-stress", action="store_true", help="add large grid and two-texture probes")
+    parser.add_argument("--aero", action="store_true", help="run genuine WinSAT DWM assessment and restart uxsms before probing")
     args = parser.parse_args()
     if args.queue_stress and not args.ps20:
         parser.error("--queue-stress requires --ps20")
+    if args.aero and not args.ps20:
+        parser.error("--aero requires --ps20")
     dest = args.out.resolve()
     if dest.is_relative_to(ROOT):
         parser.error("use a new private directory outside the source tree")
@@ -98,7 +113,7 @@ def main():
     cd = dest / "media"
     cd.mkdir()
     with tempfile.TemporaryDirectory(dir=dest) as temp:
-        sign_media(cd, Path(temp), args.panel, args.ps20, args.queue_stress)
+        sign_media(cd, Path(temp), args.panel, args.ps20, args.queue_stress, args.aero)
     image = dest / "wddm.iso"
     subprocess.run(["xorriso", "-as", "mkisofs", "-quiet", "-iso-level", "3", "-J",
                     "-o", image, cd], check=True)

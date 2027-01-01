@@ -263,6 +263,16 @@ def check(guest, bench=None, board=None, previous=None, *, native=False, require
             result[tag + "_verified"] = (
                 lines.index(outcome) < lines.index(rows[0]) < versions[1] and
                 rows[0] == f"D3DCHECK {tag} hr=0x00000000{step} matched=16384")
+    for tag, want in (
+        ("fl91_caps", "hr=0x00000000 spec=2/2 mip=3/3 cube=6/6 vol=4/4 sm1=16384 gamma=1"),
+        ("fl91_fmts", "hr=0x00000000 l8=1 a8=1 v8u8=1 q8=1 v16=1 dxt1=1 dxt2=1 dxt4=1 srgb=2/2"),
+    ):
+        rows = [line for line in lines if line.startswith(f"D3DCHECK {tag} ")]
+        if rows:
+            require(len(rows) == 1, f"duplicate {tag} probe")
+            result[tag + "_verified"] = (
+                lines.index(outcome) < lines.index(rows[0]) < versions[1] and
+                rows[0] == f"D3DCHECK {tag} {want}")
     # Older trial media reported just two summary flags. Keep those receipts
     # readable, but require independent device, pixel and present evidence
     # before allowing a Direct3D or Aero qualification.
@@ -469,6 +479,8 @@ if __name__ == "__main__":
     parser.add_argument("--require-stress", action="store_true",
                         help="require complete Windows readback of both two-texture paths and the grid")
     parser.add_argument("--require-depth", action="store_true", help="require all nine depth/stencil samples")
+    parser.add_argument("--require-fl91", action="store_true",
+                        help="require all FL 9_1 capability, format, sRGB, SM1 and gamma readbacks")
     args = parser.parse_args()
     if bool(args.previous) != bool(args.board):
         parser.error("--board and --previous must be supplied together")
@@ -500,6 +512,10 @@ if __name__ == "__main__":
                                  all(result.get(tag + "_verified") for tag in ("eight_ff", "eight_ps")))
         if args.require_stress:
             result["passed"] &= all(result.get(tag + "_verified") for tag in ("multi_ff", "multi_ps", "grid"))
+        if args.require_fl91:
+            result["passed"] &= (result.get("direct3d", {}).get("passed", False) and
+                                 bool(result.get("fl91_caps_verified")) and
+                                 bool(result.get("fl91_fmts_verified")))
         if args.require_linear:
             result["passed"] &= result.get("direct3d", {}).get("linear_verified", False)
         if args.require_shader:

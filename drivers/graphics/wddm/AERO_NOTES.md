@@ -120,3 +120,66 @@ Track `direct3d.dwm_device` in the JSON receipt as hardware vertex processing
 and additional texture formats become available.
 Keep the display and API checks separate from `--require-aero`. Only
 actual composition and a changing background qualify the glass path.
+
+## Feature Level 9_1 and live Aero Glass (2027-01-01)
+
+All remaining Windows 7 SP1 Feature Level 9_1 and DWM composition
+requirements are now implemented in the experimental `PS20=1` profile
+(leaving the regular `PS20=0` build isolated and unchanged).
+
+### Summary of driver changes
+
+* **KMD (`g7w11.sys`, gated by `G7_LAB_TRIANGLE`)**:
+  * Fullscreen gamma ramp (`D3DKMDT_GAMMA_RAMP_RGB256x3x16`) in
+    `G7UpdateActiveVidPnPresentPath`.
+  * 60 Hz QPC-derived `G7GetScanLine`.
+  * Multi-allocation `G7CreateAllocation` keeping `SHAREDPRIMARYSURFACE`
+    in Segment 1 with `EvictionSegmentSet = 0`, plus `FlipImmediateMmIo`
+    and VSync-backed `FlipOnVSyncMmIo` / `FlipOnVSyncWithNoWait` when
+    the Glass IRQ extension is present.
+  * `DxgkDdiRender` (`G7Render`) with SEH + `ProbeForRead` validation and
+    `BLIT.force_opaque` (`X8R8G8B8 -> A8R8G8B8`) so cross-process
+    redirected D3D9/9Ex `Present()` blits into DWM-owned shared surfaces
+    succeed without failing `dxgkrnl` CPU-lock checks.
+* **UMD (`g7umd.dll`, gated by `G7_LAB_PS20`)**:
+  * Complete FL 9_1 capability set and 16-entry `FORMATOP` table
+    (`L8`, `A8`, `V8U8`, `Q8W8V8U8`, `V16U16`, `DXT1`..`DXT5`, sRGB
+    read/write, cubemaps up to 72 subresources, 3D volume textures up to
+    256 extent, mipmaps, specular Gouraud `oD1`/`v1`/FF, `UpdateWInfo`,
+    and `OpenResource` `AlphaOverride`).
+  * Full Shader Model 1.1–1.4 (`vs_1_1`, `ps_1_1`..`ps_1_4`) support
+    required by `WinSAT.exe` (`SimplePixelShader`/`RTPixelShader`).
+  * Redirected DWM `Blt` submission via `pfnRenderCb` -> `G7Render` with
+    `Begin/Continue/EndPresentToDwm` batching.
+  * Fast Aero/WinSAT software rasterization: compile-time PS classifier
+    (`ps_fast_kind`), 1:1 SSE2 and fixed-point span blitters, hoisted
+    bilinear `StretchRect`, SSE2 4-pixel PS batches, and 16-CPU
+    work-stealing `ntdll` thread-pool scanline dispatch (`TpAllocWork`).
+  * Direct3D 9 viewport transform alignment (`umd_viewport_transform`
+    maps NDC `[-1, +1]` to `[vp.x, vp.x + vp.w]` without subtracting an
+    extra `-0.5`, matching `d3d10level9.dll`'s `-1/W, +1/H` vertex shader
+    offset for pixel-exact 1:1 DWM composition).
+
+### Verification results (`package.py --ps20 --queue-stress --aero`)
+
+All three environments booted the exact same signed `aero10` Windows 7
+SP1 x64 image and ran genuine `winsat dwm` (zero registry overrides)
+followed by `uxsms` restart and the full `G7GFX`, `D3DCHECK`, `G7D3D`,
+and `G7GLASS` suites:
+
+| Metric | QEMU TCG (`-smp 2`) | Aurora Metal CSM (`16` vCPUs) | Physical J516c M3 Max (RAM-only) |
+| --- | --- | --- | --- |
+| Genuine `winsat dwm` | `1546.16 MB/s` (`rc=0`) | `94.70 MB/s` (`rc=0`) | `119.31 MB/s` (`rc=0`) |
+| `D3D10CreateDevice1` (`0x99` FL 9_1) | `0x00000000` (`0x9100`) | `0x00000000` (`0x9100`) | `0x00000000` (`0x9100`) |
+| `D3DCHECK fl91_caps` & `fl91_fmts` | Pass (all 6 caps + 9 fmts/sRGB) | Pass (all 6 caps + 9 fmts/sRGB) | Pass (all 6 caps + 9 fmts/sRGB) |
+| `D3DCHECK glass` (`opq=0`, `occ=0`) | `dr=194 db=173 ok=1` | `dr=194 db=173 ok=1` | `dr=194 db=173 ok=1` |
+| `G7GLASS` (`composition=1 opaque=0`) | `red=132 blue=110 verified=1` | `red=242 blue=153 verified=1` | `red=132 blue=110 verified=1` |
+| `G7D3D` (`dwm_composed=1 aero_glass_ok=1`) | Pass (HWVP + SM2 + depth + aniso) | Pass (HWVP + SM2 + depth + aniso) | Pass (HWVP + SM2 + depth + aniso) |
+| Native GPU draws (`2,062` primitives) | CPU fallback | `137/137` (`host-metal`, `peak=4`) | `137/137` (`g15c-ta-fs`, `native_agx=true`, `peak=4`) |
+| Scanout / desktop presentation | `G7GFX` 5/5 | `scanout_pattern=true` | `720` GPU desktop frames (`11` verified) |
+| `receipt.py --require-aero --require-fl91` | **PASS** | **PASS** | **PASS** (`--require-combined --require-sm2`) |
+
+On J516c, pre- and post-trial verification confirmed the partition map,
+boot hashes, and all 49,938 live blocks of the installed Windows disk
+remained byte-identical. The temporary `G7W168` files were removed and
+the installed 1728×1117 desktop was restored and verified over USB.

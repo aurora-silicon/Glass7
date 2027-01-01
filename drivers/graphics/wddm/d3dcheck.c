@@ -38,7 +38,7 @@
 #define CHK_MAX_BUDGET_MS       15000u
 #define CHK_STRESS_BUDGET_MS    90000u
 #define CHK_MAX_LINE_BYTES      180u
-#define CHK_MAX_TOTAL_BYTES     4096u
+#define CHK_MAX_TOTAL_BYTES     5120u
 #define CHK_UNATTEMPTED         0xFFFFFFFFu
 
 #define CHK_EXIT_PASS           0u
@@ -1683,10 +1683,10 @@ static void probe_theme_dwm_glass(HWND hwnd) {
             if (gatom) {
                 int cx = (int)(g_ctx.disp_w / 2u);
                 int cy = (int)(g_ctx.disp_h / 2u);
-                HWND back = CreateWindowExW(WS_EX_NOACTIVATE, L"G7D3DCheckGlass", L"",
+                HWND back = CreateWindowExW(WS_EX_TOPMOST | WS_EX_NOACTIVATE, L"G7D3DCheckGlass", L"",
                                             WS_POPUP, cx - 100, cy - 70, 200, 140,
                                             NULL, NULL, hi, NULL);
-                HWND front = back ? CreateWindowExW(WS_EX_NOACTIVATE, L"G7D3DCheckGlass", L"Glass",
+                HWND front = back ? CreateWindowExW(WS_EX_TOPMOST | WS_EX_NOACTIVATE, L"G7D3DCheckGlass", L"Glass",
                                                     WS_POPUP | WS_CAPTION, cx - 64, cy - 48, 128, 96,
                                                     back, NULL, hi, NULL)
                                   : NULL;
@@ -1706,7 +1706,7 @@ static void probe_theme_dwm_glass(HWND hwnd) {
 
                     ShowWindow(back, SW_SHOWNOACTIVATE);
                     ShowWindow(front, SW_SHOWNOACTIVATE);
-                    SetWindowPos(front, HWND_TOP, 0, 0, 0, 0,
+                    SetWindowPos(front, HWND_TOPMOST, 0, 0, 0, 0,
                                  SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
                     SetWindowPos(back, front, 0, 0, 0, 0,
                                  SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
@@ -2138,6 +2138,8 @@ static void run_render_pass(IDirect3DDevice9 *dev, int is_ex,
         verify_packed(dev);
         verify_stretch(dev);
         verify_ring(dev);
+        verify_fl91_caps(dev);
+        verify_fl91_fmts(dev);
     }
 }
 
