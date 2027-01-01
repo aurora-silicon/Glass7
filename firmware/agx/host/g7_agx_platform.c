@@ -30,6 +30,9 @@
 #if G7_AGX_MODE == 4 || G7_AGX_MODE == 6
 #include "g7_present.h"
 #include "g7_present_submit.h"
+#ifdef G7_ACCEL2D
+#include "g7_2d_submit.h"
+#endif
 #endif
 
 #if G7_AGX_MODE == 2 || G7_AGX_MODE == 3 || G7_AGX_MODE == 5 || G7_AGX_MODE == 6
@@ -51,12 +54,28 @@ extern uint64_t g7_agx_reserve(uint64_t, uint64_t);
 #if G7_AGX_MODE == 4 || G7_AGX_MODE == 6
 #define READBACK_BYTES G7P_READBACK_BYTES
 static int readback_allocated;
+#ifdef G7_ACCEL2D
+#define ACCEL2D_POOL_BYTES    G7_2D_POOL_SIZE
+#define ACCEL2D_SCRATCH_BYTES G7_2D_SCRATCH_SIZE
+#define ACCEL2D_CACHED_BYTES  (ACCEL2D_POOL_BYTES + ACCEL2D_SCRATCH_BYTES)
+static int accel2d_pool_allocated;
+static int accel2d_scratch_allocated;
 #else
-#define READBACK_BYTES UINT64_C(0)
+#define ACCEL2D_POOL_BYTES    UINT64_C(0)
+#define ACCEL2D_SCRATCH_BYTES UINT64_C(0)
+#define ACCEL2D_CACHED_BYTES  UINT64_C(0)
+#endif
+#else
+#define READBACK_BYTES        UINT64_C(0)
+#define ACCEL2D_POOL_BYTES    UINT64_C(0)
+#define ACCEL2D_SCRATCH_BYTES UINT64_C(0)
+#define ACCEL2D_CACHED_BYTES  UINT64_C(0)
 #endif
 #define RETAIN_BYTES ((UINT64_C(1600) << 20) - READBACK_BYTES)
 #define HOST_BYTES   (UINT64_C(32) << 20)
-#define CACHED_BYTES (READBACK_BYTES + HOST_BYTES)
+#define CACHED_BYTES (READBACK_BYTES + ACCEL2D_CACHED_BYTES + HOST_BYTES)
+_Static_assert(RETAIN_BYTES + CACHED_BYTES <= (UINT64_C(1720) << 20),
+               "total AGX reservation must stay <= 1720 MiB (<= 2048 MiB limit)");
 
 #define PTR(pa) ((uint8_t *)(uintptr_t)(pa))
 
@@ -269,6 +288,29 @@ static int graph_sync(void *ctx, const struct agxw_g17_buffer *buf)
 }
 
 #if G7_AGX_MODE >= 2
+#if defined(G7_ACCEL2D) && (G7_AGX_MODE == 4 || G7_AGX_MODE == 6)
+int g7_agx_alloc_accel2d_pool(uint32_t purpose, uint64_t n, struct agxw_g17_job_memory *mem)
+{
+    uint64_t pa = 0u;
+    if (!pool.base || !mem || !n || (n & (PAGE_BYTES - 1u))) return -1;
+    if (purpose == G7_2D_MEM_POOL) {
+        if (accel2d_pool_allocated || n != ACCEL2D_POOL_BYTES) return -1;
+        pa = pool.base + RETAIN_BYTES + READBACK_BYTES;
+        accel2d_pool_allocated = 1;
+    } else if (purpose == G7_2D_MEM_SCRATCH) {
+        if (accel2d_scratch_allocated || n != ACCEL2D_SCRATCH_BYTES) return -1;
+        pa = pool.base + RETAIN_BYTES + READBACK_BYTES + ACCEL2D_POOL_BYTES;
+        accel2d_scratch_allocated = 1;
+    } else {
+        return -1;
+    }
+    mem->physical = pa;
+    mem->cpu = PTR(pa);
+    mem->bytes = n;
+    return 0;
+}
+#endif
+
 static int job_alloc(void *ctx, uint32_t purpose, uint64_t n, struct agxw_g17_job_memory *mem)
 {
     (void)ctx;
@@ -276,13 +318,17 @@ static int job_alloc(void *ctx, uint32_t purpose, uint64_t n, struct agxw_g17_jo
     uint64_t pa;
     if (purpose == AGXW_G17_JOB_MEM_HOST) {
         if (n > HOST_BYTES - pool.cached_used) return -1;
-        pa = pool.base + RETAIN_BYTES + READBACK_BYTES + pool.cached_used;
+        pa = pool.base + RETAIN_BYTES + READBACK_BYTES + ACCEL2D_CACHED_BYTES + pool.cached_used;
         pool.cached_used += n;
 #if G7_AGX_MODE == 4 || G7_AGX_MODE == 6
     } else if (purpose == G7P_MEM_READBACK) {
         if (readback_allocated || n != READBACK_BYTES) return -1;
         pa = pool.base + RETAIN_BYTES;
         readback_allocated = 1;
+#ifdef G7_ACCEL2D
+    } else if (purpose == G7_2D_MEM_POOL || purpose == G7_2D_MEM_SCRATCH) {
+        return g7_agx_alloc_accel2d_pool(purpose, n, mem);
+#endif
 #endif
     } else {
         pa = retain(n);
@@ -303,12 +349,68 @@ static int physical_read(void *ctx, uint64_t pa, void *out, uint32_t n)
 #if G7_AGX_MODE == 4 || G7_AGX_MODE == 6
     uint64_t rb = pool.base + RETAIN_BYTES;
     allowed |= readback_allocated && pa >= rb && pa - rb <= READBACK_BYTES - n;
+#ifdef G7_ACCEL2D
+    uint64_t a2p = rb + READBACK_BYTES;
+    uint64_t a2s = a2p + ACCEL2D_POOL_BYTES;
+    allowed |= accel2d_pool_allocated && pa >= a2p && pa - a2p <= ACCEL2D_POOL_BYTES - n;
+    allowed |= accel2d_scratch_allocated && pa >= a2s && pa - a2s <= ACCEL2D_SCRATCH_BYTES - n;
+#endif
 #endif
     if (!allowed) return -1;
     barrier(ctx);
     memcpy(out, PTR(pa), n);
     return 0;
 }
+
+#if defined(G7_ACCEL2D) && (G7_AGX_MODE == 4 || G7_AGX_MODE == 6)
+uint32_t g7_agx_2d_open(void *guest_ctx, g7_2d_guest_copy_fn copy_fn)
+{
+    if (!pool.active || pool.fault || !gpu.running || !copy_fn)
+        return G7_2D_ERR_STATE;
+    struct g7_2d_guest_ops gops = { guest_ctx, copy_fn };
+    return g7_2d_open_from_present(&jops, &gops);
+}
+
+uint32_t g7_agx_2d_submit_batch(const void *desc_page, uint32_t desc_bytes)
+{
+    if (!pool.active || pool.fault || !gpu.running)
+        return G7_2D_ERR_STATE;
+    return g7_2d_submit_batch(desc_page, desc_bytes);
+}
+
+uint32_t g7_agx_2d_sync(uint32_t sync_op, uint32_t sync_arg,
+                        const void *desc_page, uint32_t desc_bytes)
+{
+    if (!pool.active || pool.fault || !gpu.running)
+        return G7_2D_ERR_STATE;
+    return g7_2d_sync(sync_op, sync_arg, desc_page, desc_bytes);
+}
+
+uint32_t g7_agx_2d_is_faulted(void)
+{
+    struct g7_2d_submit_status st;
+    g7_2d_submit_get_status(&st);
+    return (st.faulted || pool.fault) ? 1u : 0u;
+}
+
+void g7_agx_2d_get_telemetry(uint32_t *batches, uint32_t *ops,
+                             uint32_t *blt, uint32_t *quad, uint32_t *blur,
+                             uint32_t *sync_ops, uint32_t *faults,
+                             uint64_t *gpu_us, uint32_t *verified_pages)
+{
+    struct g7_2d_submit_status st;
+    g7_2d_submit_get_status(&st);
+    if (batches) *batches = st.batches;
+    if (ops) *ops = st.ops;
+    if (blt) *blt = st.blt_ops;
+    if (quad) *quad = st.quad_ops;
+    if (blur) *blur = st.blur_ops;
+    if (sync_ops) *sync_ops = st.sync_ops;
+    if (faults) *faults = st.faults;
+    if (gpu_us) *gpu_us = st.total_elapsed_us;
+    if (verified_pages) *verified_pages = st.verified_pages;
+}
+#endif
 #endif
 
 #if G7_AGX_MODE == 5 || G7_AGX_MODE == 6
@@ -319,12 +421,18 @@ void g7_agx_stop(void)
 {
     if (!pool.active) return;
 #if G7_AGX_MODE == 4
+#ifdef G7_ACCEL2D
+    g7_2d_close();
+#endif
     g7_present_close();
 #elif G7_AGX_MODE == 5
     triangle_out = NULL;
     g7_render_submit_close();
 #elif G7_AGX_MODE == 6
     triangle_out = NULL;
+#ifdef G7_ACCEL2D
+    g7_2d_close();
+#endif
     g7_present_close();
     g7_render_submit_close();
     g7_agx_shared_job_close(&g_shared_job);

@@ -116,6 +116,8 @@ def compose(source, out, interpreter=False, *, smp=False, smp_jit=False, cpus=No
                 patch(HERE / "nvme/mu-pool-integrity.patch")
         elif smp_jit:
             patch(HERE / "dual-jit.patch")
+        if smp_jit:
+            patch(HERE / "jit-sse-neon.patch")
     elif not interpreter:
         host = out / "AuroraCsmUefiHost.c"
         text = host.read_text()
@@ -202,7 +204,7 @@ if __name__ == "__main__":
             from agx.present.desktop import compose_desktop
             try:
                 compose_desktop(source, output, *(args.agx_present or args.agx_triangle),
-                                triangle=bool(args.agx_triangle))
+                                triangle=bool(args.agx_triangle), accel2d=args.accel2d)
                 if args.live_status:
                     subprocess.run(["git", "apply", HERE / "nvme/mu-agx-live.patch"],
                                    cwd=output / "overlay", check=True)

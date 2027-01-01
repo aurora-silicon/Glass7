@@ -162,9 +162,139 @@ def detect_profile(overlay, text):
     agx.fail("need either the RAM bench console or the --live-status installed overlay")
 
 
-def patch_host(overlay, triangle=False, combined=False):
+ACCEL2D_STATE_TYPEDEF = """#ifdef G7_ACCEL2D
+typedef struct {
+  volatile CSM_U32 Status;        // BAR2 +0x618: G7_2D_STATUS_*
+  CSM_U32          Caps;          // BAR2 +0x614: G7_2D_CAP_*
+  CSM_U32          DescLo;        // BAR2 +0x61C: 64 KiB desc page GPA [31:0]
+  CSM_U32          DescHi;        // BAR2 +0x620: 64 KiB desc page GPA [63:32]
+  CSM_U64          DescGpa;       // Combined 64-bit guest physical address
+  CSM_U32          SubmittedSeq;  // BAR2 +0x624: last accepted submit seq
+  volatile CSM_U32 DoneSeq;       // BAR2 +0x628: last retired batch seq
+  volatile CSM_U32 LastErr;       // BAR2 +0x62C: last G7_2D_ERR_*
+  CSM_U32          SyncArg;       // BAR2 +0x634: surf_id argument for SYNC_OP
+  CSM_U32          LastSyncOp;    // BAR2 +0x630: last sync opcode
+  CSM_U32          PendingKind;   // 0=none, 1=submit, 2=sync
+  CSM_U32          PendingSeq;    // Snapshot of submit seq
+  CSM_U32          PendingSyncOp; // Snapshot of sync opcode
+  CSM_U32          PendingSyncArg;// Snapshot of sync arg
+  CSM_U64          PendingDescGpa;// Snapshot of desc GPA
+} G7_ACCEL2D_STATE;
+#endif
+"""
+
+ACCEL2D_MMIO_DISPATCH = """#ifdef G7_ACCEL2D
+  if (Off >= G7_2D_REG_BASE && Off <= G7_2D_REG_END) {
+    CSM_BOOL Kick = CSM_FALSE;
+    CSM_U32  Val  = G7Accel2dRegister (M, Off, Write != NULL, Write ? CsmReadLe32 (Write) : 0u, &Kick);
+    if (Read) CsmWriteLe32 (Read, Val);
+    CsmDevUnlock (M);
+    if (Kick) {
+      if (CsmGetVcpuId () == 0u) {
+        if (M->Host.BspService &&
+            (M->NumVcpus <= 1u || __atomic_load_n (&M->DevLockOwner, __ATOMIC_RELAXED) == 0u)) {
+          M->Host.BspService (M->Host.Ctx);
+        }
+      } else {
+        CsmWakeEvent ();
+      }
+    }
+    return CSM_TRUE;
+  }
+#endif
+"""
+
+
+def patch_accel2d_csm(directory: Path) -> None:
+    """Wire BAR2 +0x610..+0x63C accel2d register hooks cleanly into AuroraCsm."""
+    mach_path = directory / "AuroraCsmMachine.h"
+    dev_path = directory / "AuroraCsmDevices.c"
+    if mach_path.is_symlink() or not mach_path.is_file():
+        agx.fail("missing AuroraCsmMachine.h for accel2d")
+    if dev_path.is_symlink() or not dev_path.is_file():
+        agx.fail("missing AuroraCsmDevices.c for accel2d")
+
+    mach = mach_path.read_text(encoding="utf-8")
+    if "G7_ACCEL2D_STATE" in mach:
+        agx.fail("AuroraCsmMachine.h already contains accel2d hooks")
+    mach = agx.replace_exact(
+        mach,
+        '#include "AuroraCsmTypes.h"\n',
+        '#include "AuroraCsmTypes.h"\n' + ACCEL2D_STATE_TYPEDEF,
+        "accel2d_state_typedef",
+    )
+    mach = agx.replace_exact(
+        mach,
+        "  CSM_U64  WddmVsyncNextNs;     // Next virtual 60 Hz VSync timestamp when bit1 enabled\n",
+        "  CSM_U64  WddmVsyncNextNs;     // Next virtual 60 Hz VSync timestamp when bit1 enabled\n"
+        "#ifdef G7_ACCEL2D\n"
+        "  G7_ACCEL2D_STATE G7Accel2d;\n"
+        "#endif\n",
+        "accel2d_vga_field",
+    )
+    mach_path.write_text(mach, encoding="utf-8")
+
+    dev = dev_path.read_text(encoding="utf-8")
+    if "G7Accel2d.inc" in dev:
+        agx.fail("AuroraCsmDevices.c already contains accel2d hooks")
+    dev = agx.replace_exact(
+        dev,
+        "CSM_BOOL\nCsmVgaWddmMmio (",
+        '#ifdef G7_ACCEL2D\n#include "G7Accel2d.inc"\n#endif\n\nCSM_BOOL\nCsmVgaWddmMmio (',
+        "accel2d_devices_include",
+    )
+    tri_cond = "  if (Off < 0x600u || (Off > 0x60Cu && Off < G7_TRI_BASE) || (Off & 3u) != 0u ||\n"
+    plain_cond = "  if (Off < 0x600u || Off > 0x60Cu || (Off & 3u) != 0u ||\n"
+    if tri_cond in dev:
+        dev = agx.replace_exact(
+            dev,
+            tri_cond,
+            "#ifdef G7_ACCEL2D\n"
+            "  if (Off < 0x600u || (Off > 0x63Cu && Off < G7_TRI_BASE) || (Off & 3u) != 0u ||\n"
+            "#else\n"
+            + tri_cond +
+            "#endif\n",
+            "accel2d_mmio_range_tri",
+        )
+    else:
+        dev = agx.replace_exact(
+            dev,
+            plain_cond,
+            "#ifdef G7_ACCEL2D\n"
+            "  if (Off < 0x600u || Off > 0x63Cu || (Off & 3u) != 0u ||\n"
+            "#else\n"
+            + plain_cond +
+            "#endif\n",
+            "accel2d_mmio_range_plain",
+        )
+    bar2_anchor = (
+        "  Bar2 = CsmReadLe32 (D->Cfg + 0x18) & 0xFFFFF000u;\n"
+        "  if ((CSM_U64)Bar2 != (Addr - (CSM_U64)Off)) {\n"
+        "    CsmDevUnlock (M);\n"
+        "    return CSM_FALSE;\n"
+        "  }\n\n"
+    )
+    dev = agx.replace_exact(
+        dev,
+        bar2_anchor,
+        bar2_anchor + ACCEL2D_MMIO_DISPATCH,
+        "accel2d_mmio_dispatch",
+    )
+    dev_path.write_text(dev, encoding="utf-8")
+
+    for src in (
+        HERE / "G7Accel2d.inc",
+        HERE / "G7Accel2dService.inc",
+        HERE.parents[2] / "drivers/graphics/wddm/accel2d_abi.h",
+    ):
+        shutil.copyfile(src, directory / src.name)
+
+
+def patch_host(overlay, triangle=False, combined=False, accel2d=False):
     if combined and not triangle:
         agx.fail("combined profile requires triangle=True")
+    if accel2d and triangle and not combined:
+        agx.fail("accel2d requires desktop present (VM_present)")
     host = overlay / "AuroraCsmUefiHost.c"
     if host.is_symlink() or not host.is_file():
         agx.fail("missing AuroraCsmUefiHost.c in overlay")
@@ -217,6 +347,19 @@ def patch_host(overlay, triangle=False, combined=False):
                        "  (VOID)QueryAuraCsmCaps (NULL, NULL, NULL);\n"
                        "  CSM_U32 Count = G7PollFirmwareInput (Ctx, Events, MaxEvents);\n",
                        "service idle firmware")
+    if accel2d:
+        bsp_disk_done = "    __atomic_store_n (&H->BspDiskReq.State, 2u, __ATOMIC_RELEASE);\n  }\n}\n"
+        text = replace(
+            text,
+            bsp_disk_done,
+            "    __atomic_store_n (&H->BspDiskReq.State, 2u, __ATOMIC_RELEASE);\n"
+            "  }\n"
+            "  if (H->Machine != NULL) {\n"
+            "    G7Accel2dService (H->Machine);\n"
+            "  }\n"
+            "}\n",
+            "accel2d bsp service",
+        )
 
     # Post-transform fail-closed safety audits.
     if text.count("{") - text.count("}") != orig.count("{") - orig.count("}"):
@@ -268,10 +411,13 @@ def patch_host(overlay, triangle=False, combined=False):
     return profile
 
 
-def compose_desktop(source, output, glass, shaders, render_shaders=None, *, triangle=False):
+def compose_desktop(source, output, glass, shaders, render_shaders=None, *, triangle=False,
+                    accel2d=False):
     if render_shaders is not None and not triangle:
         agx.fail("render shader directory requires triangle=True")
     combined = bool(triangle and render_shaders is not None)
+    if accel2d and triangle and not combined:
+        agx.fail("accel2d requires --agx-present (VM_present)")
     overlay = output / "overlay"
     agx.verify_mu_export(source)
     agx.ensure_no_symlinks(overlay, "overlay")
@@ -308,8 +454,11 @@ def compose_desktop(source, output, glass, shaders, render_shaders=None, *, tria
     else:
         receipt = verify_bundle(shaders)
         includes.extend([HERE / "g7_present.h", HERE / "G7PresentFrame.inc"])
-    profile = patch_host(overlay, triangle, combined=combined)
-    agx.patch_inf(source / agx.CSM_REL / "AuroraCsm.inf", overlay / "AuroraCsm.inf")
+    if accel2d:
+        patch_accel2d_csm(overlay)
+    profile = patch_host(overlay, triangle, combined=combined, accel2d=accel2d)
+    agx.patch_inf(source / agx.CSM_REL / "AuroraCsm.inf", overlay / "AuroraCsm.inf",
+                  accel2d=accel2d)
     if profile == "trial-console" and ((not triangle) or combined):
         includes.append(HERE / "G7PresentBench.inc")
     for path in includes:
@@ -324,6 +473,7 @@ def compose_desktop(source, output, glass, shaders, render_shaders=None, *, tria
             shader_dir=shaders,
             render_shader_dir=render_shaders if combined else None,
             sm2_pin=SM2_BUNDLE_SHA256 if sm2 else None,
+            accel2d=accel2d,
             work_dir=Path(tmp), overlay_dir=overlay, tools=agx.resolve_tools())
     audit = dict(
         target="j516c",
@@ -346,4 +496,6 @@ def compose_desktop(source, output, glass, shaders, render_shaders=None, *, tria
             audit["sm2_bundle_sha256"] = SM2_BUNDLE_SHA256
     elif triangle:
         audit["native_triangles"] = True
+    if accel2d:
+        audit["accel2d"] = True
     (output / "desktop.json").write_text(json.dumps(audit, indent=2) + "\n")

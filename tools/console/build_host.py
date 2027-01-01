@@ -12,9 +12,12 @@ FW = ROOT / "firmware"
 GPU = FW / "agx/present"
 sys.path.insert(0, str(FW))
 from prepare import CSM, compose
+from agx.present.desktop import patch_accel2d_csm
 
 
-def build(source, out, *, wddm_irq=False, triangles=False):
+def build(source, out, *, wddm_irq=False, triangles=False, accel2d=False):
+    if accel2d and not (wddm_irq and triangles):
+        raise ValueError("--accel2d requires --wddm-irq and --triangles")
     if out.is_relative_to(ROOT) or out.is_relative_to(source):
         raise ValueError("choose a new private directory outside the repositories")
     out.mkdir(mode=0o700)
@@ -50,6 +53,7 @@ static void HostPresentFb(void *Ctx, const CSM_U32 *Pixels, CSM_U32 W, CSM_U32 H
             raise ValueError(f"unmatched host adapter: {old}")
         code = code.replace(old, new)
     metal_flags = []
+    csm_flags = []
     if triangles:
         glue = FW / "agx/host"
         subprocess.run(["git", "apply", glue / "triangle.patch"], cwd=host, check=True)
@@ -68,11 +72,35 @@ static void HostPresentFb(void *Ctx, const CSM_U32 *Pixels, CSM_U32 W, CSM_U32 H
             if code.count(old) != 1:
                 raise ValueError(f"unmatched triangle hook: {old}")
             code = code.replace(old, new)
+    if accel2d:
+        patch_accel2d_csm(host)
+        shutil.copyfile(HERE / "g7_2d.metal", out / "g7_2d.metal")
+        metal_flags.extend(["-DG7_HOST_ACCEL2D"])
+        csm_flags.extend(["-DG7_ACCEL2D", "-DG7_HOST_ACCEL2D"])
+        for old, new in (
+            ('#include "G7TriangleService.inc"',
+             '#include "G7TriangleService.inc"\n'
+             '#include "G7Accel2dService.inc"\n'
+             'static void HostBspService(void *Ctx) {\n'
+             '  HOST_CTX *H = (HOST_CTX *)Ctx;\n'
+             '  if (!H || !H->Machine || CsmGetVcpuId() != 0u) return;\n'
+             '  extern void GxpPortService(CSM_MACHINE *);\n'
+             '  GxpPortService(H->Machine);\n'
+             '  G7Accel2dService(H->Machine);\n'
+             '}'),
+            ("Ops.PollInput = HostPollInput;",
+             "Ops.PollInput = HostPollInput;\n  Ops.BspService = HostBspService;"),
+            ("M->Vga.G7TriangleState = G7_TRI_IDLE;",
+             "M->Vga.G7TriangleState = G7_TRI_IDLE;\n  G7Accel2dHostInit(M);"),
+        ):
+            if code.count(old) != 1:
+                raise ValueError(f"unmatched accel2d hook: {old}")
+            code = code.replace(old, new)
     main.write_text(code)
     subprocess.run(["clang", "-O3", "-fobjc-arc", "-Wall", "-Wextra", "-Werror",
                     *metal_flags, "-I", GPU, "-c", HERE / "metal.m", "-o", out / "metal.o"], check=True)
     parts = "Core Mmu HwMmu Cpu SseFpu JitA64 Devices NetPxe AudioUsb Storage Acpi Bios Uefi"
-    subprocess.run(["clang", "-O3", "-DAURORA_CSM_HOST", "-I.", "-I", HERE, "-I", FW / "nvme",
+    subprocess.run(["clang", "-O3", "-DAURORA_CSM_HOST", *csm_flags, "-I.", "-I", HERE, "-I", FW / "nvme",
                     *(f"AuroraCsm{unit}.c" for unit in parts.split()), main, out / "metal.o",
                     "-framework", "Metal", "-framework", "Foundation", "-o", out / "bench"],
                    cwd=host, check=True)
@@ -87,7 +115,12 @@ if __name__ == "__main__":
                         help="experimental VGA BAR2 WDDM interrupt and fence registers on IRQ 10")
     parser.add_argument("--triangles", action="store_true",
                         help="test the native triangle mailbox using host Metal")
+    parser.add_argument("--accel2d", action="store_true",
+                        help="enable BAR2 +0x610..+0x63C GPU 2D/Quad/Blur8 offload via host Metal")
     args = parser.parse_args()
     if args.triangles and not args.wddm_irq:
         parser.error("--triangles requires --wddm-irq")
-    build(args.source.resolve(), args.out.resolve(), wddm_irq=args.wddm_irq, triangles=args.triangles)
+    if args.accel2d and not (args.wddm_irq and args.triangles):
+        parser.error("--accel2d requires --wddm-irq and --triangles")
+    build(args.source.resolve(), args.out.resolve(), wddm_irq=args.wddm_irq,
+          triangles=args.triangles, accel2d=args.accel2d)

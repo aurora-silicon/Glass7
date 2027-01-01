@@ -126,18 +126,29 @@ void g7_metal_frame(const uint32_t *src, uint32_t w, uint32_t h, uint32_t pitch)
     }
 }
 
+#ifdef G7_HOST_ACCEL2D
+void g7_metal_2d_report(void);
+#endif
+
 void g7_metal_report(void)
 {
-    if (!source)
-        return;
-    struct g7_present p;
-    require_ok(g7_present_region(&p, old_w, old_h, old_w, source.length,
-                                 WIDTH, HEIGHT, STRIDE, panel.length, 0, old_h));
-    verify(p);
-    fprintf(stderr, "[G7GPU] frames=%u partial=%u skipped=%u verified=%u pixels=%llu gpu_ns=%llu\n",
-            frames, partial, skipped, verified, pixels, gpu_ns);
+    if (source) {
+        struct g7_present p;
+        require_ok(g7_present_region(&p, old_w, old_h, old_w, source.length,
+                                     WIDTH, HEIGHT, STRIDE, panel.length, 0, old_h));
+        verify(p);
+        fprintf(stderr, "[G7GPU] frames=%u partial=%u skipped=%u verified=%u pixels=%llu gpu_ns=%llu\n",
+                frames, partial, skipped, verified, pixels, gpu_ns);
+    }
+#ifdef G7_HOST_ACCEL2D
+    g7_metal_2d_report();
+#endif
 }
 
 #ifdef G7_HOST_TRIANGLES
 #include "triangle.inc"
+#endif
+
+#ifdef G7_HOST_ACCEL2D
+#include "accel2d.inc"
 #endif

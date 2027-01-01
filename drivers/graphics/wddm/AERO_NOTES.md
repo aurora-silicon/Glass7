@@ -183,3 +183,71 @@ On J516c, pre- and post-trial verification confirmed the partition map,
 boot hashes, and all 49,938 live blocks of the installed Windows disk
 remained byte-identical. The temporary `G7W168` files were removed and
 the installed 1728×1117 desktop was restored and verified over USB.
+
+## NEON SSE2 JIT Acceleration & Native G15C GPU 2D/Quad/Blur8 Offload (`aero15` / `board70`)
+
+To close the performance gap between software rasterization under Aurora CSM
+and QEMU TCG, two complementary acceleration tracks were implemented and
+verified end to end across QEMU TCG, Aurora Metal CSM, and bare-metal J516c:
+
+* **Track A — Aurora CSM ARM64 NEON SSE/SSE2/SSE3 JIT Lowering**
+  ([JIT_SSE_NEON_FAILURE_MODES.md](../../../firmware/JIT_SSE_NEON_FAILURE_MODES.md),
+  [jit-sse-neon.patch](../../../firmware/jit-sse-neon.patch),
+  [prepare.py](../../../firmware/prepare.py)):
+  * Raised `JIT_NUM_PINNED_XMMS` from 8 to 16 (`XMM0..15 -> V16..V31`) and
+    added exact ARM64 NEON lowerings for all previously-bailing SSE/SSE2/SSE3
+    instructions (`MIN/MAX*`, `CMP*`, `SHUF*`, `PSHUF*`, `MOVLPS/LPD/HPS/HPD/HLPS/LHPS/DDUP/SLDUP/SHDUP/NTPS/NTPD`,
+    `LDDQU`, `CVTDQ2PD/CVTTPD2DQ/CVTPD2DQ`, immediate & variable packed shifts
+    `PSLL*/PSRL*/PSRA*/PSLLDQ/PSRLDQ`, `PUNPCK*`, `PACK*`, `PADD*/PSUB*`
+    including saturating variants, `PMIN*/PMAX*/PAVG*/PSADBW/PCMPEQ*/PCMPGT*`,
+    `PMULLW/HW/HUW/MADDWD/MULUDQ`, `MOVMSKPS/PD`, `PMOVMSKB`, `PINSRW/PEXTRW`,
+    `SQRT*`, `RCP*`, `RSQRT*`, `ADDSUB*/HADD*/HSUB*`).
+  * Fixed superblock prescan bounds in `JitPrescanFlagLiveness` so long SSE
+    blocks cannot drop `RFLAGS` live-outs across the 64-instruction boundary.
+  * Differential JIT-vs-interpreter verifier passed 4,198 / 4,198 cases;
+    Track A alone raised Aurora Metal CSM `winsat dwm` from `94.70 MB/s` to
+    `381.16 MB/s` (**4.02×**) and cut `D3DCHECK` from `36.6 s` to `17.6 s`.
+
+* **Track B — Native G15C & Host Metal GPU 2D/Quad/Blur8 Offload**
+  ([ACCEL2D_FAILURE_MODES.md](../../../firmware/agx/ACCEL2D_FAILURE_MODES.md),
+  [accel2d_abi.h](accel2d_abi.h),
+  [g7_2d_submit.c](../../../firmware/agx/present/g7_2d_submit.c),
+  [accel2d.inc](../../../tools/console/accel2d.inc)):
+  * Disjoint BAR2 `+0x610..+0x63C` (`G7_2D_ID = 0x47373244`) descriptor
+    mailbox serviced strictly on BSP (`G7Accel2dService`), backed by a
+    dedicated 80 MiB 16 KiB-aligned GPU arena (64 MiB LRU surface cache +
+    16 MiB self-overlap scratch) attached to `VM_present`'s compute queue
+    (`q_cp`) without altering the 137-draw `VM_render` triangle contract.
+  * Three deterministic offline Mesa AGX3B compute shaders (`g7_2d_blt.comp`,
+    `g7_2d_quad.comp`, `g7_2d_blur8.comp`; 22,208 B total, zero scratch,
+    zero `0x100000000` speculative loads) with a 1:1 host Metal twin
+    (`tools/console/g7_2d.metal`).
+  * WDDM KMD/UMD batching (`G7_RENDER_2D_MAGIC` via `pfnRenderCb` -> `G7Render`
+    -> `G7Patch` -> `G7SubmitCommand`) offloading `StretchRect`/`Blt`, clears,
+    `SOLID`/`TEX`/`TEX_MUL` textured/blended quads, and 2..8-tap Aero Glass
+    Gaussian blur passes.
+  * Live Win32k GDI redirection (`D3DKMDT_STANDARDALLOCATION_GDISURFACE`) and
+    Primary VRAM coherency (`CPU_DIRTY` refresh + `SYNC_AFTER` writeback),
+    honest `D3DQUERYTYPE_EVENT` VidSch GPU fence synchronization
+    (`umd_accel2d_wait_idle`), lock-order-safe `SYNC_READ` before `pfnLockCb`,
+    and a `G7InterruptRoutine` ack-before-read fix eliminating lost DMA fences
+    under rapid GPU submissions (plus WDDM TDR `G7ResetFromTimeout` /
+    `G7RestartFromTimeout` recovery).
+
+### Combined Verification Results (`aero15` / `board70`)
+
+| Metric | `aero10` Baseline (J516c `board68`) | Track A Only (Metal CSM `jitneon01`) | Track A+B QEMU TCG (`aero15`) | Track A+B Aurora Metal CSM (`aero15`) | Track A+B Physical J516c M3 Max (`board70`, RAM-only) |
+| --- | --- | --- | --- | --- | --- |
+| Genuine `winsat dwm` (honest Event Query fence) | `119.31 MB/s` | `381.16 MB/s` | `735.19 MB/s` | `5,915.47 MB/s` | **`12,301.40 MB/s`** (**103.1×** vs `board68`) |
+| `D3DCHECK` wall time | `24,672 ms` | `17,578 ms` | `6,318 ms` | `15,250 ms` | **`6,265 ms`** (**3.94×** vs `board68`) |
+| `[G72D]` GPU batches / ops (`faults=0`) | n/a | n/a | CPU fallback | `2,990` / `7,190` (`blt=2817 quad=4153 blur=220`, `128.7 ms`) | **`4,798` / `37,375`** (`blt=1935 quad=35087 blur=353 sync=1606`, `3.286 s`, `faults=0`) |
+| `D3DCHECK glass` (`opq=0`, `occ=0`) | `dr=194 db=173 ok=1` | `dr=194 db=173 ok=1` | `dr=194 db=173 ok=1` | `dr=194 db=173 ok=1` | **`dr=194 db=173 ok=1`** |
+| `G7GLASS` (`composition=1 opaque=0`) | `red=132 blue=110` | `red=132 blue=110` | `red=132 blue=110` | `red=132 blue=110` | **`red=132 blue=110 verified=1`** |
+| Native AGX draws (`2,062` primitives) | `137/137` (`g15c-ta-fs`) | `137/137` (`host-metal`) | CPU fallback | `137/137` (`host-metal`, `peak=4`) | **`137/137`** (`g15c-ta-fs`, `native_agx=true`, `peak=4`) |
+| GPU desktop presentation | `720` frames (`11` verified) | `scanout_pattern=true` | `G7GFX` 5/5 | `scanout_pattern=true` | **`720` frames (`11` verified)** |
+| `receipt.py` (all required flags) | **PASS** | **PASS** | **PASS** | **PASS** (13 flags) | **PASS** (13 flags, `--require-combined --require-sm2`) |
+
+On J516c (`board70`), pre- and post-trial verification confirmed the partition
+map, boot hashes, and all 50,051 live blocks of the installed Windows disk
+remained byte-identical. The temporary `G7W170` files were removed and the
+installed 1728×1117 desktop was restored and verified over USB.

@@ -488,6 +488,8 @@ def run_efi_closed_link_probe(
     core_dir: Path,
     work_dir: Path,
     mode: str,
+    *,
+    accel2d: bool = False,
 ) -> dict:
     probe_obj = work_dir / "g7_agx_efi_link_probe.obj"
     efi_path = work_dir / "g7_agx_link_probe.efi"
@@ -503,6 +505,7 @@ def run_efi_closed_link_probe(
         tools["clang"],
         *TARGET_CFLAGS,
         f"-DG7_AGX_MODE={mode_id}",
+        *(("-DG7_ACCEL2D=1",) if accel2d else ()),
         "-I", str(HERE / "include/freestanding"),
         "-I", str(HERE / "include"),
         "-I", str(core_dir),
@@ -598,6 +601,19 @@ def run_efi_closed_link_probe(
             "agxw_g15_job_handoff_fast",
             "agxw_g15_boot_replace_context",
         ])
+    if accel2d:
+        required.extend([
+            "g7_agx_alloc_accel2d_pool",
+            "g7_agx_2d_open",
+            "g7_agx_2d_submit_batch",
+            "g7_agx_2d_sync",
+            "g7_agx_2d_is_faulted",
+            "g7_agx_2d_get_telemetry",
+            "g7_2d_open",
+            "g7_2d_submit_batch",
+            "g7_2d_sync",
+            "g7_2d_close",
+        ])
     missing = [
         sym for sym in required
         if not re.search(rf"(?<![A-Za-z0-9_]){re.escape(sym)}(?![A-Za-z0-9_])", map_text)
@@ -622,6 +638,7 @@ def build_agx_library(
     shader_dir: Path | None,
     render_shader_dir: Path | None = None,
     sm2_pin: str | None = None,
+    accel2d: bool = False,
     work_dir: Path,
     overlay_dir: Path,
     tools: dict[str, str],
@@ -662,6 +679,10 @@ def build_agx_library(
     ]
     if mode in ("present", "combined"):
         base_inc.append(HERE / "present")
+    if accel2d:
+        if mode not in ("present", "combined"):
+            fail("accel2d requires present or combined mode")
+        base_inc.append(GLASS7_ROOT / "drivers/graphics/wddm")
     upstream_deps: set[Path] = set()
     objs: list[Path] = []
 
@@ -707,6 +728,8 @@ def build_agx_library(
         compile_one(HERE / "render/g7_depth_probe.c")
     if mode in ("present", "combined"):
         compile_one(HERE / "present/g7_present_submit.c")
+    if accel2d:
+        compile_one(HERE / "present/g7_2d_submit.c")
 
     # Desktop composition has its own RAM-only admission and cannot be
     # selected through the single-CPU pre-guest self-test interface.
@@ -719,7 +742,8 @@ def build_agx_library(
     compile_one(
         HERE / "host/g7_agx_platform.c",
         ("-march=armv8.5-a", f"-DG7_AGX_MODE={mode_id}",
-         *(("-DG7_PINNED_SM2=1",) if sm2_pin else ())),
+         *(("-DG7_PINNED_SM2=1",) if sm2_pin else ()),
+         *(("-DG7_ACCEL2D=1",) if accel2d else ())),
     )
 
     for rel in LIBC_SOURCES:
@@ -731,7 +755,9 @@ def build_agx_library(
     run_checked([tools["llvm_ar"], "rcs", str(lib_path), *(str(o) for o in objs)])
     os.chmod(lib_path, 0o600)
 
-    efi_probe = run_efi_closed_link_probe(tools, lib_path, core_dir, work_dir, mode)
+    efi_probe = run_efi_closed_link_probe(
+        tools, lib_path, core_dir, work_dir, mode, accel2d=accel2d,
+    )
 
     lib_meta = {
         "library": "G7Agx.lib",
@@ -746,14 +772,15 @@ def build_agx_library(
     return lib_meta, efi_probe, referenced_upstream
 
 
-def patch_inf(inf_src: Path, inf_dst: Path) -> None:
+def patch_inf(inf_src: Path, inf_dst: Path, *, accel2d: bool = False) -> None:
     text = inf_src.read_text(encoding="utf-8")
     if "G7Agx.lib" in text:
         fail("AuroraCsm.inf already links G7Agx.lib")
+    extra_cc = " -DG7_ACCEL2D" if accel2d else ""
     text = replace_exact(
         text,
         "  CLANGPDB:*_*_AARCH64_CC_FLAGS = -O3 -Wno-unused-function -Wno-unused-variable",
-        "  CLANGPDB:*_*_AARCH64_CC_FLAGS = -O3 -Wno-unused-function -Wno-unused-variable\n\n"
+        f"  CLANGPDB:*_*_AARCH64_CC_FLAGS = -O3 -Wno-unused-function -Wno-unused-variable{extra_cc}\n\n"
         "  CLANGPDB:*_*_AARCH64_DLINK_FLAGS = $(WORKSPACE)/Silicon/Apple/AppleSiliconPkg/Application/AuroraCsm/G7Agx.lib",
         "inf_dlink_g7agx",
     )

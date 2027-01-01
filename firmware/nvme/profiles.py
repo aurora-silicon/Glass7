@@ -11,6 +11,7 @@ OPTIONS = {
     "--worker-wake": "reserve idle CPU grants for a mid-window wakeup",
     "--ide-only": "present the Windows disk only on its PIIX IDE controller",
     "--fast-display": "experimental NEON updates for native display output",
+    "--accel2d": "experimental BAR2 +0x610..+0x63C GPU 2D/Quad/Blur8 compute offload",
 }
 
 
@@ -49,6 +50,15 @@ def validate_options(parser, args):
     elif args.agx_triangle and (args.fast_display or not args.wddm_irq or
                                 not args.adaptive_cooling or not args.trial_console or args.live_status):
         parser.error("--agx-triangle needs --trial-console --adaptive-cooling --wddm-irq and CPU scanout")
+    if args.accel2d:
+        if (not args.wddm_irq or not args.agx_present or args.fast_display or
+                args.live_status or args.live_control or not args.trial_console or
+                not args.adaptive_cooling):
+            parser.error(
+                "--accel2d requires RAM-only --agx-present --trial-console "
+                "--adaptive-cooling --wddm-irq and excludes "
+                "--fast-display/--live-status/--live-control"
+            )
     if args.agx_present and (args.fast_display or not args.adaptive_cooling):
         parser.error("--agx-present requires --adaptive-cooling and excludes --fast-display")
     if args.live_control and not args.live_status:

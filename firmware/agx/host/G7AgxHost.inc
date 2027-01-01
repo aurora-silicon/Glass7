@@ -12,6 +12,13 @@ static BOOLEAN G7AgxAdmitted;
 #if G7_AGX_MODE_ID == 4
 static UEFI_CSM_HOST_CTX *G7PresentHost;
 extern int g7_agx_idle (void);
+#ifdef G7_ACCEL2D
+static BOOLEAN G7Accel2dReported;
+void g7_agx_log (const char *phase, UINT64 a, UINT64 b, UINT64 c);
+STATIC BOOLEAN G7PresentReady (VOID);
+STATIC VOID G7PresentAbort (VOID);
+#include "G7Accel2dService.inc"
+#endif
 #endif
 
 extern int g7_agx_start (const UINT64 *ranges);
@@ -234,6 +241,18 @@ static VOID G7AgxSelfTest (UEFI_CSM_HOST_CTX *H) {
     int rc = g7_agx_run_selftest ();
 #if G7_AGX_MODE_ID == 4
     if (rc == 0) {
+#ifdef G7_ACCEL2D
+      UINT32 Rc2d = G7Accel2dUefiInit (H->Machine);
+      if (Rc2d != G7_2D_OK) {
+        g7_agx_log ("accel2d-open-failed", Rc2d, 0, 0);
+        G7AgxAdmitted = FALSE;
+        g7_agx_stop ();
+        g7_agx_log ("selftest-done", (UINT64)G7_AGX_MODE_ID, 0ULL, (UINT64)Rc2d);
+        return;
+      }
+      UINT32 Verified2d = 0u;
+      g7_agx_2d_get_telemetry (NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, &Verified2d);
+#endif
       G7PresentHost = H;
 #ifdef G7_COMBINED_PRESENT_TRIANGLE
       g7_agx_log ("desktop-ready", H->GopW, H->GopH, H->FbStride);
@@ -244,6 +263,9 @@ static VOID G7AgxSelfTest (UEFI_CSM_HOST_CTX *H) {
       g7_agx_log ("triangle-ready", 128, 128, G7_TRI_MAX_DRAWS);
 #else
       g7_agx_log ("desktop-ready", H->GopW, H->GopH, H->FbStride);
+#endif
+#ifdef G7_ACCEL2D
+      g7_agx_log ("accel2d-ready", G7_2D_POOL_MB, Verified2d, 0);
 #endif
       return;
     }
@@ -257,10 +279,26 @@ static VOID G7AgxSelfTest (UEFI_CSM_HOST_CTX *H) {
 #if G7_AGX_MODE_ID == 4
 STATIC VOID G7PresentAbort (VOID) {
   if (CsmGetVcpuId () != 0u) return;
+#ifdef G7_ACCEL2D
+  if (G7PresentHost && !G7Accel2dReported) {
+    UINT32  Batches = 0u, Ops = 0u, Blt = 0u, Quad = 0u, Blur = 0u, SyncOps = 0u, Faults = 0u;
+    UINT64  GpuUs = 0ULL;
+    G7Accel2dReported = TRUE;
+    g7_agx_2d_get_telemetry (&Batches, &Ops, &Blt, &Quad, &Blur, &SyncOps, &Faults, &GpuUs, NULL);
+    DEBUG ((DEBUG_ERROR,
+            "[G72D] batches=%u ops=%u blt=%u quad=%u blur=%u sync=%u faults=%u gpu_us=%llu\r\n",
+            Batches, Ops, Blt, Quad, Blur, SyncOps, Faults, GpuUs));
+  }
+#endif
   if (G7PresentHost) {
-#ifdef G7_NATIVE_TRIANGLES
+#if defined(G7_NATIVE_TRIANGLES) || defined(G7_ACCEL2D)
     CsmDevLock (G7PresentHost->Machine);
+#ifdef G7_NATIVE_TRIANGLES
     G7PresentHost->Machine->Vga.G7TriangleState = G7_TRI_FAULT;
+#endif
+#ifdef G7_ACCEL2D
+    __atomic_store_n (&G7PresentHost->Machine->Vga.G7Accel2d.Status, G7_2D_STATUS_FAULT, __ATOMIC_RELEASE);
+#endif
     CsmDevUnlock (G7PresentHost->Machine);
 #endif
     G7PresentHost->LastFrameValid = FALSE;
