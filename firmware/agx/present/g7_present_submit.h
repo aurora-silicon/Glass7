@@ -85,6 +85,22 @@ struct g7_present_submit_status {
 };
 
 struct g7_agx_shared_job;
+struct agxw_kernel_uat_mapper;
+
+/* Read-only VM_present handles exported for co-resident compute engines
+ * (e.g., g7_2d_submit) sharing VM_present's 42/42 UAT and q_cp compute queue. */
+struct g7_present_vm_handles {
+    struct agxw_g17_boot          *boot;
+    struct agxw_g17_job           *job;
+    struct g7_agx_shared_job      *shared;
+    struct agxw_kernel_uat_mapper *user_vm;
+    uint32_t                       context;
+    uint64_t                       ttb0;
+    uint64_t                       ttb1;
+};
+
+int g7_present_get_vm_handles(struct g7_present_vm_handles *out);
+void g7_present_mark_faulted(void);
 
 /* Open the single-shot native G15C compute presentation session on a running
  * J516c boot instance. Allocates all private DMA buffers in strict 16 KiB page

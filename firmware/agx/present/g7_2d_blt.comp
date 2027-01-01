@@ -1,0 +1,176 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_scalar_block_layout : require
+
+/* SPDX-License-Identifier: MIT
+ * Native G15C (T6031 / AGX3B / HAL200) 2D Blt / StretchRect compute shader.
+ *
+ * Matches Glass7 WDDM umd_blt_2d_mapped() and umd_blt_linear_color32() bit-for-bit:
+ *   - 1:1 copy or point stretch with mirror X/Y
+ *   - Bilinear StretchRect using exact integer rational axis math:
+ *       pos = ((idx + 0.5) * sw / dw) - 0.5 = ((2*idx + 1)*sw - dw) / (2*dw)
+ *       w   = (rem * 256 + dw) / (2 * dw), rounded +32768 >> 16 per channel
+ *   - X8R8G8B8 / force_opaque alpha forcing (0xFF000000)
+ *
+ * All descriptor fields are loaded unconditionally before the single combined
+ * bounds guard so Mesa AGX3 never emits speculative 0x100000000 zero-page loads.
+ */
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(push_constant, scalar) uniform Push {
+    uint64_t desc_va;
+} pc;
+
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer BltDesc {
+    uint64_t self_va; /* +0x00 */
+    uint64_t src_va;  /* +0x08 */
+    uint64_t dst_va;  /* +0x10 */
+    uvec2    s0a;     /* +0x18: src_w, src_h */
+    uvec4    s0b;     /* +0x20: src_pitch_px, dst_w, dst_h, dst_pitch_px */
+    uvec4    s1;      /* +0x30: clip_x0, clip_y0, disp_w, disp_h */
+    uvec4    s2;      /* +0x40: src_x0, src_y0, dst_x0, dst_y0 */
+    uvec4    s3;      /* +0x50: sw, sh, dw, dh */
+    uvec4    s4;      /* +0x60: flags, pad0, pad1, pad2 */
+};
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer PixelReadBuffer {
+    uint pixels[];
+};
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) writeonly buffer PixelWriteBuffer {
+    uint pixels[];
+};
+
+const uint FLAG_LINEAR       = 1u << 0u;
+const uint FLAG_MIRROR_X     = 1u << 1u;
+const uint FLAG_MIRROR_Y     = 1u << 2u;
+const uint FLAG_SRC_XRGB     = 1u << 3u;
+const uint FLAG_DST_XRGB     = 1u << 4u;
+const uint FLAG_FORCE_OPAQUE = 1u << 5u;
+
+void blt_linear_axis(uint dst_idx, uint dst_len, uint src_len, bool mirror,
+                     out uint i0, out uint i1, out uint w) {
+    uint idx = mirror ? (dst_len - 1u - dst_idx) : dst_idx;
+    uint lhs = (2u * idx + 1u) * src_len;
+    uint den = 2u * dst_len;
+    if (src_len <= 1u || lhs <= dst_len) {
+        i0 = 0u;
+        i1 = 0u;
+        w = 0u;
+        return;
+    }
+    uint num = lhs - dst_len;
+    uint max_num = (src_len - 1u) * den;
+    if (num >= max_num) {
+        i0 = src_len - 1u;
+        i1 = src_len - 1u;
+        w = 0u;
+        return;
+    }
+    i0 = num / den;
+    uint rem = num - i0 * den;
+    i1 = i0 + 1u;
+    w = (rem * 256u + dst_len) / den;
+    if (w > 256u) {
+        w = 256u;
+    }
+}
+
+void main() {
+    BltDesc d = BltDesc(pc.desc_va);
+    uint64_t src_va = d.src_va;
+    uint64_t dst_va = d.dst_va;
+    uvec2 s0a = d.s0a;
+    uvec4 s0b = d.s0b;
+    uvec4 s1 = d.s1;
+    uvec4 s2 = d.s2;
+    uvec4 s3 = d.s3;
+    uvec4 s4 = d.s4;
+
+    uint src_pitch_px = s0b.x;
+    uint dst_pitch_px = s0b.w;
+    int  clip_x0      = int(s1.x);
+    int  clip_y0      = int(s1.y);
+    uint disp_w       = s1.z;
+    uint disp_h       = s1.w;
+    int  src_x0       = int(s2.x);
+    int  src_y0       = int(s2.y);
+    int  dst_x0       = int(s2.z);
+    int  dst_y0       = int(s2.w);
+    uint sw           = s3.x;
+    uint sh           = s3.y;
+    uint dw           = s3.z;
+    uint dh           = s3.w;
+    uint flags        = s4.x;
+
+    uint gx = gl_GlobalInvocationID.x;
+    uint gy = gl_GlobalInvocationID.y;
+    if (gx >= disp_w || gy >= disp_h || sw == 0u || sh == 0u || dw == 0u || dh == 0u) {
+        return;
+    }
+
+    int px = clip_x0 + int(gx);
+    int py = clip_y0 + int(gy);
+    uint ox = uint(px - dst_x0);
+    uint oy = uint(py - dst_y0);
+
+    bool mirror_x = (flags & FLAG_MIRROR_X) != 0u;
+    bool mirror_y = (flags & FLAG_MIRROR_Y) != 0u;
+    bool do_linear = ((flags & FLAG_LINEAR) != 0u) && (sw != dw || sh != dh);
+    uint alpha_or = ((flags & (FLAG_SRC_XRGB | FLAG_DST_XRGB | FLAG_FORCE_OPAQUE)) != 0u)
+                        ? 0xFF000000u : 0u;
+
+    PixelReadBuffer src = PixelReadBuffer(src_va);
+    PixelWriteBuffer dst = PixelWriteBuffer(dst_va);
+
+    uint out_px;
+    if (!do_linear) {
+        uint ux = (ox * sw) / dw;
+        uint uy = (oy * sh) / dh;
+        if (mirror_x) ux = sw - 1u - ux;
+        if (mirror_y) uy = sh - 1u - uy;
+        uint sx = uint(src_x0) + ux;
+        uint sy = uint(src_y0) + uy;
+        out_px = src.pixels[sy * src_pitch_px + sx] | alpha_or;
+    } else {
+        uint x0, x1, wx;
+        uint y0, y1, wy;
+        blt_linear_axis(ox, dw, sw, mirror_x, x0, x1, wx);
+        blt_linear_axis(oy, dh, sh, mirror_y, y0, y1, wy);
+
+        uint sx0 = uint(src_x0) + x0;
+        uint sx1 = uint(src_x0) + x1;
+        uint sy0 = uint(src_y0) + y0;
+        uint sy1 = uint(src_y0) + y1;
+
+        uint row0 = sy0 * src_pitch_px;
+        uint row1 = sy1 * src_pitch_px;
+        uint p00 = src.pixels[row0 + sx0];
+        uint p10 = src.pixels[row0 + sx1];
+        uint p01 = src.pixels[row1 + sx0];
+        uint p11 = src.pixels[row1 + sx1];
+
+        uint iwx = 256u - wx;
+        uint iwy = 256u - wy;
+
+        uint b0 = (p00 & 0xFFu) * iwx + (p10 & 0xFFu) * wx;
+        uint b1 = (p01 & 0xFFu) * iwx + (p11 & 0xFFu) * wx;
+        uint g0 = ((p00 >> 8u) & 0xFFu) * iwx + ((p10 >> 8u) & 0xFFu) * wx;
+        uint g1 = ((p01 >> 8u) & 0xFFu) * iwx + ((p11 >> 8u) & 0xFFu) * wx;
+        uint r0 = ((p00 >> 16u) & 0xFFu) * iwx + ((p10 >> 16u) & 0xFFu) * wx;
+        uint r1 = ((p01 >> 16u) & 0xFFu) * iwx + ((p11 >> 16u) & 0xFFu) * wx;
+        uint a0 = (p00 >> 24u) * iwx + (p10 >> 24u) * wx;
+        uint a1 = (p01 >> 24u) * iwx + (p11 >> 24u) * wx;
+
+        uint ob = (b0 * iwy + b1 * wy + 32768u) >> 16u;
+        uint og = (g0 * iwy + g1 * wy + 32768u) >> 16u;
+        uint or_ = (r0 * iwy + r1 * wy + 32768u) >> 16u;
+        uint oa = (a0 * iwy + a1 * wy + 32768u) >> 16u;
+
+        out_px = ((oa << 24u) | (or_ << 16u) | (og << 8u) | ob) | alpha_or;
+    }
+
+    dst.pixels[uint(py) * dst_pitch_px + uint(px)] = out_px;
+}

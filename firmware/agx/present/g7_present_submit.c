@@ -1736,3 +1736,28 @@ void g7_present_submit_get_status(struct g7_present_submit_status *out)
     out->last_gpu_end = g_psub.last_gpu_end;
     out->last_elapsed_us = g_psub.last_elapsed_us;
 }
+
+int g7_present_get_vm_handles(struct g7_present_vm_handles *out)
+{
+    if (out == NULL)
+        return G7P_SUBMIT_ERR_ARGUMENT;
+    memset(out, 0, sizeof(*out));
+    if (g_psub.faulted || (g_psub.shared != NULL && g_psub.shared->faulted))
+        return G7P_SUBMIT_ERR_FAULT;
+    if (!g_psub.initialized || g_psub.closed ||
+        (g_psub.shared != NULL && g_psub.shared->closed))
+        return G7P_SUBMIT_ERR_STATE;
+    out->boot = g_psub.boot;
+    out->job = psub_job();
+    out->shared = g_psub.shared;
+    out->user_vm = &g_psub.user_vm;
+    out->context = g_psub.context;
+    out->ttb0 = g_psub.ttb0;
+    out->ttb1 = g_psub.ttb1;
+    return G7P_SUBMIT_OK;
+}
+
+void g7_present_mark_faulted(void)
+{
+    g_psub.faulted = 1u;
+}
