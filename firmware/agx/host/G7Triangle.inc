@@ -14,6 +14,7 @@ G7TriangleRegister (CSM_MACHINE *M, CSM_U32 Off, CSM_BOOL Write, CSM_U32 Value)
     if (Off == G7_TRI_BASE) return G7_TRI_ID;
 #if defined(G7_PINNED_SM2) || defined(AURORA_CSM_HOST)
     if (Off == G7_TRI_PROGRAM) return G7_TRI_SM2;
+    if (Off == G7_TRI_SCALE_CAP) return G7_TRI_SCALED;
 #endif
     if (Off == G7_TRI_REQUEST) return Q->submitted;
     if (Off == G7_TRI_DONE) return Q->retired;

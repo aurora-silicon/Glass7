@@ -2,7 +2,7 @@
  * V3 firmware-owned queue. XY stores x | y << 16 in 1/16-pixel units
  * for flat draws. The SM2 program takes untransformed clip coordinates
  * encoded as (coord + 1) * 1024 and two RGB triplets in units of 1/256.
- * It has fixed z=0, w=1, A=1, VS scale=(1/2,1/2,1,1) and PS bias A=0.
+ * It has fixed z=0, w=1, A=1, positive XY scale up to one and PS bias A=0.
  * All offsets are in the private 4 KiB DISPI BAR. No addresses cross it. */
 #ifndef G7_TRIANGLE_H
 #define G7_TRIANGLE_H
@@ -22,6 +22,14 @@
 #define G7_TRI_DIFFUSE     0x668u
 #define G7_TRI_ADD         0x66cu
 #define G7_TRI_SM2         1u
+/* The original program ID implies 1/2 on both axes. An extended ID
+ * packs two independent scales in units of 1/256, biased by -1.
+ * Query separately so either direction of version skew fails closed. */
+#define G7_TRI_SCALE_CAP   0x670u
+#define G7_TRI_SCALED      0x10000u
+#define G7_TRI_SCALE_ID(x,y) (G7_TRI_SCALED | ((x) - 1u) | (((y) - 1u) << 8))
+#define G7_TRI_SCALE_X(p) ((p) == G7_TRI_SM2 ? 128u : (((p) & 255u) + 1u))
+#define G7_TRI_SCALE_Y(p) ((p) == G7_TRI_SM2 ? 128u : ((((p) >> 8) & 255u) + 1u))
 #define G7_TRI_XY          0x680u
 #define G7_TRI_PRESENT     0x740u
 #define G7_TRI_READBACK    0x800u
@@ -51,7 +59,7 @@ static inline unsigned int g7_tri_input_hash(const G7_TRI_COMMAND *cmd)
     return h;
 }
 #define G7_TRI_PROGRAM_OK(c) \
-    ((c)->program == G7_TRI_SM2 ? (((c)->diffuse | (c)->add) >> 24) == 0u : \
+    (((c)->program == G7_TRI_SM2 || ((c)->program >> 16) == 1u) ? (((c)->diffuse | (c)->add) >> 24) == 0u : \
      ((c)->program | (c)->diffuse | (c)->add) == 0u)
 typedef struct {
     G7_TRI_COMMAND cmd;

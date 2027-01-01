@@ -33,7 +33,9 @@ static NTSTATUS G7Escape(IN_CONST_HANDLE hAdapter, IN_CONST_PDXGKARG_ESCAPE e) {
         if (InterlockedCompareExchange(&a->triLock, 1, 0) == 0) {
             NTSTATUS result = STATUS_NOT_SUPPORTED;
             if (TRI_READ(G7_TRI_BASE) == G7_TRI_ID) {
-                if (submit && cmd.program && TRI_READ(G7_TRI_PROGRAM) != cmd.program) {
+                if (submit && cmd.program &&
+                    (TRI_READ(G7_TRI_PROGRAM) != G7_TRI_SM2 ||
+                     (cmd.program != G7_TRI_SM2 && TRI_READ(G7_TRI_SCALE_CAP) != G7_TRI_SCALED))) {
                     result = STATUS_NOT_SUPPORTED;
                 } else if (submit) {
                     UINT next = TRI_READ(G7_TRI_REQUEST) + 1u;

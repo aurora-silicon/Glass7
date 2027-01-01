@@ -3,9 +3,7 @@
  * surface. The GPU result is returned as a lossless transparent/solid mask.
  * Retain the normal CPU path when this device or geometry isn't eligible. */
 #include "triangle.h"
-#define G7D3D_PROGRAMS_ONLY
-#include "../../../tools/d3dprobe/g7d3d_abi.h"
-#undef G7D3D_PROGRAMS_ONLY
+#include "umd_lower.inc"
 
 static volatile LONG g7_tri_lock;
 static UINT g7_tri_receipt[5] = { (UINT)E_NOTIMPL };
@@ -29,34 +27,18 @@ static BOOLEAN umd_tri_rgb(FLOAT r, FLOAT g, FLOAT b, UINT *rgb) {
     return TRUE;
 }
 
-static BOOLEAN umd_sm2_pair(const G7_PIPELINE_STATE *st, const G7_RASTER_CTX *rc) {
-    if ((st->has_viewport && (st->viewport.X || st->viewport.Y ||
-         st->viewport.Width != G7_TRI_EDGE || st->viewport.Height != G7_TRI_EDGE)) ||
-        rc->rt_width != G7_TRI_EDGE || rc->rt_height != G7_TRI_EDGE ||
-        st->vs->words != sizeof(g7d3d_vs20_bytecode) / sizeof(UINT) ||
-        !st->ps || st->ps->words != sizeof(g7d3d_ps20_bytecode) / sizeof(UINT))
-        return FALSE;
-    const FLOAT *scale = st->vs_constants[0];
-    if (scale[0] != 0.5f || scale[1] != 0.5f || scale[2] != 1 || scale[3] != 1) return FALSE;
-    for (UINT j = 0; j < st->vs->words; ++j)
-        if (st->vs->code[j] != g7d3d_vs20_bytecode[j]) return FALSE;
-    for (UINT j = 0; j < st->ps->words; ++j)
-        if (st->ps->code[j] != g7d3d_ps20_bytecode[j]) return FALSE;
-    return TRUE;
-}
-
-static void umd_sm2_fallback(G7_SW_VERT *v) {
-    v->clip_x *= 0.5f;
-    v->clip_y *= 0.5f;
+static void umd_sm2_fallback(G7_SW_VERT *v, UINT program) {
+    v->clip_x *= G7_TRI_SCALE_X(program) / 256.0f;
+    v->clip_y *= G7_TRI_SCALE_Y(program) / 256.0f;
     v->r = umd_clamp01(v->r);
     v->g = umd_clamp01(v->g);
     v->b = umd_clamp01(v->b);
     v->a = umd_clamp01(v->a);
 }
 
-static BOOLEAN umd_encode_sm2(const G7_PIPELINE_STATE *st, const G7_SW_VERT v[3],
+static BOOLEAN umd_encode_sm2(const G7_RASTER_CTX *rc, const G7_SW_VERT v[3],
                               G7_TRI_COMMAND *out) {
-    const FLOAT *bias = st->ps_constants[0];
+    const FLOAT *bias = rc->sm2_bias;
     if (v->a != 1 || bias[3] != 0 ||
         !umd_tri_rgb(v->r, v->g, v->b, &out->diffuse) ||
         !umd_tri_rgb(bias[0], bias[1], bias[2], &out->add)) return FALSE;
@@ -69,7 +51,7 @@ static BOOLEAN umd_encode_sm2(const G7_PIPELINE_STATE *st, const G7_SW_VERT v[3]
             (FLOAT)(INT)x != x || (FLOAT)(INT)y != y) return FALSE;
         out->xy[i] = (UINT)(1024 + (INT)x) | ((UINT)(1024 + (INT)y) << 16);
     }
-    out->program = G7_TRI_SM2;
+    out->program = rc->sm2_program;
     /* Expected readback only. Neither GPU stage takes this as input. */
     out->color = umd_pack_color(v->r + bias[0], v->g + bias[1], v->b + bias[2], 1);
     out->count = 1;
@@ -89,7 +71,7 @@ static BOOLEAN umd_encode_triangle(G7_DEVICE *dev, const G7_RASTER_CTX *rc,
     double area = ((double)v[1].x - v[0].x) * ((double)v[2].y - v[0].y) -
                   ((double)v[1].y - v[0].y) * ((double)v[2].x - v[0].x);
     /* Only deferred SM2 vertices arrive in Y-up coordinates. The
-     * positive uniform scale cannot change winding or clip the input. */
+     * positive XY scale cannot change winding or clip the input. */
     if (st->vs)
         area = ((double)v[1].clip_y - v[0].clip_y) * ((double)v[2].clip_x - v[0].clip_x) -
                ((double)v[1].clip_x - v[0].clip_x) * ((double)v[2].clip_y - v[0].clip_y);
@@ -100,7 +82,7 @@ static BOOLEAN umd_encode_triangle(G7_DEVICE *dev, const G7_RASTER_CTX *rc,
     umd_zero(&t, sizeof(t));
     t.magic = G7_TRI_ID;
     if (st->vs) {
-        if (!umd_encode_sm2(st, v, &t)) return FALSE;
+        if (!umd_encode_sm2(rc, v, &t)) return FALSE;
         *out = t;
         return TRUE;
     }
@@ -170,11 +152,11 @@ static void umd_collect_run(G7_DEVICE *dev, const G7_RASTER_CTX *rc, G7_RUNS *q)
         q->disabled = TRUE;
         for (UINT i = 0; i < cmd.count; ++i) {
             G7_SW_VERT *v = &run->fallback[i * 3u];
-            if (cmd.program == G7_TRI_SM2) {
+            if (cmd.program) {
                 /* Submission already validated W=1, Z=0, full 128x128
                  * viewport and every vertex strictly inside the frustum. */
                 for (UINT k = 0; k < 3; ++k) {
-                    umd_sm2_fallback(&v[k]);
+                    umd_sm2_fallback(&v[k], cmd.program);
                     v[k].x = 63.5f + 64.0f * v[k].clip_x;
                     v[k].y = 63.5f - 64.0f * v[k].clip_y;
                 }

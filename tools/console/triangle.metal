@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Failure modes for the pinned V3 SM2 path:
 // - Flipping clip-space Y (unlike legacy screen-space) mirrors geometry.
-// - Omitting the 0.5x clip XY scale in VS or using z!=0 / w!=1 misplaces or
+// - Omitting the per-draw clip XY scale in VS or using z!=0 / w!=1 misplaces or
 //   clips primitives.
 // - Dividing diffuse/add by 255 instead of 256, dropping smooth color
 //   interpolation, or letting fragment alpha drift from 1.0 breaks exact
@@ -26,11 +26,12 @@ struct G7Sm2Out {
 
 vertex G7Sm2Out g7_sm2_vertex(uint i [[vertex_id]],
                               constant uint *xy [[buffer(0)]],
-                              constant uint &diffuse [[buffer(1)]]) {
+                              constant uint &diffuse [[buffer(1)]],
+                              constant uint2 &scale [[buffer(2)]]) {
     G7Sm2Out out;
-    // Clip-space XY is already Y-up; apply the pinned 0.5x VS scale here.
+    // Clip-space XY is already Y-up; apply the per-draw XY scale here.
     float2 clip = float2(xy[i] & 65535u, xy[i] >> 16) / 1024.0f - 1.0f;
-    out.position = float4(clip * 0.5f, 0.0f, 1.0f);
+    out.position = float4(clip * (float2(scale) / 256.0f), 0.0f, 1.0f);
     out.color = float4(float3((diffuse >> 16) & 255u,
                               (diffuse >> 8) & 255u,
                               diffuse & 255u) / 256.0f,

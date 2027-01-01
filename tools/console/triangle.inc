@@ -72,8 +72,10 @@ int g7_agx_triangle(G7_TRIANGLE *t)
         id<MTLCommandBuffer> cmd = [queue commandBuffer];
         id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:pass];
         require_ok(enc != nil);
-        if (t->cmd.program == G7_TRI_SM2) {
+        if (t->cmd.program) {
             [enc setRenderPipelineState:raster_sm2];
+            uint32_t scale[2] = {G7_TRI_SCALE_X(t->cmd.program), G7_TRI_SCALE_Y(t->cmd.program)};
+            [enc setVertexBytes:scale length:sizeof(scale) atIndex:2];
             [enc setVertexBytes:t->cmd.xy length:3u * t->cmd.count * sizeof(uint32_t) atIndex:0];
             [enc setVertexBytes:&t->cmd.diffuse length:sizeof(t->cmd.diffuse) atIndex:1];
             [enc setFragmentBytes:&t->cmd.add length:sizeof(t->cmd.add) atIndex:0];
@@ -108,9 +110,12 @@ int g7_agx_triangle(G7_TRIANGLE *t)
             hash = (hash ^ words[i]) * 16777619u;
         }
         fprintf(stderr, "[G7METAL] seq=%u color=%08x pixels=%u mask=%08x\n", ++seq, t->cmd.color, n, hash);
-        if (t->cmd.program == G7_TRI_SM2) {
+        if (t->cmd.program) {
             fprintf(stderr, "[G7SM2] fence=%u diffuse=%08x add=%08x\n",
                     seq, t->cmd.diffuse, t->cmd.add);
+            if (t->cmd.program != G7_TRI_SM2)
+                fprintf(stderr, "[G7SCALE] fence=%u x=%u y=%u\n", seq,
+                        G7_TRI_SCALE_X(t->cmd.program), G7_TRI_SCALE_Y(t->cmd.program));
             fprintf(stderr, "[G7INPUT] fence=%u vertices=%u xy=%08x\n",
                     seq, 3u * t->cmd.count, g7_tri_input_hash(&t->cmd));
         }

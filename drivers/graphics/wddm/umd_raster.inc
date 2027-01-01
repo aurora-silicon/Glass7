@@ -1136,7 +1136,7 @@ static BOOLEAN umd_fetch_vertex(const G7_PIPELINE_STATE *st, const G7_VLAYOUT *v
             }
         }
 
-        /* For the pinned pair, retain the actual v0 and v1 register values.
+        /* For a lowered pair, retain the actual v0 and v1 register values.
          * Let the GPU perform the MUL. The fallback consumes this same
          * snapshot if hardware submission fails, without rereading streams. */
         if (vl->defer_sm2) {
@@ -1292,6 +1292,8 @@ typedef struct {
     BOOLEAN      ds_has_stencil;
     BOOLEAN      use_z;
     BOOLEAN      use_stencil;
+    UINT         sm2_program;
+    FLOAT        sm2_bias[4];
 #endif
 } G7_RASTER_CTX;
 
@@ -2794,7 +2796,7 @@ static HRESULT umd_draw_common(G7_DEVICE *dev, D3DPRIMITIVETYPE prim_type,
             if (vl.defer_sm2) {
                 if (umd_queue_triangle(dev, &rc, &queue, v)) continue;
                 umd_finish_runs(dev, &rc, queue);
-                for (UINT i = 0; i < 3; ++i) umd_sm2_fallback(&v[i]);
+                for (UINT i = 0; i < 3; ++i) umd_sm2_fallback(&v[i], rc.sm2_program);
             }
             if (n_emit == 1u) {
                 umd_clip_and_raster_point(&rc, &dev->state, &vp_xform, &v[0]);

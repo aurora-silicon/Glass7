@@ -409,6 +409,7 @@ typedef struct {
     uint32_t d3d9_shader_fence;
     uint32_t d3d9_shader_mask;
     uint32_t d3d9_shader_branches;
+    uint32_t translated, translated_fence[2], translated_mask[2], translated_hr;
     uint32_t linear_hr, linear_match;
     uint32_t d3d9_depth_zcmp_caps;
     uint32_t d3d9_depth_stencil_caps;
@@ -1989,6 +1990,79 @@ static uint32_t check_vertex_branches(IDirect3DDevice9 *dev) {
     return passes;
 }
 
+/* Exercise bytecode lowering independently of the baseline shader.
+ * Change both constants between draws without recreating either shader.
+ * The thin and wide rectangles have equal area but different masks. */
+static void check_translation(IDirect3DDevice9 *dev) {
+    static const DWORD vertex[] = {
+        0xFFFE0200u,
+        0x0200001Fu, 0x80000000u, 0x900F0000u, /* dcl_position v0 */
+        0x0200001Fu, 0x8000000Au, 0x900F0001u, /* dcl_color v1 */
+        0x03000005u, 0x800F0001u, 0x90E40000u, 0xA0E10003u, /* mul r1,v0,c3.yxzw */
+        0x02000001u, 0xC0030000u, 0x80E40001u, /* mov oPos.xy,r1 */
+        0x02000001u, 0xC00C0000u, 0x90E40000u, /* mov oPos.zw,v0 */
+        0x02000001u, 0xD00F0000u, 0x90E40001u, /* mov oD0,v1 */
+        0x0000FFFFu
+    };
+    static const DWORD pixel[] = {
+        0xFFFF0200u,
+        0x0200001Fu, 0x80000000u, 0x900F0000u, /* dcl v0 */
+        0x03000005u, 0x800F0001u, 0xA0E40002u, 0xA0FF0002u, /* mul r1,c2,c2.wwww */
+        0x03000002u, 0x80070000u, 0x90E40000u, 0x80E40001u, /* add r0.rgb,v0,r1 */
+        0x02000001u, 0x80080000u, 0x90E40000u, /* mov r0.a,v0 */
+        0x02000001u, 0x800F0800u, 0x80E40000u, /* mov oC0,r0 */
+        0x0000FFFFu
+    };
+    static const float scale[2][4] = {{.75f,.25f,1,1}, {.25f,.75f,1,1}};
+    static const float tint[2][4] = {{.25f,.5f,.5f,.5f}, {1,0,.25f,.5f}};
+    static const G7_PX_EXPECT inside[2] = {
+        {64,64,0x40,0x80,0xBF}, {64,64,0x9F,0x40,0x9F}
+    };
+    typedef void (WINAPI *ReadTriangle)(UINT *);
+    ReadTriangle read_triangle = NULL;
+    load_proc(GetModuleHandleW(L"g7umd.dll"), "G7ReadTriangle", &read_triangle);
+    IDirect3DVertexShader9 *vs = NULL;
+    IDirect3DPixelShader9 *ps = NULL;
+    HRESULT hr = IDirect3DDevice9_CreateVertexShader(dev, vertex, &vs);
+    if (SUCCEEDED(hr)) hr = IDirect3DDevice9_CreatePixelShader(dev, pixel, &ps);
+    if (SUCCEEDED(hr)) hr = IDirect3DDevice9_SetVertexShader(dev, vs);
+    if (SUCCEEDED(hr)) hr = IDirect3DDevice9_SetPixelShader(dev, ps);
+    for (UINT i = 0; i < 2 && SUCCEEDED(hr); i++) {
+        G7_PX_EXPECT expected[] = {inside[i], inside[i], g_sh_expect[1], g_sh_expect[1]};
+        expected[1].x = i ? 24u : 64u;
+        expected[1].y = i ? 64u : 24u;
+        expected[2].x = i ? 64u : 24u;
+        expected[2].y = i ? 24u : 64u;
+        uint32_t matches = 0;
+        hr = IDirect3DDevice9_SetVertexShaderConstantF(dev, 3, scale[i], 1);
+        if (SUCCEEDED(hr)) hr = IDirect3DDevice9_SetPixelShaderConstantF(dev, 2, tint[i], 1);
+        if (SUCCEEDED(hr)) hr = IDirect3DDevice9_Clear(dev, 0, NULL, D3DCLEAR_TARGET,
+                                                       G7D3D_SH_BG_ARGB, 1.0f, 0);
+        if (SUCCEEDED(hr)) hr = IDirect3DDevice9_BeginScene(dev);
+        if (SUCCEEDED(hr)) {
+            HRESULT draw = IDirect3DDevice9_DrawPrimitiveUP(dev, D3DPT_TRIANGLELIST, 2,
+                                                            g_sh_verts, sizeof(G7_SH_VERTEX));
+            hr = IDirect3DDevice9_EndScene(dev);
+            if (FAILED(draw)) hr = draw;
+        }
+        if (SUCCEEDED(hr)) hr = verify_backbuffer_pixels(dev, expected, 4, NULL, &matches);
+        if (SUCCEEDED(hr) && matches == 4) {
+            g_ctx.rep.translated++;
+            if (read_triangle) {
+                UINT info[5] = {0xFFFFFFFFu,0,0,0,0};
+                read_triangle(info);
+                if (info[0] == S_OK && info[3] == 3072u) {
+                    g_ctx.rep.translated_fence[i] = info[1];
+                    g_ctx.rep.translated_mask[i] = info[4];
+                }
+            }
+        }
+    }
+    g_ctx.rep.translated_hr = (uint32_t)hr;
+    if (ps) IDirect3DPixelShader9_Release(ps);
+    if (vs) IDirect3DVertexShader9_Release(vs);
+}
+
 static void run_d3d9_device_tests(IDirect3DDevice9 *dev) {
     HRESULT hr;
 
@@ -2103,6 +2177,7 @@ static void run_d3d9_device_tests(IDirect3DDevice9 *dev) {
                     g_ctx.rep.d3d9_shader_ok = (g_ctx.rep.d3d9_shader_px_ok && hr == S_OK) ? 1u : 0u;
                     if (g_ctx.rep.d3d9_shader_ok && g_ctx.rep.d3d9_vp_mode == G7D3D_VP_HW)
                         g_ctx.rep.d3d9_shader_branches = check_vertex_branches(dev);
+                    if (g_ctx.rep.d3d9_shader_branches == 2) check_translation(dev);
                 }
 
                 IDirect3DDevice9_SetVertexShader(dev, NULL);
@@ -2584,6 +2659,12 @@ static void format_report(void) {
     kv_u32("d3d9_shader_fence", r->d3d9_shader_fence);
     kv_hex("d3d9_shader_mask", r->d3d9_shader_mask);
     kv_u32("d3d9_shader_branches", r->d3d9_shader_branches);
+    kv_hex("d3d9_shader_translated_hr", r->translated_hr);
+    kv_u32("d3d9_shader_translated", r->translated);
+    kv_u32("d3d9_shader_fence_a", r->translated_fence[0]);
+    kv_hex("d3d9_shader_mask_a", r->translated_mask[0]);
+    kv_u32("d3d9_shader_fence_b", r->translated_fence[1]);
+    kv_hex("d3d9_shader_mask_b", r->translated_mask[1]);
     if (g_ctx.opts.require_linear) {
         kv_hex("d3d9_linear_hr", r->linear_hr);
         kv_u32("d3d9_linear_px_match", r->linear_match);

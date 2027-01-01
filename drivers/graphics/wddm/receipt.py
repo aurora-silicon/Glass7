@@ -60,6 +60,8 @@ def triangle_evidence(lines, log, physical, require_queue=False, require_sm2=Fal
     # V2 combines contiguous runs of identical opaque color. A quad
     # produces a single solid mask, not two independent retirements.
     marker = b"[G7AGX] tri-batch " if physical else b"[G7QUEUE] "
+    extended = any(row.startswith("d3d9_shader_translated=") for row in lines)
+    variants = [(64, 192, 0x204040, 0xFF4080BF), (192, 64, 0x800020, 0xFF9F409F)] if extended else []
     queue = None
     if marker in log:
         pattern = (rb"\[G7AGX\] tri-batch ([0-9A-F]+) ([0-9A-F]+) ([0-9A-F]+)\r*\n"
@@ -69,7 +71,7 @@ def triangle_evidence(lines, log, physical, require_queue=False, require_sm2=Fal
         stress = any(x.startswith("D3DCHECK grid ") for x in lines)
         # The UMD drains its queue at every DrawPrimitiveUP boundary.
         # Each grid call submits eight runs of sixteen triangles.
-        groups = [[1], [1]] + ([[16] * 8] * 16 if stress else []) + [[2, 2, 1], [2], [1]]
+        groups = [[1], [1]] + ([[16] * 8] * 16 if stress else []) + [[2, 2, 1], [2]] + [[2] for _ in variants] + [[1]]
         counts = [count for group in groups for count in group]
         require(len(batches) == log.count(marker) == len(counts),
                 "missing, malformed or duplicated queue records")
@@ -90,6 +92,16 @@ def triangle_evidence(lines, log, physical, require_queue=False, require_sm2=Fal
         expected = [expected[0], expected[1], triangle(red, 16, 16, 40, None),
                     triangle(green, 72, 72, 40, None), expected[6],
                     triangle(pink, 32, 32, 64, None), expected[9]]
+        for sx, sy, _, color in variants:
+            # Rebuild the full centered rectangle from the expected c3.
+            digest = 2166136261
+            for y in range(128):
+                for x in range(0, 128, 32):
+                    word = sum(1 << b for b in range(32)
+                               if 64 - sx//4 <= x+b < 64 + sx//4 and
+                               64 - sy//4 <= y < 64 + sy//4)
+                    digest = ((digest ^ word) * 16777619) & 0xffffffff
+            expected.insert(-1, (color, sx * sy // 4, digest))
         if stress:
             # Each run paints one aligned 32x4 rectangle with a distinct
             # color. Compute its raw mask independently of Windows.
@@ -106,19 +118,19 @@ def triangle_evidence(lines, log, physical, require_queue=False, require_sm2=Fal
     for seq, (actual, ref) in enumerate(zip(events, expected), 1):
         require(actual == (seq, *ref), f"GPU coverage mismatch on draw {seq}")
 
-    # This is the only batch that takes unscaled vertices and unshaded
-    # colors. Check the input record as well as the independent full-mask
+    # Shader batches take unscaled vertices and unshaded colors.
+    # Check the input record as well as the independent full-mask
     # and color comparison above. The Metal stand-in cannot certify AGX.
     sm2 = {}
     if require_sm2:
-        seq = len(events) - 1
+        seq = len(events) - 1 - len(variants)
         # The two triangles must span *all* of clip space on input.
         # Screen-space vertices sent after an earlier CPU multiply fail here.
         xy_hash = 2166136261
         for x, y in ((-1, 1), (1, 1), (1, -1), (-1, 1), (1, -1), (-1, -1)):
             packed = (x + 1) * 1024 | ((y + 1) * 1024 << 16)
             xy_hash = ((xy_hash ^ packed) * 16777619) & 0xffffffff
-        require(queue and events[-2][1:] == triangle(pink, 32, 32, 64, None),
+        require(queue and events[seq-1][1:] == triangle(pink, 32, 32, 64, None),
                 "missing SM2 output batch")
         if physical:
             ready = b"[G7AGX] sm2-ready 45A7C745 82959365 47845F2E"
@@ -136,16 +148,42 @@ def triangle_evidence(lines, log, physical, require_queue=False, require_sm2=Fal
             input_record = inputs + f"fence={seq} vertices=6 xy={xy_hash:08x}".encode()
             marker = b"[G7SM2] "
             record = marker + f"fence={seq} diffuse=00204080 add=00c04000".encode()
-        require(log.count(inputs) == 1 and input_record in log.splitlines(),
+        require(log.count(inputs) == 1 + len(variants) and input_record in log.splitlines(),
                 "unexpected pre-transform vertex data")
-        require(log.count(marker) == 1 and record in log.splitlines(),
+        require(log.count(marker) == 1 + len(variants) and record in log.splitlines(),
                 "missing or duplicated native SM2 draw")
-        for key, expected_value in (("fence", str(seq)), ("mask", f"0x{events[-2][3]:08X}")):
+        for key, expected_value in (("fence", str(seq)), ("mask", f"0x{events[seq-1][3]:08X}")):
             prefix = f"d3d9_shader_{key}="
             require([line for line in lines if line.startswith(prefix)] == [prefix + expected_value],
                     f"shader {key} differs between Windows and host")
-        sm2["sm2"] = dict(sequence=seq, input_xy=f"{xy_hash:08X}", pixels=events[-2][2], mask=f"{events[-2][3]:08X}",
+        sm2["sm2"] = dict(sequence=seq, input_xy=f"{xy_hash:08X}", pixels=events[seq-1][2], mask=f"{events[seq-1][3]:08X}",
                           color="FFDF8080", native_agx=physical)
+
+        scale_marker = b"[G7AGX] sm2-scale " if physical else b"[G7SCALE] "
+        require(log.count(scale_marker) == len(variants), "unexpected shader scale events")
+        if variants:
+            lowered = []
+            for index, (sx, sy, bias, color) in enumerate(variants):
+                fence = seq + index + 1
+                suffix = "ab"[index]
+                _, _, pixels, mask = events[fence-1]
+                if physical:
+                    draw = f"[G7AGX] sm2-draw {fence:X} 204080 {bias:X}"
+                    scale = f"[G7AGX] sm2-scale {fence:X} {sx:X} {sy:X}"
+                    raw = f"[G7AGX] sm2-input {fence:X} 6 {xy_hash:X}"
+                else:
+                    draw = f"[G7SM2] fence={fence} diffuse=00204080 add={bias:08x}"
+                    scale = f"[G7SCALE] fence={fence} x={sx} y={sy}"
+                    raw = f"[G7INPUT] fence={fence} vertices=6 xy={xy_hash:08x}"
+                require(all(row.encode() in log.splitlines() for row in (draw, scale, raw)),
+                        "wrong translated coefficients or pre-transformed geometry")
+                for key, value in (("fence", str(fence)), ("mask", f"0x{mask:08X}")):
+                    prefix = f"d3d9_shader_{key}_{suffix}="
+                    require([row for row in lines if row.startswith(prefix)] == [prefix + value],
+                            "translated result differs between Windows and host")
+                lowered.append(dict(sequence=fence, scale=[sx, sy], bias=f"{bias:06X}",
+                                    pixels=pixels, color=f"{color:08X}", mask=f"{mask:08X}"))
+            sm2["translated"] = lowered
 
     results = {}
     for api, seq in (("d3d9", 1), ("d3d9ex", 2)):
@@ -301,6 +339,26 @@ def check(guest, bench=None, board=None, previous=None, *, native=False, require
                     "invalid compositor device probe")
             details["dwm_device"] = dict(zip(keys, match.groups()))
 
+        # Diagnostic subset of the SP1 10Level9 admission checks. Each
+        # shortfall is disqualifying. An empty list cannot qualify Aero.
+        limits = [row for row in lines if row.startswith("D3DCHECK d3d9_limits ")]
+        if limits:
+            keys = ("stages", "textures", "volume", "aniso")
+            pattern = ("D3DCHECK d3d9_limits" + "".join(f" {k}=([0-9]+)" for k in keys) +
+                       r" zcmp=0x[0-9A-F]{8} stencil=0x[0-9A-F]{8}")
+            match = re.fullmatch(pattern, limits[0])
+            require(len(limits) == 1 and match, "invalid D3D9 texture limits")
+            observed = dict(zip(keys, map(int, match.groups())))
+            details["texture_limits"] = observed
+            details["fl91_texture_shortfalls"] = {
+                name: minimum for name, minimum in zip(keys, (8, 8, 256, 2))
+                if observed[name] < minimum
+            }
+        if any(line.startswith("d3d9_linear_aniso_match=") for line in lines):
+            details["aniso_verified"] = (number("d3d9_linear_aniso_match") == 3 and
+                                         details.get("texture_limits", {}).get("aniso", 0) >= 2 and
+                                         hr("d3d9_linear_hr") == "0x00000000")
+
         details["shader_verified"] = False
         if any(line.startswith("d3d9_vs_hr=") for line in lines):
             created = [hr("d3d9_" + stage + "_hr") for stage in ("vdecl", "vs", "ps")]
@@ -313,6 +371,9 @@ def check(guest, bench=None, board=None, previous=None, *, native=False, require
         # heuristic intact. Require no software VP retries in either probe.
         if any(line.startswith("d3d9_shader_branches=") for line in lines):
             details["static_branches"] = number("d3d9_shader_branches")
+        if any(line.startswith("d3d9_shader_translated=") for line in lines):
+            details["translated"] = (number("d3d9_shader_translated") == 2 and
+                                     hr("d3d9_shader_translated_hr") == "0x00000000")
         details["hwvp_verified"] = (
             len(vp) == 2 and all(row.startswith(f"D3DCHECK {api}_dev hw_hr=0x00000000 ")
                                  and " sw_hr=0xFFFFFFFF ok=1 vp=hw" in row
@@ -387,6 +448,10 @@ if __name__ == "__main__":
                         help="also require system D3D9 and 9Ex drawing on the WDDM adapter")
     parser.add_argument("--require-hwvp", action="store_true",
                         help="require HWVP on both HAL devices, SM2 readback and both static branch results")
+    parser.add_argument("--require-aniso", action="store_true",
+                        help="require both minification axes and the single-tap control")
+    parser.add_argument("--require-translation", action="store_true",
+                        help="require both shader rebindings and host verification when supplied")
     parser.add_argument("--require-sm2", action="store_true",
                         help="also require matching Metal or physical G15C shader job and coverage")
     parser.add_argument("--require-shader", action="store_true",
@@ -406,7 +471,14 @@ if __name__ == "__main__":
     try:
         result = check(args.guest, args.bench, args.board, args.previous, native=args.require_native,
                        require_queue=args.require_queue, combined=args.require_combined,
-                       require_sm2=args.require_sm2)
+                       require_sm2=args.require_sm2 or (args.require_translation and bool(args.bench or args.board)))
+        if args.require_aniso:
+            result["passed"] &= result.get("direct3d", {}).get("aniso_verified", False)
+        if args.require_translation:
+            direct = result.get("direct3d", {})
+            result["passed"] &= direct.get("hwvp_verified", False) and direct.get("translated", False)
+            if args.bench or args.board:
+                result["passed"] &= len(result.get("triangles", {}).get("translated", [])) == 2
         if args.require_hwvp:
             result["passed"] &= result.get("direct3d", {}).get("hwvp_verified", False)
         if args.require_d3d or args.require_shader or args.require_aero:

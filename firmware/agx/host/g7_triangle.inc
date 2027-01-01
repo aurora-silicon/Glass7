@@ -33,7 +33,8 @@ static void triangle_uniforms(uint32_t sm2, uint32_t add)
 {
     uint32_t *vs = (uint32_t *)(triangle_data + G7S_VS_CONST_OFF);
     uint32_t *ps = (uint32_t *)(triangle_data + G7S_PS_CONST_OFF);
-    vs[0] = vs[1] = sm2 ? 0x3f000000u : 0x3f800000u;
+    vs[0] = sm2 ? triangle_ratio(G7_TRI_SCALE_X(sm2), 256) : 0x3f800000u;
+    vs[1] = sm2 ? triangle_ratio(G7_TRI_SCALE_Y(sm2), 256) : 0x3f800000u;
     vs[2] = vs[3] = 0x3f800000u;
     ps[0] = triangle_ratio((add >> 16) & 255u, 256);
     ps[1] = triangle_ratio((add >> 8) & 255u, 256);
@@ -120,6 +121,8 @@ int g7_agx_triangle(G7_TRIANGLE *t)
     g7_agx_log("tri-result", t->cmd.color, count, hash);
     if (sm2) {
         g7_agx_log("sm2-draw", next, t->cmd.diffuse, t->cmd.add);
+        if (sm2 != G7_TRI_SM2)
+            g7_agx_log("sm2-scale", next, G7_TRI_SCALE_X(sm2), G7_TRI_SCALE_Y(sm2));
         g7_agx_log("sm2-input", next, n, g7_tri_input_hash(&t->cmd));
     }
     next++;
