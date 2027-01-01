@@ -1,0 +1,218 @@
+{
+  "schema": "glass7.target.v2",
+  "slug": "j316s",
+  "soc": "t6000",
+  "model": "MacBookPro18,1",
+  "chip_id": "0x6000",
+  "board_id": "0xa",
+  "compatible": [
+    "J316sAP",
+    "MacBookPro18,1",
+    "AppleARM"
+  ],
+  "marketing_name": "Apple MacBook Pro (16-inch, M1 Pro, 2021)",
+  "qualification": "unverified",
+  "adt_source": {
+    "kind": "live",
+    "version": "13.5",
+    "relative_path": "live/13.5/t6000-j316s.txt",
+    "device_tree_tag": null,
+    "live_available": true
+  },
+  "identity": {
+    "chip_id": "0x6000",
+    "board_id": "0xa",
+    "board_id_verified": true,
+    "pa_bits": 42,
+    "dram_base": "0x10000000000",
+    "phys_limit": "0x40000000000"
+  },
+  "mu": {
+    "device": "j316s",
+    "firmware_fd": "MACBOOKPRO16LATE2021_EFI.fd"
+  },
+  "cpu": {
+    "count": 10,
+    "extracted_max_count": 10,
+    "p_cores": 8,
+    "e_cores": 2,
+    "clusters": {
+      "0": 2,
+      "1": 4,
+      "2": 4
+    },
+    "expected_vcpus": 10
+  },
+  "mmio": {
+    "arm_io_range0": {
+      "node": "/arm-io",
+      "base": "0x200000000",
+      "size": "0x400000000"
+    },
+    "disp0_base": "0x38a000000",
+    "mmio_guard_0x400000000": false,
+    "sgx": {
+      "node": "/arm-io/sgx",
+      "base": "0x404000000",
+      "size": "0x100000"
+    },
+    "asc": {
+      "node": "/arm-io/gfx-asc",
+      "base": "0x406400000",
+      "size": "0x6c000"
+    },
+    "asc1": null,
+    "disp0": {
+      "node": "/arm-io/disp0",
+      "base": "0x38a000000",
+      "size": "0x3000000"
+    },
+    "dcp": {
+      "node": "/arm-io/dcp",
+      "base": "0x38bc00000",
+      "size": "0x6c000"
+    },
+    "ans": {
+      "node": "/arm-io/ans",
+      "base": "0x38f400000",
+      "size": "0x6c000"
+    },
+    "smc": {
+      "node": "/arm-io/smc",
+      "base": "0x290400000",
+      "size": "0x6c000"
+    },
+    "extra_display_windows": [
+      {
+        "node": "/arm-io/dispext0",
+        "base": "0x288000000",
+        "size": "0x3000000"
+      },
+      {
+        "node": "/arm-io/dcpext0",
+        "base": "0x289c00000",
+        "size": "0x6c000"
+      },
+      {
+        "node": "/arm-io/dispext1",
+        "base": "0x28b000000",
+        "size": "0x3000000"
+      },
+      {
+        "node": "/arm-io/dcpext1",
+        "base": "0x28cc00000",
+        "size": "0x6c000"
+      }
+    ]
+  },
+  "mmio_guard_quirks": [],
+  "gpu": {
+    "agxw_profile_id": "AGXW_PROFILE_T6000_V27",
+    "backend_kind": "G14",
+    "generation": 13,
+    "variant": "S",
+    "shader_chip": "G13S",
+    "shader_isa": "AGX2",
+    "dual_asc": false,
+    "ascwrap_version": 4,
+    "gfx_nub_path": "/arm-io/gfx-asc/iop-gfx-nub0",
+    "gfx1_nub_path": null,
+    "needs_uat_clean": true,
+    "uat_ias_bits": 39,
+    "uat_oas_bits": 42
+  },
+  "display": {
+    "native_width": 3456,
+    "native_height": 2234,
+    "usable_height_below_notch": 2160,
+    "scale": 2,
+    "max_fb_w": 8192,
+    "max_fb_h": 4608,
+    "width_mm": 346,
+    "height_mm": 223
+  },
+  "thermal": {
+    "fan_count": 2,
+    "smc_compatible": "iop,ascwrap-v4",
+    "smc_fan_mode_keys": [
+      "F0Md",
+      "F1Md"
+    ]
+  },
+  "input": {
+    "mtp_transport": "spi-hid",
+    "trackpad_transport": "spi-hid",
+    "has_dockchannel_mtp": false,
+    "has_iop_mtp": false,
+    "spi_hid_bus": "/arm-io/spi3/ipd"
+  },
+  "audio": {
+    "controller_kind": "mca",
+    "controller_node": "/arm-io/mca0",
+    "speaker_amp_nodes": [
+      "/arm-io/i2c1/audio-speaker",
+      "/arm-io/i2c1/audio-speaker-left-tweeter",
+      "/arm-io/i2c1/audio-speaker-left-woofer-2",
+      "/arm-io/i2c3/audio-speaker-right-tweeter",
+      "/arm-io/i2c3/audio-speaker-right-woofer-1",
+      "/arm-io/i2c3/audio-speaker-right-woofer-2",
+      "/arm-io/mca0/mca0a/audio-speaker"
+    ],
+    "codec_nodes": [
+      "/arm-io/i2c2/audio-codec-output",
+      "/arm-io/mca2/mca2a/audio-codec-output",
+      "/arm-io/mca2/mca2b/audio-codec-input"
+    ],
+    "amp_hw_unmute": false,
+    "safety_profile": null
+  },
+  "wireless": {
+    "kind": "broadcom",
+    "chip": "bcm4387",
+    "pcie_bus": "/arm-io/apcie/pci-bridge0",
+    "nodes": [
+      "/arm-io/apcie/pci-bridge0/bluetooth-pcie",
+      "/arm-io/apcie/pci-bridge0/wlan"
+    ],
+    "dts_board_type": "apple,madagascar"
+  },
+  "xfer": {
+    "doorbell": "0x200000000",
+    "window_bytes": 1048576
+  },
+  "storage": {
+    "volatile_ans_defines": {
+      "BLD_*_NTASI_ENABLE_ANS": "FALSE",
+      "BLD_*_NTASI_ANS_PUBLISH_ACPI": "FALSE",
+      "BLD_*_NTASI_ANS_DXE_BRINGUP": "FALSE",
+      "BLD_*_NTASI_ANS_PUBLISH_BLOCK_IO": "FALSE",
+      "BLD_*_NTASI_ANS_PRESERVE_FOR_OS": "FALSE"
+    }
+  },
+  "reserved_memory": [
+    {
+      "name": "mu-boot-handoff",
+      "base": "0x10220000000",
+      "size": "0x404000"
+    },
+    {
+      "name": "mu-uefi-workspace",
+      "from_ram_top": "0x8000000",
+      "size": "0x8000000"
+    }
+  ],
+  "boot": {
+    "framebuffer": "bgra-shadow",
+    "guest_compatibility": "none",
+    "usb": "passthrough-adt",
+    "n1": "disabled",
+    "pcie": "passthrough-handoff",
+    "serial": "cdc",
+    "mtp": "spi-hid",
+    "cpufreq": "boot-dvfs",
+    "unified_display": "direct-dcp-gpu",
+    "tso": true,
+    "gic_cpuif": "software",
+    "nested_el2": true
+  }
+}

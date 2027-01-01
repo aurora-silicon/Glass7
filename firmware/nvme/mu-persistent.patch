@@ -1,0 +1,192 @@
+--- a/Glass7Disk.inc
++++ b/Glass7Disk.inc
+@@ -1,25 +1,14 @@
+ // SPDX-License-Identifier: MIT
+-// Only the BSP services the disk. Dirty blocks survive a guest reset, never a firmware exit.
+-// A tag of zero means absent. Clean lines may be refetched, dirty ones never are.
+-// APs hold CsmDevLock while submitting and waiting on the single BSP mailbox.
+-_Static_assert (GXP_NCPU <= 16, "physical worker mask is 16 bits");
++// BSP only. A cache line is clean only after the monitor commits it.
++_Static_assert (GXP_NCPU == 16, "J516c standalone profile");
+ #define G7_BLOCK_BYTES 65536u
+ #define G7_CLEAN_COUNT 4096u
+-#define G7_DIRTY_COUNT 16384u
+-#define G7_MAX_BLOCKS  (32u * 16384u)
+-// Keep the 1 MiB block map out of the decompressed firmware volume.
+-// Place it after the last cache line in the same allocation, so the
+-// existing FreePages path owns both and ISO boots allocate neither.
+-#define G7_LINE_BYTES  ((UINTN)(G7_CLEAN_COUNT + G7_DIRTY_COUNT) * G7_BLOCK_BYTES)
+-#define G7_MAP_BYTES   ((UINTN)G7_MAX_BLOCKS * sizeof (UINT16))
+-#define G7_POOL_BYTES  (G7_LINE_BYTES + G7_MAP_BYTES)
++#define G7_POOL_BYTES ((UINTN)G7_CLEAN_COUNT * G7_BLOCK_BYTES)
+ 
+ STATIC UEFI_ISO_BACKING G7Source;
+ STATIC UINT32 G7Clean[G7_CLEAN_COUNT];
+-STATIC UINT16 *G7Dirty;
+-STATIC UINT32 G7Used;
++STATIC BOOLEAN G7Stop;
+ 
+-// EL2 deducts USB transfer time from CNTVCT to keep the PC timers coherent.
+ // The SMC, its rate limiter and fan spin-up deadlines follow physical time.
+ STATIC UINT64
+ G7PowerNowNs (CONST UEFI_CSM_HOST_CTX *H)
+@@ -45,6 +34,24 @@
+ 
+ STATIC VOID PollLegacyPower (UEFI_CSM_HOST_CTX *H, UINT64 NowNs);
+ 
++// Private extension. Only the paired offline monitor advertises BIT30.
++// One PUT commits exactly one aligned image line, never a physical address.
++STATIC BOOLEAN
++G7Commit (UINT64 Offset, CONST UINT8 *Line)
++{
++  UINTN Base = (UINTN)G7Source.XferBase;
++  CopyMem ((VOID *)(UINTN)G7Source.XferWin, Line, G7_BLOCK_BYTES);
++  MemoryFence ();
++  MmioWrite32 (Base + AURORA_XFER_REG_TAG, G7Source.XferStreamTag);
++  MmioWrite32 (Base + AURORA_XFER_REG_OFF, 0);
++  MmioWrite32 (Base + AURORA_XFER_REG_LEN, G7_BLOCK_BYTES);
++  MmioWrite32 (Base + AURORA_XFER_REG_FOFF_LO, (UINT32)Offset);
++  MmioWrite32 (Base + AURORA_XFER_REG_FOFF_HI, (UINT32)(Offset >> 32));
++  MmioWrite32 (Base + AURORA_XFER_REG_CMD, 4u); // PUT
++  return MmioRead32 (Base + AURORA_XFER_REG_STATUS) == 0 &&
++         MmioRead32 (Base + AURORA_XFER_REG_RESULT) == G7_BLOCK_BYTES;
++}
++
+ STATIC CSM_BOOL
+ G7DiskIo (UEFI_CSM_HOST_CTX *H, UINT64 Off, UINT32 Len, VOID *Buf, BOOLEAN Write)
+ {
+@@ -59,38 +66,33 @@
+     UINT32 Pos = (UINT32)(Off % G7_BLOCK_BYTES);
+     UINT32 Size = MIN (Len, G7_BLOCK_BYTES - Pos);
+     UINT32 Index = Block % G7_CLEAN_COUNT;
+-    UINT8 *Line;
+-    if (G7Dirty[Block]) {
+-      Line = H->RamDiskHdd + (UINTN)(G7_CLEAN_COUNT + G7Dirty[Block] - 1) * G7_BLOCK_BYTES;
+-    } else {
+-      if (Write && G7Used == G7_DIRTY_COUNT) {
+-        DEBUG ((DEBUG_ERROR, "[G7] volatile write pool full\r\n"));
++    UINT8 *Line = H->RamDiskHdd + (UINTN)Index * G7_BLOCK_BYTES;
++    if (G7Stop) return CSM_FALSE;
++    if (G7Clean[Index] != Block + 1 && !(Write && Size == G7_BLOCK_BYTES)) {
++      G7Clean[Index] = 0;
++      if (!XferPreadRaw (&G7Source, Off - Pos, G7_BLOCK_BYTES, Line)) {
++        DEBUG ((DEBUG_ERROR, "[G7] persistent read failed\r\n"));
++        G7Stop = TRUE;
+         return CSM_FALSE;
+       }
+-      Line = H->RamDiskHdd + (UINTN)Index * G7_BLOCK_BYTES;
+-      if (G7Clean[Index] != Block + 1 && !(Write && Size == G7_BLOCK_BYTES)) {
+-        G7Clean[Index] = 0;
+-        if (!XferPreadRaw (&G7Source, Off - Pos, G7_BLOCK_BYTES, Line)) {
+-          DEBUG ((DEBUG_ERROR, "[G7] source read failed\r\n"));
+-          return CSM_FALSE;
+-        }
+-        G7Clean[Index] = Block + 1;
+-        // A long run of cold reads may span many seconds between input
+-        // polls. Service only an already open session, between transfers.
+-        if (H->PowerSessionOpen && !H->PowerReleased &&
+-            G7PowerNowNs (H) - H->PowerLastNs >= G7PowerIntervalNs (H)) {
+-          PollLegacyPower (H, UefiNowNs (H));
+-        }
++      G7Clean[Index] = Block + 1;
++    }
++    if (Write) {
++      G7Clean[Index] = 0;
++      CopyMem (Line + Pos, Bytes, Size);
++      if (!G7Commit (Off - Pos, Line)) {
++        DEBUG ((DEBUG_ERROR, "[G7] persistent commit failed\r\n"));
++        G7Stop = TRUE;
++        return CSM_FALSE;
+       }
+-      if (Write) {
+-        UINT8 *Dest = H->RamDiskHdd + (UINTN)(G7_CLEAN_COUNT + G7Used) * G7_BLOCK_BYTES;
+-        if (Size != G7_BLOCK_BYTES) CopyMem (Dest, Line, G7_BLOCK_BYTES);
+-        G7Dirty[Block] = (UINT16)++G7Used;
+-        Line = Dest;
+-      }
++      G7Clean[Index] = Block + 1;
++    } else {
++      CopyMem (Bytes, Line + Pos, Size);
+     }
+-    if (Write) CopyMem (Line + Pos, Bytes, Size);
+-    else CopyMem (Bytes, Line + Pos, Size);
++    if (H->PowerSessionOpen && !H->PowerReleased &&
++        G7PowerNowNs (H) - H->PowerLastNs >= G7PowerIntervalNs (H)) {
++      PollLegacyPower (H, UefiNowNs (H));
++    }
+     Bytes += Size;
+     Off += Size;
+     Len -= Size;
+@@ -104,25 +106,18 @@
+   EFI_PHYSICAL_ADDRESS Pool = 0;
+   UINT8 Mbr[512];
+   if (H->UsbHddBlk || H->NumVcpus != GXP_NCPU || !H->AuraXferBase) return FALSE;
+-  if (H->Iso.Kind == ISO_SRC_HV_XFER && H->Iso.SizeBytes != 0) {
+-    H->CsmBootDeviceOrder = AURORA_CSM_BOOT_AUTO;
+-    DEBUG ((DEBUG_ERROR, "[G7] read-only optical media only\r\n"));
+-    return TRUE;
+-  }
++  if (H->Iso.SizeBytes || !(MmioRead32 ((UINTN)H->AuraXferBase +
++      AURORA_XFER_REG_FEATURES) & BIT30)) return FALSE;
+   ZeroMem (&G7Source, sizeof (G7Source));
+   if (!XferOpenBlk (&G7Source, H->AuraXferBase, "glass7.hdd")) return FALSE;
+-  if (G7Source.SizeBytes > (UINT64)G7_MAX_BLOCKS * G7_BLOCK_BYTES ||
+-      G7Source.SizeBytes % G7_BLOCK_BYTES ||
++  if (G7Source.SizeBytes != (24ULL << 30) || G7Source.XferWinSize < G7_BLOCK_BYTES ||
+       EFI_ERROR (gBS->AllocatePages (AllocateAnyPages, EfiBootServicesData,
+                                      EFI_SIZE_TO_PAGES (G7_POOL_BYTES), &Pool))) return FALSE;
+   H->RamDiskHdd = (UINT8 *)(UINTN)Pool;
+   H->RamDiskHddSize = G7Source.SizeBytes;
+   ZeroMem (G7Clean, sizeof (G7Clean));
+-  G7Dirty = (UINT16 *)(H->RamDiskHdd + G7_LINE_BYTES);
+-  ZeroMem (G7Dirty, G7_MAP_BYTES);
+-  G7Used = 0;
+   if (!G7DiskIo (H, 0, sizeof (Mbr), Mbr, FALSE) || Mbr[510] != 0x55 || Mbr[511] != 0xaa)
+     return FALSE;
+-  DEBUG ((DEBUG_ERROR, "[G7] volatile IDE, %lu MiB\r\n", H->RamDiskHddSize >> 20));
++  DEBUG ((DEBUG_ERROR, "[G7] persistent IDE, %lu MiB\r\n", H->RamDiskHddSize >> 20));
+   return TRUE;
+ }
+--- a/AuroraCsmUefiHost.c
++++ b/AuroraCsmUefiHost.c
+@@ -2343,6 +2343,13 @@
+   MemoryFence ();
+   CsmWriteLe32 (Block + 8, Sequence);
+   H->PowerSequence = Sequence;
++  // Apply the powered lab guard locally, including between disk transfers.
++  if (!HotValid || (Valid & 0xE3u) != 0xE3u || Block[12] < 6u || Block[13] != 1u ||
++      Hot >= 925u || CsmReadLe16 (Block + 18) >= 410u ||
++      (Hot >= 910u && !Rpm0 && !Rpm1)) {
++    DEBUG ((DEBUG_ERROR, "[G7] local power guard stop\r\n"));
++    G7Stop = TRUE;
++  }
+   // Preserve the preceding stopped sample and every transition poll
+   // for wake verification even after the initial dense log window.
+   if ((Sequence < 180u) || ((Sequence % 30u) == 0u) || !HotValid ||
+@@ -2392,6 +2399,10 @@
+   UINT64             NowNs = UefiNowNs (H);
+ 
+   PollLegacyPower (H, NowNs);
++  if ((G7Stop || H->PowerReleased) && MaxEvents) {
++    Events[0].Kind = CSM_INPUT_EXIT_REQUEST;
++    return 1;
++  }
+ 
+   if (H->StartNs == 0ULL) {
+     H->StartNs    = NowNs;
+@@ -3948,8 +3959,10 @@
+   FreePool (M);
+   FreePool (H);
+ 
+-  if (ExitReason == CSM_EXIT_REBOOT) {
+-    return EFI_ABORTED;
+-  }
+-  return EFI_SUCCESS;
+-}
++  // Only after the APs are parked, the SMC is released and the disk is
++  // closed. Aura owns controller shutdown and the physical power action.
++  register UINT64 X0 __asm__ ("x0") =
++    ExitReason == CSM_EXIT_SHUTDOWN ? 0x84000008u : 0x84000009u;
++  __asm__ volatile ("smc #0" : "+r" (X0) : : "x1", "x2", "x3", "memory");
++  return EFI_DEVICE_ERROR;
++}

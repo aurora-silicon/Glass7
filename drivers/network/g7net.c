@@ -44,18 +44,18 @@
 #define G7NET_PCI_VEN_AMD       0x1022u
 #define G7NET_PCI_DEV_PCNET     0x2000u
 
-/* Contiguous 32-bit DMA layout (132 KiB, 16-byte / 4 KiB aligned). */
-#define G7NET_RING_LEN          32u
+/* Contiguous 32-bit DMA layout (520 KiB, 16-byte / 4 KiB aligned) sized for burst TCP. */
+#define G7NET_RING_LEN          128u
 #define G7NET_RING_MASK         (G7NET_RING_LEN - 1u)
-#define G7NET_RING_LOG2         5u
+#define G7NET_RING_LOG2         7u
 #define G7NET_BUF_STRIDE        2048u
 #define G7NET_PCNET_RX_CAP      1536u
-#define G7NET_RX_NBL_COUNT      64u
+#define G7NET_RX_NBL_COUNT      256u
 
 #define G7NET_OFF_INITBLK       0x00000u
 #define G7NET_OFF_RXRING        0x00100u
-#define G7NET_OFF_TXRING        0x00300u
-#define G7NET_OFF_RXBUFS        0x01000u
+#define G7NET_OFF_TXRING        0x01000u
+#define G7NET_OFF_RXBUFS        0x02000u
 #define G7NET_OFF_TXBUFS        (G7NET_OFF_RXBUFS + G7NET_RING_LEN * G7NET_BUF_STRIDE)
 #define G7NET_DMA_TOTAL         (G7NET_OFF_TXBUFS + G7NET_RING_LEN * G7NET_BUF_STRIDE)
 
@@ -137,6 +137,10 @@ typedef struct _PCNET_DESC32 {
     ULONG Reserved;
 } PCNET_DESC32;
 _Static_assert(sizeof(PCNET_DESC32) == 16u, "PCNET_DESC32 size");
+_Static_assert((G7NET_RING_LEN & (G7NET_RING_LEN - 1u)) == 0u, "G7NET_RING_LEN pow2");
+_Static_assert(G7NET_OFF_RXRING + G7NET_RING_LEN * sizeof(PCNET_DESC32) <= G7NET_OFF_TXRING, "RXRING overlap");
+_Static_assert(G7NET_OFF_TXRING + G7NET_RING_LEN * sizeof(PCNET_DESC32) <= G7NET_OFF_RXBUFS, "TXRING overlap");
+_Static_assert((G7NET_OFF_RXRING & 0x0Fu) == 0u && (G7NET_OFF_TXRING & 0x0Fu) == 0u, "Ring 16B align");
 
 /* Pre-allocated NDIS 6.0 RX buffer/MDL/NBL slot */
 typedef struct _G7NET_RX_SLOT {
@@ -188,7 +192,11 @@ typedef struct _G7NET_ADAPTER {
     BOOLEAN               Paused;
     BOOLEAN               PausePending;
     BOOLEAN               Halting;
-    BOOLEAN               InDpc;
+    volatile BOOLEAN      InDpc;
+    BOOLEAN               DpcRescan;
+    ULONG                 DpcCount;
+    volatile ULONG        IsrRxMiss;
+    ULONG                 DpcRxMissSeen;
     ULONG                 OutstandingRx;
 
     /* Addressing, filter & link state */
@@ -241,6 +249,12 @@ static const NDIS_OID g_G7NetSupportedOids[] = {
     OID_GEN_MAX_LINK_SPEED,
     OID_GEN_LINK_STATE,
     OID_GEN_LINK_PARAMETERS,
+#ifdef OID_GEN_MEDIA_DUPLEX_STATE
+    OID_GEN_MEDIA_DUPLEX_STATE,
+#endif
+#ifdef OID_GEN_TRANSMIT_QUEUE_LENGTH
+    OID_GEN_TRANSMIT_QUEUE_LENGTH,
+#endif
     OID_GEN_INTERRUPT_MODERATION,
     OID_GEN_TRANSMIT_BUFFER_SPACE,
     OID_GEN_RECEIVE_BUFFER_SPACE,
@@ -353,6 +367,13 @@ g7_mac_valid(const UCHAR mac[6])
     return FALSE;
 }
 
+static BOOLEAN
+g7_mac_eq(const UCHAR a[6], const UCHAR b[6])
+{
+    return (a[0] == b[0] && a[1] == b[1] && a[2] == b[2] &&
+            a[3] == b[3] && a[4] == b[4] && a[5] == b[5]) ? TRUE : FALSE;
+}
+
 static UCHAR
 g7_classify_dst_mac(const UCHAR *frame)
 {
@@ -364,6 +385,40 @@ g7_classify_dst_mac(const UCHAR *frame)
         return 1u; /* Multicast */
     }
     return 0u; /* Unicast */
+}
+
+static BOOLEAN
+g7_rx_filter_accept(PG7NET_ADAPTER a, const UCHAR *frame, UCHAR cls)
+{
+    ULONG pf = a->PacketFilter;
+    ULONG i;
+    if (pf == 0u) {
+        return FALSE;
+    }
+    if ((pf & NDIS_PACKET_TYPE_PROMISCUOUS) != 0u) {
+        return TRUE;
+    }
+    if (cls == 2u) {
+        return ((pf & NDIS_PACKET_TYPE_BROADCAST) != 0u) ? TRUE : FALSE;
+    }
+    if (cls == 1u) {
+        if ((pf & NDIS_PACKET_TYPE_ALL_MULTICAST) != 0u) {
+            return TRUE;
+        }
+        if ((pf & NDIS_PACKET_TYPE_MULTICAST) == 0u) {
+            return FALSE;
+        }
+        for (i = 0u; i < a->McastCount && i < G7NET_MAX_MCAST; ++i) {
+            if (g7_mac_eq(frame, a->McastList[i])) {
+                return TRUE;
+            }
+        }
+        return FALSE;
+    }
+    if ((pf & NDIS_PACKET_TYPE_DIRECTED) == 0u) {
+        return FALSE;
+    }
+    return g7_mac_eq(frame, a->CurrMac);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -635,7 +690,8 @@ g7_sync_kick_tx_cb(IN PVOID ctx)
 {
     PG7NET_ADAPTER a = (PG7NET_ADAPTER)ctx;
     if (a->HwRunning && !a->Halting && !a->Paused) {
-        pcnet_wr_csr(a, 0u, PCNET_CSR0_INEA | PCNET_CSR0_TDMD);
+        ULONG bits = PCNET_CSR0_TDMD | (a->InDpc ? 0u : PCNET_CSR0_INEA);
+        pcnet_wr_csr(a, 0u, bits);
     }
     return TRUE;
 }
@@ -1061,6 +1117,10 @@ G7NetInterrupt(
         return FALSE;
     }
 
+    if ((csr0 & PCNET_CSR0_MISS) != 0u) {
+        a->IsrRxMiss++;
+    }
+
     /* Acknowledge W1C status bits and clear INEA so shared level IRQ deasserts */
     pcnet_wr_csr(a, 0u, csr0 & PCNET_CSR0_W1C);
     if (!a->Halting && !a->Paused) {
@@ -1077,13 +1137,8 @@ G7NetInterruptDpc(
     IN PVOID NdisReserved2)
 {
     PG7NET_ADAPTER a = (PG7NET_ADAPTER)MiniportInterruptContext;
-    PNET_BUFFER_LIST txDoneHead = NULL;
-    PNET_BUFFER_LIST txDoneTail = NULL;
-    PNET_BUFFER_LIST rxBatchHead = NULL;
-    PNET_BUFFER_LIST rxBatchTail = NULL;
-    ULONG rxBatchCount = 0u;
-    ULONG budget;
     BOOLEAN finishPause = FALSE;
+    ULONG passLimit = 4u;
 
     (void)MiniportDpcContext;
     (void)ReceiveThrottleParameters;
@@ -1098,141 +1153,198 @@ G7NetInterruptDpc(
         NdisDprReleaseSpinLock(&a->Lock);
         return;
     }
+    if (a->InDpc) {
+        /* Another CPU is draining rings: request one rescan and avoid SMP races. */
+        a->DpcRescan = TRUE;
+        NdisDprReleaseSpinLock(&a->Lock);
+        return;
+    }
     a->InDpc = TRUE;
 
-    /* 1. Reap completed TX descriptors under lock */
-    g7_complete_tx_locked(a, &txDoneHead, &txDoneTail);
-    NdisDprReleaseSpinLock(&a->Lock);
+    do {
+        PNET_BUFFER_LIST txDoneHead = NULL;
+        PNET_BUFFER_LIST txDoneTail = NULL;
+        PNET_BUFFER_LIST rxBatchHead = NULL;
+        PNET_BUFFER_LIST rxBatchTail = NULL;
+        ULONG rxBatchCount = 0u;
+        ULONG budget;
+        ULONG missSnap;
+        BOOLEAN pollLink;
 
-    if (txDoneHead != NULL) {
-        NdisMSendNetBufferListsComplete(
-            a->AdapterHandle, txDoneHead, NDIS_SEND_COMPLETE_FLAGS_DISPATCH_LEVEL);
-    }
+        a->DpcRescan = FALSE;
+        a->DpcCount++;
+        missSnap = a->IsrRxMiss;
+        if (missSnap != a->DpcRxMissSeen) {
+            a->RxDiscards += (ULONG)(missSnap - a->DpcRxMissSeen);
+            a->DpcRxMissSeen = missSnap;
+        }
+        pollLink = (!a->LinkUp || !a->MediaIndicated || (a->DpcCount & 63u) == 0u) ? TRUE : FALSE;
 
-    /* 2. Check for link carrier changes */
-    g7_poll_and_indicate_link(a, TRUE);
+        /* 1. Reap completed TX descriptors under lock */
+        g7_complete_tx_locked(a, &txDoneHead, &txDoneTail);
+        NdisDprReleaseSpinLock(&a->Lock);
 
-    /* 3. Drain bounded RX burst (up to 32 frames per DPC) */
-    for (budget = 0u; budget < G7NET_RING_LEN; ++budget) {
-        PCNET_DESC32 *rx;
-        ULONG idx;
-        ULONG st;
-        ULONG frameLen = 0u;
-        const UCHAR *srcBuf = NULL;
-        BOOLEAN dropForFilter = FALSE;
-        UCHAR cls = 0u;
-
-        NdisDprAcquireSpinLock(&a->Lock);
-        if (a->Halting || a->Paused || !a->HwRunning) {
-            NdisDprReleaseSpinLock(&a->Lock);
-            break;
+        if (txDoneHead != NULL) {
+            NdisMSendNetBufferListsComplete(
+                a->AdapterHandle, txDoneHead, NDIS_SEND_COMPLETE_FLAGS_DISPATCH_LEVEL);
         }
 
-        rx = (PCNET_DESC32 *)(a->DmaVirt + G7NET_OFF_RXRING);
-        idx = a->RxCons;
-        st = rx[idx].Status;
-        if ((st & 0x80000000u) != 0u) {
-            NdisDprReleaseSpinLock(&a->Lock);
-            break;
+        /* 2. Check for link carrier changes (immediately when down, amortized when up) */
+        if (pollLink) {
+            g7_poll_and_indicate_link(a, TRUE);
         }
 
-        if ((st & 0x40000000u) == 0u && (st & 0x03000000u) == 0x03000000u) {
-            ULONG mcnt = rx[idx].Misc & 0x0FFFu;
-            /* Strip 4-byte IEEE 802.3 FCS appended by AuroraCsm / Am79C970 */
-            if (mcnt >= (G7NET_ETH_HDR_LEN + 4u)) {
-                mcnt -= 4u;
+        /* 3. Drain bounded RX burst (up to G7NET_RING_LEN frames per pass) */
+        for (budget = 0u; budget < G7NET_RING_LEN; ++budget) {
+            PCNET_DESC32 *rx;
+            ULONG idx;
+            ULONG st;
+            ULONG frameLen = 0u;
+            const UCHAR *srcBuf = NULL;
+            BOOLEAN dropForFilter = FALSE;
+            UCHAR cls = 0u;
+
+            NdisDprAcquireSpinLock(&a->Lock);
+            if (a->Halting || a->Paused || !a->HwRunning) {
+                NdisDprReleaseSpinLock(&a->Lock);
+                break;
             }
-            if (mcnt >= G7NET_ETH_HDR_LEN && mcnt <= G7NET_ETH_MAX_FRAME) {
-                srcBuf = a->DmaVirt + G7NET_OFF_RXBUFS + idx * G7NET_BUF_STRIDE;
-                cls = g7_classify_dst_mac(srcBuf);
-                if (a->PacketFilter == 0u ||
-                    (cls == 0u && (a->PacketFilter & (NDIS_PACKET_TYPE_DIRECTED | NDIS_PACKET_TYPE_PROMISCUOUS)) == 0u)) {
-                    dropForFilter = TRUE;
+
+            rx = (PCNET_DESC32 *)(a->DmaVirt + G7NET_OFF_RXRING);
+            idx = a->RxCons;
+            st = rx[idx].Status;
+            if ((st & 0x80000000u) != 0u) {
+                NdisDprReleaseSpinLock(&a->Lock);
+                break;
+            }
+
+            if ((st & 0x40000000u) == 0u && (st & 0x03000000u) == 0x03000000u) {
+                ULONG mcnt = rx[idx].Misc & 0x0FFFu;
+                /* Strip 4-byte IEEE 802.3 FCS appended by AuroraCsm / Am79C970 */
+                if (mcnt >= (G7NET_ETH_HDR_LEN + 4u)) {
+                    mcnt -= 4u;
+                }
+                if (mcnt >= G7NET_ETH_HDR_LEN && mcnt <= G7NET_ETH_MAX_FRAME) {
+                    srcBuf = a->DmaVirt + G7NET_OFF_RXBUFS + idx * G7NET_BUF_STRIDE;
+                    cls = g7_classify_dst_mac(srcBuf);
+                    if (!g7_rx_filter_accept(a, srcBuf, cls)) {
+                        dropForFilter = TRUE;
+                    } else {
+                        frameLen = mcnt;
+                    }
                 } else {
-                    frameLen = mcnt;
+                    a->RxErr++;
                 }
             } else {
                 a->RxErr++;
             }
-        } else {
-            a->RxErr++;
-        }
 
-        if (frameLen > 0u && srcBuf != NULL && !dropForFilter) {
-            if (a->RxFreeTop > 0u) {
-                ULONG slotIdx = a->RxFreeStack[--a->RxFreeTop];
-                G7NET_RX_SLOT *slot = &a->RxSlots[slotIdx];
-                g7_copy(slot->Buf, srcBuf, frameLen);
-                g7_prep_rx_nbl(slot, frameLen);
-                g7_nbl_chain_append(&rxBatchHead, &rxBatchTail, slot->Nbl);
-                rxBatchCount++;
-                a->OutstandingRx++;
-                if (cls == 2u) {
-                    a->RxBcastPkts++;
-                    a->RxBcastBytes += frameLen;
-                } else if (cls == 1u) {
-                    a->RxMcastPkts++;
-                    a->RxMcastBytes += frameLen;
+            if (frameLen > 0u && srcBuf != NULL && !dropForFilter) {
+                if (a->RxFreeTop > 0u) {
+                    ULONG slotIdx = a->RxFreeStack[--a->RxFreeTop];
+                    G7NET_RX_SLOT *slot = &a->RxSlots[slotIdx];
+                    g7_copy(slot->Buf, srcBuf, frameLen);
+                    g7_prep_rx_nbl(slot, frameLen);
+                    g7_nbl_chain_append(&rxBatchHead, &rxBatchTail, slot->Nbl);
+                    rxBatchCount++;
+                    a->OutstandingRx++;
+                    if (cls == 2u) {
+                        a->RxBcastPkts++;
+                        a->RxBcastBytes += frameLen;
+                    } else if (cls == 1u) {
+                        a->RxMcastPkts++;
+                        a->RxMcastBytes += frameLen;
+                    } else {
+                        a->RxUcastPkts++;
+                        a->RxUcastBytes += frameLen;
+                    }
+
+                    /* Re-arm RX descriptor immediately after copy */
+                    rx[idx].Misc = 0u;
+                    g7_barrier();
+                    rx[idx].Status = 0x8000F000u | ((ULONG)(-(LONG)G7NET_PCNET_RX_CAP) & 0x0FFFu);
+                    a->RxCons = (idx + 1u) & G7NET_RING_MASK;
+                    NdisDprReleaseSpinLock(&a->Lock);
                 } else {
-                    a->RxUcastPkts++;
-                    a->RxUcastBytes += frameLen;
-                }
+                    /* Flush pending async batch first to preserve strict FIFO TCP ordering */
+                    PNET_BUFFER_LIST flushHead = rxBatchHead;
+                    ULONG flushCount = rxBatchCount;
+                    rxBatchHead = NULL;
+                    rxBatchTail = NULL;
+                    rxBatchCount = 0u;
 
-                /* Re-arm RX descriptor immediately after copy */
-                rx[idx].Misc = 0u;
-                g7_barrier();
-                rx[idx].Status = 0x8000F000u | ((ULONG)(-(LONG)G7NET_PCNET_RX_CAP) & 0x0FFFu);
-                a->RxCons = (idx + 1u) & G7NET_RING_MASK;
-                NdisDprReleaseSpinLock(&a->Lock);
+                    /* Low-water fallback: synchronous RESOURCES indication */
+                    g7_copy(a->RxSyncSlot.Buf, srcBuf, frameLen);
+                    g7_prep_rx_nbl(&a->RxSyncSlot, frameLen);
+                    if (cls == 2u) {
+                        a->RxBcastPkts++;
+                        a->RxBcastBytes += frameLen;
+                    } else if (cls == 1u) {
+                        a->RxMcastPkts++;
+                        a->RxMcastBytes += frameLen;
+                    } else {
+                        a->RxUcastPkts++;
+                        a->RxUcastBytes += frameLen;
+                    }
+
+                    rx[idx].Misc = 0u;
+                    g7_barrier();
+                    rx[idx].Status = 0x8000F000u | ((ULONG)(-(LONG)G7NET_PCNET_RX_CAP) & 0x0FFFu);
+                    a->RxCons = (idx + 1u) & G7NET_RING_MASK;
+                    NdisDprReleaseSpinLock(&a->Lock);
+
+                    if (flushHead != NULL && flushCount > 0u) {
+                        NdisMIndicateReceiveNetBufferLists(
+                            a->AdapterHandle,
+                            flushHead,
+                            NDIS_DEFAULT_PORT_NUMBER,
+                            flushCount,
+                            NDIS_RECEIVE_FLAGS_DISPATCH_LEVEL);
+                    }
+                    NdisMIndicateReceiveNetBufferLists(
+                        a->AdapterHandle,
+                        a->RxSyncSlot.Nbl,
+                        NDIS_DEFAULT_PORT_NUMBER,
+                        1u,
+                        NDIS_RECEIVE_FLAGS_DISPATCH_LEVEL | NDIS_RECEIVE_FLAGS_RESOURCES);
+                    a->RxSyncSlot.Mdl->ByteCount = G7NET_BUF_STRIDE;
+                }
             } else {
-                /* Low-water fallback: synchronous RESOURCES indication */
-                g7_copy(a->RxSyncSlot.Buf, srcBuf, frameLen);
-                g7_prep_rx_nbl(&a->RxSyncSlot, frameLen);
-                if (cls == 2u) {
-                    a->RxBcastPkts++;
-                    a->RxBcastBytes += frameLen;
-                } else if (cls == 1u) {
-                    a->RxMcastPkts++;
-                    a->RxMcastBytes += frameLen;
-                } else {
-                    a->RxUcastPkts++;
-                    a->RxUcastBytes += frameLen;
-                }
-
                 rx[idx].Misc = 0u;
                 g7_barrier();
                 rx[idx].Status = 0x8000F000u | ((ULONG)(-(LONG)G7NET_PCNET_RX_CAP) & 0x0FFFu);
                 a->RxCons = (idx + 1u) & G7NET_RING_MASK;
                 NdisDprReleaseSpinLock(&a->Lock);
-
-                NdisMIndicateReceiveNetBufferLists(
-                    a->AdapterHandle,
-                    a->RxSyncSlot.Nbl,
-                    NDIS_DEFAULT_PORT_NUMBER,
-                    1u,
-                    NDIS_RECEIVE_FLAGS_DISPATCH_LEVEL | NDIS_RECEIVE_FLAGS_RESOURCES);
-                a->RxSyncSlot.Mdl->ByteCount = G7NET_BUF_STRIDE;
             }
-        } else {
-            rx[idx].Misc = 0u;
-            g7_barrier();
-            rx[idx].Status = 0x8000F000u | ((ULONG)(-(LONG)G7NET_PCNET_RX_CAP) & 0x0FFFu);
-            a->RxCons = (idx + 1u) & G7NET_RING_MASK;
-            NdisDprReleaseSpinLock(&a->Lock);
         }
-    }
 
-    if (rxBatchHead != NULL && rxBatchCount > 0u) {
-        NdisMIndicateReceiveNetBufferLists(
-            a->AdapterHandle,
-            rxBatchHead,
-            NDIS_DEFAULT_PORT_NUMBER,
-            rxBatchCount,
-            NDIS_RECEIVE_FLAGS_DISPATCH_LEVEL);
-    }
+        if (rxBatchHead != NULL && rxBatchCount > 0u) {
+            NdisMIndicateReceiveNetBufferLists(
+                a->AdapterHandle,
+                rxBatchHead,
+                NDIS_DEFAULT_PORT_NUMBER,
+                rxBatchCount,
+                NDIS_RECEIVE_FLAGS_DISPATCH_LEVEL);
+        }
 
-    NdisDprAcquireSpinLock(&a->Lock);
+        /* 4. Reap any synchronous TX (e.g. TCP ACKs sent from receive indication) */
+        txDoneHead = NULL;
+        txDoneTail = NULL;
+        NdisDprAcquireSpinLock(&a->Lock);
+        if (a->HwRunning && a->DmaVirt != NULL) {
+            g7_complete_tx_locked(a, &txDoneHead, &txDoneTail);
+        }
+        if (txDoneHead != NULL) {
+            NdisDprReleaseSpinLock(&a->Lock);
+            NdisMSendNetBufferListsComplete(
+                a->AdapterHandle, txDoneHead, NDIS_SEND_COMPLETE_FLAGS_DISPATCH_LEVEL);
+            NdisDprAcquireSpinLock(&a->Lock);
+        }
+        passLimit--;
+    } while (a->DpcRescan && passLimit > 0u && !a->Halting && !a->Paused && a->HwRunning);
+
     a->InDpc = FALSE;
+    g7_barrier();
     if (a->PausePending && a->OutstandingRx == 0u) {
         a->PausePending = FALSE;
         finishPause = TRUE;
@@ -1244,7 +1356,7 @@ G7NetInterruptDpc(
         return;
     }
 
-    /* 4. Re-enable adapter interrupts if still running */
+    /* 5. Re-enable adapter interrupts if still running */
     if (!a->Halting && !a->Paused && a->HwRunning && a->InterruptHandle != NULL) {
         NdisMSynchronizeWithInterruptEx(a->InterruptHandle, 0u, g7_sync_enable_inea_cb, a);
     }
@@ -1365,12 +1477,37 @@ G7NetSendNetBufferLists(
                 NET_BUFFER_LIST_STATUS(cur) = NDIS_STATUS_INVALID_LENGTH;
                 a->TxErr++;
                 g7_nbl_chain_append(&doneHead, &doneTail, cur);
-            } else if (nbCount >= G7NET_RING_LEN ||
-                       (a->TxInFlight + nbCount) > (G7NET_RING_LEN - 1u)) {
-                NET_BUFFER_LIST_STATUS(cur) = NDIS_STATUS_RESOURCES;
-                a->TxDiscards++;
-                g7_nbl_chain_append(&doneHead, &doneTail, cur);
             } else {
+                if (nbCount < G7NET_RING_LEN &&
+                    (a->TxInFlight + nbCount) > (G7NET_RING_LEN - 1u) &&
+                    needKick) {
+                    /* Kick TDMD mid-chain so burst TCP sends reclaim completed TX slots */
+                    if (atDpc) {
+                        NdisDprReleaseSpinLock(&a->Lock);
+                    } else {
+                        NdisReleaseSpinLock(&a->Lock);
+                    }
+                    g7_hw_kick_tx_sync(a);
+                    needKick = FALSE;
+                    if (atDpc) {
+                        NdisDprAcquireSpinLock(&a->Lock);
+                    } else {
+                        NdisAcquireSpinLock(&a->Lock);
+                    }
+                    if (a->HwRunning && a->DmaVirt != NULL) {
+                        g7_complete_tx_locked(a, &doneHead, &doneTail);
+                    }
+                }
+                if (a->Halting || a->Paused || !a->HwRunning) {
+                    NET_BUFFER_LIST_STATUS(cur) = a->Paused ? NDIS_STATUS_PAUSED : NDIS_STATUS_FAILURE;
+                    a->TxDiscards++;
+                    g7_nbl_chain_append(&doneHead, &doneTail, cur);
+                } else if (nbCount >= G7NET_RING_LEN ||
+                           (a->TxInFlight + nbCount) > (G7NET_RING_LEN - 1u)) {
+                    NET_BUFFER_LIST_STATUS(cur) = NDIS_STATUS_RESOURCES;
+                    a->TxDiscards++;
+                    g7_nbl_chain_append(&doneHead, &doneTail, cur);
+                } else {
                 PCNET_DESC32 *tx = (PCNET_DESC32 *)(a->DmaVirt + G7NET_OFF_TXRING);
                 ULONG enqueued = 0u;
                 BOOLEAN copyFail = FALSE;
@@ -1419,6 +1556,7 @@ G7NetSendNetBufferLists(
                     g7_nbl_chain_append(&doneHead, &doneTail, cur);
                 } else {
                     cur->MiniportReserved[0] = (PVOID)(ULONG_PTR)enqueued;
+                }
                 }
             }
         }
@@ -1475,6 +1613,7 @@ G7NetOidRequest(
         NDIS_LINK_STATE linkState;
         NDIS_STATISTICS_INFO stats;
         NDIS_INTERRUPT_MODERATION_PARAMETERS intrMod;
+        UCHAR mcastCopy[G7NET_MAX_MCAST][6];
         const VOID *src = &u32;
         ULONG srcLen = (ULONG)sizeof(u32);
 
@@ -1515,7 +1654,6 @@ G7NetOidRequest(
             break;
         case OID_GEN_LINK_STATE: {
             BOOLEAN up = g7_hw_link_sync(a);
-            a->LinkUp = up;
             g7_zero(&linkState, (ULONG)sizeof(linkState));
             linkState.Header.Type     = NDIS_OBJECT_TYPE_DEFAULT;
             linkState.Header.Revision = NDIS_LINK_STATE_REVISION_1;
@@ -1570,31 +1708,56 @@ G7NetOidRequest(
                   NDIS_MAC_OPTION_TRANSFERS_NOT_PEND |
                   NDIS_MAC_OPTION_NO_LOOPBACK;
             break;
-        case OID_GEN_MEDIA_CONNECT_STATUS:
-            a->LinkUp = g7_hw_link_sync(a);
-            u32 = a->LinkUp ? (ULONG)NdisMediaStateConnected : (ULONG)NdisMediaStateDisconnected;
+        case OID_GEN_MEDIA_CONNECT_STATUS: {
+            BOOLEAN up = g7_hw_link_sync(a);
+            u32 = up ? (ULONG)NdisMediaStateConnected : (ULONG)NdisMediaStateDisconnected;
             break;
+        }
+#ifdef OID_GEN_MEDIA_DUPLEX_STATE
+        case OID_GEN_MEDIA_DUPLEX_STATE: {
+            BOOLEAN up = g7_hw_link_sync(a);
+            u32 = up ? (ULONG)MediaDuplexStateFull : (ULONG)MediaDuplexStateUnknown;
+            break;
+        }
+#endif
+#ifdef OID_GEN_TRANSMIT_QUEUE_LENGTH
+        case OID_GEN_TRANSMIT_QUEUE_LENGTH:
+            NdisAcquireSpinLock(&a->Lock);
+            u32 = a->TxInFlight;
+            NdisReleaseSpinLock(&a->Lock);
+            break;
+#endif
         case OID_GEN_MAXIMUM_SEND_PACKETS:
-            u32 = 16u;
+            u32 = 64u;
             break;
         case OID_GEN_XMIT_OK:
+            NdisAcquireSpinLock(&a->Lock);
             u64 = a->TxUcastPkts + a->TxMcastPkts + a->TxBcastPkts;
+            NdisReleaseSpinLock(&a->Lock);
             src = &u64;
             srcLen = (bufLen >= sizeof(ULONG64)) ? (ULONG)sizeof(ULONG64) : (ULONG)sizeof(ULONG);
             break;
         case OID_GEN_RCV_OK:
+            NdisAcquireSpinLock(&a->Lock);
             u64 = a->RxUcastPkts + a->RxMcastPkts + a->RxBcastPkts;
+            NdisReleaseSpinLock(&a->Lock);
             src = &u64;
             srcLen = (bufLen >= sizeof(ULONG64)) ? (ULONG)sizeof(ULONG64) : (ULONG)sizeof(ULONG);
             break;
         case OID_GEN_XMIT_ERROR:
+            NdisAcquireSpinLock(&a->Lock);
             u32 = (ULONG)a->TxErr;
+            NdisReleaseSpinLock(&a->Lock);
             break;
         case OID_GEN_RCV_ERROR:
+            NdisAcquireSpinLock(&a->Lock);
             u32 = (ULONG)a->RxErr;
+            NdisReleaseSpinLock(&a->Lock);
             break;
         case OID_GEN_RCV_NO_BUFFER:
+            NdisAcquireSpinLock(&a->Lock);
             u32 = (ULONG)a->RxDiscards;
+            NdisReleaseSpinLock(&a->Lock);
             break;
         case OID_GEN_STATISTICS:
             g7_zero(&stats, (ULONG)sizeof(stats));
@@ -1602,6 +1765,7 @@ G7NetOidRequest(
             stats.Header.Revision = NDIS_STATISTICS_INFO_REVISION_1;
             stats.Header.Size     = (USHORT)NDIS_SIZEOF_STATISTICS_INFO_REVISION_1;
             stats.SupportedStatistics = G7NET_OID_STATS_VALID_FLAGS;
+            NdisAcquireSpinLock(&a->Lock);
             stats.ifInDiscards         = a->RxDiscards;
             stats.ifInErrors           = a->RxErr;
             stats.ifHCInUcastPkts      = a->RxUcastPkts;
@@ -1620,6 +1784,7 @@ G7NetOidRequest(
             stats.ifHCOutMulticastOctets = a->TxMcastBytes;
             stats.ifHCOutBroadcastOctets = a->TxBcastBytes;
             stats.ifHCOutOctets        = a->TxUcastBytes + a->TxMcastBytes + a->TxBcastBytes;
+            NdisReleaseSpinLock(&a->Lock);
             src = &stats;
             srcLen = (ULONG)sizeof(stats);
             break;
@@ -1632,8 +1797,13 @@ G7NetOidRequest(
             srcLen = 6u;
             break;
         case OID_802_3_MULTICAST_LIST:
-            src = a->McastList;
-            srcLen = a->McastCount * 6u;
+            NdisAcquireSpinLock(&a->Lock);
+            srcLen = (a->McastCount <= G7NET_MAX_MCAST) ? (a->McastCount * 6u) : 0u;
+            if (srcLen > 0u) {
+                g7_copy(mcastCopy, a->McastList, srcLen);
+            }
+            NdisReleaseSpinLock(&a->Lock);
+            src = mcastCopy;
             break;
         case OID_802_3_MAXIMUM_LIST_SIZE:
             u32 = G7NET_MAX_MCAST;

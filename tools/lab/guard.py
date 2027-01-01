@@ -19,7 +19,7 @@ def load(path):
     return path.read_bytes() if path.is_file() else b""
 
 
-def supervise(run, target, budget, expect_dhcp=False, pcnet_pe=False):
+def supervise(run, target, budget, expect_dhcp=False, pcnet_pe=False, nvme=False):
     profile = json.loads((run / "profile.json").read_bytes())
     manifest = json.loads((run / "manifest.json").read_bytes())
     validated = json.loads((run / "validate.json").read_bytes())
@@ -27,6 +27,14 @@ def supervise(run, target, budget, expect_dhcp=False, pcnet_pe=False):
     require(pid > 1 and run.stat().st_uid == os.getuid() and not run.stat().st_mode & 0o077
             and not (run / "release.json").exists(), "need a fresh private run")
     inventory = {"glass7.iso" if pcnet_pe else "glass7.hdd", "tpmtfw-j516c.bin"}
+    if nvme:
+        disk = json.loads((run / "disk.json").read_bytes())
+        require(target == "win7" and not pcnet_pe and not expect_dhcp and
+                set(disk) == {"glass7.hdd"} and re.fullmatch("[a-f0-9]{64}", disk["glass7.hdd"]) and
+                json.loads((run / "smp.json").read_bytes()) ==
+                {"physical_cpus": 16, "hw_mmu": True, "serial_exit": True},
+                "expected the offline 16-core Glass7 NVMe profile")
+        inventory.remove("glass7.hdd")
     disk_check = target == "bootcheck"
     require(not disk_check or not (pcnet_pe or expect_dhcp), "synthetic disk requires an offline run")
     build = None if disk_check else BUILDS[target][1]
@@ -180,7 +188,9 @@ if __name__ == "__main__":
                          help="supervise an already authorized e1000 boot-join session")
     network.add_argument("--pcnet-pe", action="store_true",
                          help="supervise an authorized restricted PCnet PE boot")
+    network.add_argument("--nvme", action="store_true",
+                         help="supervise an offline Windows 7 run with a local read-only image")
     args = parser.parse_args()
     if not 30 <= args.seconds <= 1800:
         parser.error("expected 30 to 1800 seconds")
-    supervise(args.run.resolve(), args.target, args.seconds, args.expect_dhcp, args.pcnet_pe)
+    supervise(args.run.resolve(), args.target, args.seconds, args.expect_dhcp, args.pcnet_pe, args.nvme)

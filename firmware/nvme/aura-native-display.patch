@@ -1,0 +1,14 @@
+--- a/src/hv/windows/hv.c
++++ b/src/hv/windows/hv.c
+@@ -2567,7 +2567,9 @@
+ 
+     const struct hv_soc_caps *caps = hv_soc_caps_get();
+     u64 flags = HV_WINDOWS_TSO | HV_WINDOWS_NESTED_EL2 | HV_WINDOWS_MTP;
+-    if ((cur_boot_args.video.depth & 0xff) == 30)
+-        flags |= HV_WINDOWS_FB_SHADOW;
++    /* The paired CSM handles the GOP X2R10G10B10 pixel mask directly.
++     * Keep the native scanout so a dirty row reaches it in one pass. */
++    if ((cur_boot_args.video.depth & 0xff) != 30 && (cur_boot_args.video.depth & 0xff) != 32)
++        return -1;
+     if (caps->standalone_cpufreq_init)
+         flags |= HV_WINDOWS_CPUFREQ;

@@ -1,0 +1,94 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# One boot on the paired J516c only. Stage 1 spends the marker before launch.
+set -euo pipefail
+export PATH=/usr/bin:/usr/sbin
+umask 077
+fail() { printf 'Glass7 cannot start. %s\n' "$*" >&2; exit 1; }
+[[ $EUID == 0 ]] || fail 'Run sudo glass7 from Arch.'
+[[ $# == 0 || ( $# == 1 && $1 == --check ) ]] || fail 'Usage is glass7 [--check].'
+grep -aq '^apple,j516c' /proc/device-tree/compatible || fail 'Expected J516c.'
+cd /boot/efi
+[[ $(findmnt -no SOURCE,FSTYPE /boot/efi) == '/dev/nvme0n1p6 vfat' ]] || fail 'Unexpected ESP.'
+[[ $(aurora-bless --get-boot) == 'Aurora Arch Linux ARM' &&
+   $(aurora-bless --get-boot --next) == 'Aurora Arch Linux ARM' ]] || fail 'Check the startup disk.'
+exec 9>/run/glass7.lock
+flock -n 9 || fail 'Another launch is in progress.'
+[[ ! -e aura-proxy ]] || fail 'A proxy boot is pending.'
+if [[ -e aura-try ]]; then
+    printf 'spent\nGlass7/aura.bin\n' | cmp -s - aura-try || fail 'Another trial is pending.'
+fi
+sha256sum -c /etc/glass7.sha256 || fail 'The paired files have changed.'
+python -I - <<'PY'
+import hashlib
+from pathlib import Path
+import struct
+
+def require(ok):
+    if not ok:
+        raise SystemExit("Glass7 disk layout or seal changed. Recheck the binding.")
+
+with open("/dev/nvme0n1", "rb", buffering=0) as src:
+    header = src.read(6 * 4096)
+    src.seek(-5 * 4096, 2)
+    gpt = header + src.read(5 * 4096)
+with open("/dev/nvme0n1p14", "rb", buffering=0) as part:
+    seal = part.read(4096)
+    require(part.seek(0, 2) == 32 << 30)
+    require(hashlib.sha256(gpt + seal).hexdigest() == Path("/etc/glass7.binding").read_text().strip())
+    require(struct.unpack_from("<Q", seal, 16)[0] * 8 ==
+            int(Path("/sys/class/block/nvme0n1p14/start").read_text()))
+    part.seek(1 << 20)
+    require(hashlib.sha256(part.read(65536)).digest() == seal[80:112])
+    part.seek((24 << 30) + (2 << 20))
+    maps = part.read(8 << 20)
+
+# Check the same pages the monitor will mount. NTFS cannot see this limit.
+require(len(maps) == 8 << 20)
+binding = hashlib.sha256(seal).digest()
+slots = set()
+capacity = ((8 << 30) - (10 << 20)) // 65536
+for index in range(1024):
+    valid = {}
+    for bank in (0, 1024):
+        offset = (bank + index) * 4096
+        page = maps[offset:offset + 4096]
+        gen, number, magic, key = struct.unpack_from("<QI4s32s", page)
+        if (gen and (number, magic, key) == (index, b"G7C1", binding)
+                and hashlib.sha256(page[:-32]).digest() == page[-32:]):
+            require(gen not in valid)
+            valid[gen] = page
+    require(valid)
+    for slot, checksum in struct.iter_unpack("<II", valid[max(valid)][48:48 + 384 * 8]):
+        if slot:
+            require(slot <= capacity and slot not in slots)
+            slots.add(slot)
+        else:
+            require(not checksum)
+free = capacity - 1 - len(slots)
+print(f"Glass7 overlay has {free / 16:.1f} MiB remaining for new 64 KiB blocks.")
+if free <= 0:
+    raise SystemExit("Overlay full. Preserve the partition before recovery.")
+PY
+grep -qxE 'Full|Charging|Not charging' /sys/class/power_supply/*/status ||
+    fail 'Connect power before starting.'
+[[ $(cat /sys/class/power_supply/*/capacity) -gt 10 ]] || fail 'Charge the Mac first.'
+if [[ $# == 1 ]]; then
+    echo 'Glass7 ready. Arch remains the default.'
+    exit 0
+fi
+stage=$(mktemp ./g7.XXXXXXXX)
+trap 'rm -f -- "$stage"' EXIT
+printf 'armed\nGlass7/aura.bin\n' >"$stage"
+sync -f .
+mv -T "$stage" aura-try
+sync -f .
+printf 'armed\nGlass7/aura.bin\n' | cmp -s - aura-try || fail 'Could not verify the boot request.'
+echo 'Starting Glass7 once. Use Windows Shut down or Restart to leave.'
+if ! systemctl reboot; then
+    if printf 'armed\nGlass7/aura.bin\n' | cmp -s - aura-try; then
+        rm -- aura-try
+        sync -f .
+    fi
+    fail 'Arch declined the restart.'
+fi

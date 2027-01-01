@@ -313,6 +313,7 @@ def build_radio_library(
     work_dir: Path,
     overlay_dir: Path,
     boot_join: bool,
+    net_full: bool,
     clang: str,
     llvm_ar: str,
     llvm_nm: str,
@@ -368,7 +369,8 @@ def build_radio_library(
     objects: list[Path] = []
     for src_path, obj_name in ((HERE / "adapter.c", "adapter.obj"), (control_src, "control.obj")):
         obj_path = work_dir / obj_name
-        subprocess.run([*flags, "-c", str(src_path), "-o", str(obj_path)], check=True)
+        extra = ["-DG7_RADIO_FULL_NET=1"] if (net_full and obj_name == "adapter.obj") else []
+        subprocess.run([*flags, *extra, "-c", str(src_path), "-o", str(obj_path)], check=True)
         objects.append(obj_path)
     objects.extend(sorted((port_dir / "build").glob("*.obj")))
 
@@ -602,6 +604,7 @@ def patch_uefi_host_c(
     nic: str,
     boot_join: bool,
     readonly_control: bool,
+    net_full: bool = False,
 ) -> dict:
     """Wire standalone Glass7 opt-in radio services into AuroraCsmUefiHost.c."""
     orig = path.read_text(encoding="utf-8")
@@ -637,6 +640,8 @@ def patch_uefi_host_c(
     include_block = ""
     if readonly_control:
         include_block += "#define G7_RADIO_READONLY_CONTROL 1\n"
+    if net_full:
+        include_block += "#define G7_RADIO_FULL_NET 1\n"
     include_block += '#include "G9Radio.inc"\n'
     if boot_join:
         include_block += '#include "G9BootJoin.inc"\n'
@@ -829,6 +834,8 @@ def patch_uefi_host_c(
         fail("safety check failed: g9join.buf Tag 5 presence mismatch")
     if ("G7_RADIO_READONLY_CONTROL 1" in text) != readonly_control:
         fail("safety check failed: G7_RADIO_READONLY_CONTROL mismatch")
+    if ("G7_RADIO_FULL_NET 1" in text) != net_full:
+        fail("safety check failed: G7_RADIO_FULL_NET mismatch")
     if "#define GXP_BUILD_CAPS       0x7u" not in text:
         fail("safety check failed: GXP_BUILD_CAPS must be 0x7u (GPU off)")
 
@@ -842,7 +849,8 @@ def patch_uefi_host_c(
         "jit_enabled": ("ScratchBytes, BootMode, WantTso, TRUE))" in text),
         "boot_join": boot_join,
         "readonly_control": readonly_control,
-        "dhcp_only_datapath": True,
+        "dhcp_only_datapath": (not net_full),
+        "full_net_datapath": bool(net_full),
         "captures_enabled": False,
         "uploads_enabled": False,
         "gxp_build_caps": GXP_CAP_SMC | GXP_CAP_TRACKPAD | GXP_CAP_WIFI,
@@ -937,7 +945,9 @@ def compose(args: argparse.Namespace) -> dict:
         if "static BOOLEAN G9Private = TRUE;" not in radio_inc_text:
             fail("safety check failed: G9Private must initialize TRUE in G9Radio.inc")
         if "if (!GxpLeaseFrame(p, n, TRUE))" not in radio_inc_text or "!GxpLeaseFrame(p, len, FALSE)" not in radio_inc_text:
-            fail("safety check failed: unconditional DHCP-only GxpLeaseFrame filter missing")
+            fail("safety check failed: DHCP-only GxpLeaseFrame filter missing")
+        if args.net_full and "G9IsAllowedL3Frame" not in radio_inc_text:
+            fail("safety check failed: safe L3 EtherType allow-list missing for --net-full")
 
         # Package reference wireless firmware -> j516wifi.bin + overlay/G9Image.h.
         fw_meta = package_wireless_firmware(firmware_dir, stage, overlay)
@@ -953,6 +963,7 @@ def compose(args: argparse.Namespace) -> dict:
             work_dir=work_dir,
             overlay_dir=overlay,
             boot_join=args.boot_join,
+            net_full=args.net_full,
             clang=clang,
             llvm_ar=llvm_ar,
             llvm_nm=llvm_nm,
@@ -968,6 +979,7 @@ def compose(args: argparse.Namespace) -> dict:
             nic=args.nic,
             boot_join=args.boot_join,
             readonly_control=readonly_control,
+            net_full=args.net_full,
         )
         host_meta["has_overlay_cpu_c"] = (overlay / "AuroraCsmCpu.c").is_file()
         if args.nic == "pcnet" and host_meta["has_overlay_cpu_c"]:
@@ -1076,6 +1088,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="restrict guest G9WB control to OP_SCAN/OP_STATUS even without --boot-join",
     )
     p.add_argument(
+        "--net-full",
+        action="store_true",
+        help="explicitly opt in to full IPv4/ARP/IPv6 Ethernet pass-through (disables default "
+        "DHCP-only lab filter while keeping EAPOL/vendor-event blocking and zero-capture guards)",
+    )
+    p.add_argument(
         "--keep-intermediate",
         action="store_true",
         help="retain intermediate port/ and *.obj work directory inside --out",
@@ -1104,6 +1122,7 @@ def main(argv: list[str] | None = None) -> int:
                 "boot_join": manifest["host"]["boot_join"],
                 "readonly_control": manifest["host"]["readonly_control"],
                 "dhcp_only_datapath": manifest["host"]["dhcp_only_datapath"],
+                "full_net_datapath": manifest["host"]["full_net_datapath"],
                 "captures_enabled": manifest["host"]["captures_enabled"],
                 "uploads_enabled": manifest["host"]["uploads_enabled"],
                 "gxp_build_caps": manifest["host"]["gxp_build_caps"],

@@ -1,0 +1,137 @@
+--- a/AuroraCsmCore.c
++++ b/AuroraCsmCore.c
+@@ -796,6 +796,13 @@
+   // worker, without sharing register, TLB, interrupt or timer state.
+   CSM_U32 Stride = M->GxpWorkers ? M->GxpWorkers : M->NumVcpus - 1u;
+   CSM_U32 SeenSipi[CSM_MAX_VCPUS] = {0};
++  // Initialize the cache on the owning CPU, before publishing HostOnline.
++  // There is exactly one AP per worker in the dual translator profile.
++  CsmSetVcpuId(VcpuId);
++  if (M->JitEnabled && (M->NumVcpus != 2u || VcpuId != 1u ||
++      !CsmJitInitForVcpu(M, VcpuId, 32u * 1024u * 1024u))) {
++    return;
++  }
+   __atomic_store_n(&Ap->HostOnline, 1u, __ATOMIC_RELEASE);
+   while (__atomic_load_n(&M->Running, __ATOMIC_ACQUIRE)) {
+     CSM_BOOL Busy = CSM_FALSE, Scheduled = CSM_FALSE;
+@@ -809,19 +816,26 @@
+       CsmSetVcpuId(I);
+       CSM_U32 Sipi = __atomic_load_n(&Peer->SipiVector, __ATOMIC_ACQUIRE);
+       if (SeenSipi[I] != Sipi) {
++        if (Peer->Jit) CsmJitInvalidateAll(M);
+         CoreInitApForSipi(M, Peer, (CSM_U8)Sipi);
+         SeenSipi[I] = Sipi;
+       }
+       CSM_CPU_STATE *Cpu = &Peer->Cpu;
+       if (!Cpu->Halted) {
+         Busy = CSM_TRUE;
+-        for (CSM_U32 N = 0; N < 2048u && !Cpu->Halted && M->Running &&
+-             __atomic_load_n(&Peer->State, __ATOMIC_ACQUIRE) == CSM_AP_RUNNING &&
+-             __atomic_load_n(&Peer->SipiVector, __ATOMIC_ACQUIRE) == Sipi; N++) {
+-          if (!CsmCpuStepOne(M)) break;
+-          if (__atomic_load_n(&Peer->PendingNmi, __ATOMIC_ACQUIRE)) break;
+-          if (!Cpu->InhibitIrq && (Cpu->Rflags & X86_FLAG_IF) &&
+-              __atomic_load_n(&Cpu->IrqCheckPending, __ATOMIC_ACQUIRE)) break;
++        if (Peer->Jit) {
++          if (!__atomic_load_n(&Peer->PendingNmi, __ATOMIC_ACQUIRE)) {
++            CsmJitRunBurst(M, 2048u);
++          }
++        } else {
++          for (CSM_U32 N = 0; N < 2048u && !Cpu->Halted && M->Running &&
++               __atomic_load_n(&Peer->State, __ATOMIC_ACQUIRE) == CSM_AP_RUNNING &&
++               __atomic_load_n(&Peer->SipiVector, __ATOMIC_ACQUIRE) == Sipi; N++) {
++            if (!CsmCpuStepOne(M)) break;
++            if (__atomic_load_n(&Peer->PendingNmi, __ATOMIC_ACQUIRE)) break;
++            if (!Cpu->InhibitIrq && (Cpu->Rflags & X86_FLAG_IF) &&
++                __atomic_load_n(&Cpu->IrqCheckPending, __ATOMIC_ACQUIRE)) break;
++          }
+         }
+       }
+       if (__atomic_load_n(&Peer->State, __ATOMIC_ACQUIRE) != CSM_AP_RUNNING ||
+@@ -856,5 +870,6 @@
+     }
+   }
+   CsmSetVcpuId(VcpuId);
++  if (Ap->Jit) CsmJitDestroyForVcpu(M, VcpuId);
+   __atomic_store_n(&Ap->HostOnline, 0u, __ATOMIC_RELEASE);
+ }
+--- a/AuroraCsmJitA64.c
++++ b/AuroraCsmJitA64.c
+@@ -43,7 +43,7 @@
+ _Static_assert(X86_FLAG_SF == (1ULL << 7), "SF bit mismatch");
+ _Static_assert(X86_FLAG_OF == (1ULL << 11), "OF bit mismatch");
+ 
+-#if !defined(GXP_NCPU) && (defined(__aarch64__) || defined(_M_ARM64))
++#if defined(__aarch64__) || defined(_M_ARM64)
+ #define CSM_JIT_AARCH64 1
+ _Static_assert(sizeof(CSM_TLB_ENTRY) == 32u, "JIT assumes 32-byte CSM_TLB_ENTRY on AArch64");
+ _Static_assert(CSM_OFFSETOF(CSM_TLB_ENTRY, Tag) == 0u, "TLB Tag offset mismatch");
+@@ -8149,7 +8149,9 @@
+   // Probe ARMv8 generic timer (CNTVCT_EL0 / CNTFRQ_EL0) parity with Host.GetTicksNs for zero-bail RDTSC/RDTSCP!
+   // 100% platform-agnostic: only arms if 2.4GHz is an exact integer multiple of CNTFRQ_EL0 AND epochs match!
+   Ctx->TscCntvctScale = 0u;
+-  if (M->Host.GetTicksNs) {
++  // USB transfers can change CNTVCT on the boot CPU alone. Keep both
++  // RDTSC and RDTSCP on the shared clock through Mu's slow path.
++  if (M->NumVcpus == 1u && M->Host.GetTicksNs) {
+     CSM_U64 Frq = 0ULL, Vct = 0ULL;
+     __asm__ volatile ("mrs %0, cntfrq_el0" : "=r"(Frq));
+     __asm__ volatile ("mrs %0, cntvct_el0" : "=r"(Vct));
+--- a/AuroraCsmUefiHost.c
++++ b/AuroraCsmUefiHost.c
+@@ -409,6 +409,13 @@
+     }
+   }
+ #endif
++  // Confirm hardware ordering on this physical CPU before its JIT can
++  // elide software barriers. A failed check leaves HostOnline clear.
++  UINT64  Caps = 0;
++  if (!QueryAuraCsmCaps (&Caps, NULL, NULL) ||
++      (Caps & AURORA_CSM_CTL_CAP_TSO_ACTIVE) == 0) {
++    return;
++  }
+   CsmSetVcpuId ((CSM_U32)Blk->VcpuId);
+   CsmRunApWorker ((CSM_MACHINE *)(UINTN)Blk->Machine, (CSM_U32)Blk->VcpuId);
+   // Returning enters the trampoline's PSCI CPU_OFF (0x84000002) park sequence.
+@@ -3358,6 +3365,11 @@
+         break;
+       }
+       ZeroMem ((VOID *)(UINTN)H->ApStackBase[v], UEFI_AP_STACK_SIZE);
++      H->ApJitBuf[v] = UefiAllocJitDirect (UEFI_AP_JIT_CACHE_SIZE);
++      if (H->ApJitBuf[v] == NULL) {
++        ApAllocOk = FALSE;
++        break;
++      }
+     }
+ 
+     if (!ApAllocOk) {
+@@ -3435,7 +3447,7 @@
+ RestartGuest:
+   if (!CsmMachineInit (M, &Ops, (CSM_U8 *)(UINTN)RamAddr, RamBytes,
+                        (CSM_U8 *)(UINTN)VramAddr, (CSM_U8 *)(UINTN)ScratchAddr,
+-                       ScratchBytes, BootMode, WantTso, FALSE)) {
++                       ScratchBytes, BootMode, WantTso, TRUE)) {
+     CloseLegacyPower (H);
+     if (H->TsoActive) {
+       UefiSetTso (H, CSM_FALSE);
+@@ -3640,7 +3652,8 @@
+     // Launch secondary P-cores via standard ARM PSCI CPU_ON (0xC4000003)
+     UINT32 Started = 0;
+     if (M->NumVcpus == GXP_NCPU && H->NumVcpus > 1 && H->TsoActive && !M->HwMmuEnabled &&
+-        !M->JitEnabled && H->ApTrampolinePage != NULL && H->ApBootBlocks != NULL) {
++        M->JitEnabled && H->UseCntpct && H->ApJitBuf[1] != NULL &&
++        H->ApTrampolinePage != NULL && H->ApBootBlocks != NULL) {
+       UINT64  MairEl1 = 0, TcrEl1 = 0, Ttbr0El1 = 0, Ttbr1El1 = 0;
+       UINT64  SctlrEl1 = 0, CpacrEl1 = 0, VbarEl1 = 0;
+ 
+@@ -3692,7 +3705,9 @@
+                  UefiNowNs (H) < DeadNs) {
+             __asm__ volatile ("yield");
+           }
+-          if (Ap != NULL && __atomic_load_n (&Ap->HostOnline, __ATOMIC_ACQUIRE) != 0u) {
++          if (Ap != NULL && __atomic_load_n (&Ap->HostOnline, __ATOMIC_ACQUIRE) != 0u &&
++              Ap->Jit != NULL) {
++            DEBUG ((DEBUG_ERROR, "[GXPSMP] AP=%u JIT=1 TSO=1 shared_clock=1\r\n", v));
+             H->LaunchedAps++;
+             DEBUG ((DEBUG_ERROR, "[CSM] SMP: vCPU%u online on MPIDR=0x%lx (NT worker)\r\n", v, H->ApMpidrs[v]));
+           } else {

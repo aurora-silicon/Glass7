@@ -18,9 +18,11 @@ def main():
                         help="opt into guest DHCP checks on a restricted radio boot")
     parser.add_argument("--display-check", action="store_true",
                         help="temporarily switch modes and verify restoration on the disposable desktop")
+    parser.add_argument("--input-check", action="store_true",
+                        help="run the interactive built-in keyboard and trackpad check before the desktop report")
     args = parser.parse_args()
-    if args.network_check and args.display_check:
-        parser.error("run the display exercise on a separate offline desktop")
+    if args.network_check and (args.display_check or args.input_check):
+        parser.error("run display and input checks on an offline desktop")
     out = args.out.resolve()
     if out.exists() or args.out.is_symlink() or out.is_relative_to(ROOT):
         parser.error("use a new directory outside the repository")
@@ -47,6 +49,8 @@ def main():
         shutil.copyfile(ROOT / "tools/lab/network.cmd", drivers / "NETWORK.CMD")
     if args.display_check:
         (drivers / "display.flag").write_text("temporary mode exercise\n")
+    if args.input_check:
+        shutil.copyfile(src / "G7INPUT.EXE", drivers / "G7INPUT.EXE")
     shutil.copyfile(ROOT / "tools/lab/offline.cmd", out / "RUN.CMD")
     with (out / "payload.sha256").open("x") as hashes:
         for file in [out / "RUN.CMD", *sorted(drivers.rglob("*"))]:

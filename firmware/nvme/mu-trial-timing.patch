@@ -1,0 +1,108 @@
+--- a/AuroraCsmCore.c
++++ b/AuroraCsmCore.c
+@@ -552,6 +552,8 @@
+ }
+ 
+ #define GXP_WINDOW_NS 500000ULL
++// Private counters. BSP only. Read at the existing five-second sample.
++CSM_U64 G7Windows, G7Late, G7Ready, G7PresentNs;
+ 
+ static CSM_U32
+ GxpWakeShareNs(const CSM_MACHINE *M)
+@@ -577,6 +579,8 @@
+ {
+   const CSM_U64 WindowNs = GXP_WINDOW_NS;
+   if (!M->GxpWorkers || NowNs - M->GxpEpochNs < WindowNs) return;
++  ++G7Windows;
++  if (M->GxpEpochNs && NowNs - M->GxpEpochNs >= 2u * WindowNs) ++G7Late;
+   M->GxpEpochNs = NowNs;
+   // Give every AP a minimum share, including newly woken cores. Lend
+   // spare time to CPUs that used a full burst or entered user mode.
+@@ -597,6 +601,7 @@
+   // Even at budget one, lend idle shares to busy CPUs. Charge every
+   // unmasked worker its wake share before splitting the remaining time.
+   // With all workers busy this reduces to the original equal split.
++  G7Ready += Ready;
+   CSM_U64 Reserved = (M->GxpWorkers - Ready) * GxpWakeShareNs(M);
+   CSM_U64 Allowance = WindowNs * M->GxpBudget;
+   CSM_U64 Duration = Ready && Allowance > Reserved ? (Allowance - Reserved) / Ready : 0u;
+@@ -638,7 +643,9 @@
+ 
+   if (Force || NowNs - M->LastPresentNs >= kFrameIntervalNs) {
+     M->LastPresentNs = NowNs;
++    CSM_U64 G7Start = CoreNowNs(M);
+     CsmVgaPresentIfDirty(M);
++    G7PresentNs += CoreNowNs(M) - G7Start;
+   }
+ }
+ 
+--- a/Glass7Disk.inc
++++ b/Glass7Disk.inc
+@@ -8,6 +8,7 @@
+ STATIC UEFI_ISO_BACKING G7Source;
+ STATIC UINT32 G7Clean[G7_CLEAN_COUNT];
+ STATIC BOOLEAN G7Stop;
++STATIC UINT64 G7IoNs, G7Lines;
+ 
+ // The SMC, its rate limiter and fan spin-up deadlines follow physical time.
+ STATIC UINT64
+@@ -68,6 +69,7 @@
+     UINT32 Index = Block % G7_CLEAN_COUNT;
+     UINT8 *Line = H->RamDiskHdd + (UINTN)Index * G7_BLOCK_BYTES;
+     if (G7Stop) return CSM_FALSE;
++    UINT64 G7Start = UefiNowNs (H);
+     if (G7Clean[Index] != Block + 1 && !(Write && Size == G7_BLOCK_BYTES)) {
+       G7Clean[Index] = 0;
+       if (!XferPreadRaw (&G7Source, Off - Pos, G7_BLOCK_BYTES, Line)) {
+@@ -89,6 +91,8 @@
+     } else {
+       CopyMem (Bytes, Line + Pos, Size);
+     }
++    G7IoNs += UefiNowNs (H) - G7Start;
++    ++G7Lines;
+     if (H->PowerSessionOpen && !H->PowerReleased &&
+         G7PowerNowNs (H) - H->PowerLastNs >= G7PowerIntervalNs (H)) {
+       PollLegacyPower (H, UefiNowNs (H), FALSE);
+--- a/AuroraCsmUefiHost.c
++++ b/AuroraCsmUefiHost.c
+@@ -2191,6 +2191,9 @@
+ 
+ // The interpreter polls input on the BSP even while the x86 guest is halted.
+ // Keep sampling independent of Windows, its timer and the monitor process.
++extern CSM_U64 G7Windows, G7Late, G7Ready, G7PresentNs;
++STATIC UINT64 G7PauseNs, G7PauseMax, G7PauseCalls;
++STATIC UINT64 G7RequestNs, G7MaxOverrunNs, G7Overruns;
+ STATIC
+ VOID
+ PollLegacyPower (
+@@ -2238,6 +2241,16 @@
+       __atomic_store_n (&H->Machine->GxpCooling, 0u, __ATOMIC_RELEASE);
+       CsmWakeEvent ();
+       H->Machine->LastPollNs = NowNs;
++      // Only count waits which actually armed. PowerDelay uses 100 ns units.
++      UINT64 Requested = H->PowerDelay * 100ULL;
++      UINT64 Elapsed = NowNs - StartNs;
++      UINT64 Overrun = Elapsed > Requested ? Elapsed - Requested : 0;
++      G7RequestNs += Requested;
++      G7PauseNs += Elapsed;
++      G7PauseMax = MAX (G7PauseMax, Elapsed);
++      G7MaxOverrunNs = MAX (G7MaxOverrunNs, Overrun);
++      if (Overrun >= 1000000ULL) ++G7Overruns;
++      ++G7PauseCalls;
+     }
+   }
+ 
+@@ -2439,6 +2452,13 @@
+             M->Ps2.MouseId));
+     // Glass7: all framebuffer capture/uploads suppressed.
+     (VOID)CaptureOff;
++    // Use a fresh matching wall timestamp since NowNs predates PollLegacyPower.
++    DEBUG ((DEBUG_ERROR, "[G7TIME] wall=%Lu pause=%Lu calls=%Lu max=%Lu io=%Lu lines=%Lu display=%Lu windows=%Lu late=%Lu ready=%Lu "
++            "request=%Lu overmax=%Lu over1ms=%Lu\r\n",
++            (UefiNowNs (H) - H->StartNs) / 1000ULL, G7PauseNs / 1000ULL,
++            G7PauseCalls, G7PauseMax / 1000ULL, G7IoNs / 1000ULL, G7Lines,
++            G7PresentNs / 1000ULL, G7Windows, G7Late, G7Ready,
++            G7RequestNs / 1000ULL, G7MaxOverrunNs / 1000ULL, G7Overruns));
+     H->LastStatNs    = NowNs;
+     H->LastStatInsns = TotInsns;
+     CSM_U64  Hw4K = 0, Hw2M = 0, HwBail = 0, HwCr3 = 0;

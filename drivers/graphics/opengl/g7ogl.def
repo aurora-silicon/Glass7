@@ -1,0 +1,22 @@
+LIBRARY g7ogl.dll
+EXPORTS
+    DrvValidateVersion
+    DrvDescribePixelFormat
+    DrvSetPixelFormat
+    DrvCreateContext
+    DrvCreateLayerContext
+    DrvDeleteContext
+    DrvSetContext
+    DrvReleaseContext
+    DrvSwapBuffers
+    DrvGetProcAddress
+    DrvCopyContext
+    DrvShareLists
+    DrvDescribeLayerPlane
+    DrvSetLayerPaletteEntries
+    DrvGetLayerPaletteEntries
+    DrvRealizeLayerPalette
+    DrvSwapLayerBuffers
+    DrvPresentBuffers
+    DrvSetCallbackProcs
+    DrvSwapMultipleBuffers

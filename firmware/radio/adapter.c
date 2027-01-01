@@ -7,8 +7,13 @@
 
 static APPLE_BCM_WIFI_DEVICE_CONTEXT dev;
 static struct apple_bcm_wifi_manifest manifest;
-static unsigned char queue[64][1536];
-static unsigned short lengths[64];
+#if defined(G7_RADIO_FULL_NET) && G7_RADIO_FULL_NET
+#define G9_RX_QUEUE_LEN 256u
+#else
+#define G9_RX_QUEUE_LEN 64u
+#endif
+static unsigned char queue[G9_RX_QUEUE_LEN][1536];
+static unsigned short lengths[G9_RX_QUEUE_LEN];
 static unsigned head,tail;
 static int running, linkup, ring;
 static unsigned char peer[6];
@@ -26,7 +31,7 @@ int g9_ioctl(unsigned cmd,const void *in,unsigned n,void *out,unsigned cap,unsig
   return NT_SUCCESS(status)?0:(int)status;
 }
 static BOOLEAN Receive(PAPPLE_BCM_WIFI_DEVICE_CONTEXT c,const UCHAR *buf,ULONG len) {
-  unsigned t=(tail+1)%64;
+  unsigned t=(tail+1)%G9_RX_QUEUE_LEN;
   if(t==head || len<14 || len>sizeof(queue[0]))return 0;
   if(buf[12]==0x88 && buf[13]==0x6c){g9_control_event(buf,len);return 0;}
   memcpy(queue[tail],buf,len);lengths[tail]=(unsigned short)len;tail=t;return 1;
@@ -46,12 +51,15 @@ static void Event(PAPPLE_BCM_WIFI_DEVICE_CONTEXT c,const struct apple_bcm_wifi_e
 unsigned g9_rx(unsigned char *buf,unsigned cap){
   if(head==tail || !buf)return 0;
   unsigned n=lengths[head];if(n<=cap)memcpy(buf,queue[head],n);
-  head=(head+1)%64;return n<=cap?n:0;
+  head=(head+1)%G9_RX_QUEUE_LEN;return n<=cap?n:0;
 }
 int g9_link(void){return running && linkup && ring;}
 int g9_tx(const unsigned char *p,unsigned n) {
   if(!g9_link() || !p || n<14 || n>1518 || memcmp(p+6,dev.MacAddress,6))return 0;
   unsigned char *tx=AppleBcmWifiHwGetTxBuffer(&dev);
+#if defined(G7_RADIO_FULL_NET) && G7_RADIO_FULL_NET
+  if(!tx){AppleBcmWifiHwPollService(&dev);tx=AppleBcmWifiHwGetTxBuffer(&dev);}
+#endif
   if(!tx)return 0;
   memcpy(tx,p,n);
   return AppleBcmWifiHwSubmitPreparedTransmit(&dev,n)!=0;

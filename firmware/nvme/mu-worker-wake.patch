@@ -1,0 +1,214 @@
+--- a/AuroraCsmCore.c
++++ b/AuroraCsmCore.c
+@@ -551,7 +551,13 @@ CoreServiceInterrupts(CSM_MACHINE *M)
+   }
+ }
+
+-#define GXP_WINDOW_NS 500000ULL
++#define GXP_WINDOW_NS   500000ULL
++#define GXP_DUR_SHIFT   8u
++#define GXP_DUR_MASK    0xFFFULL
++#define GXP_WAKE_SHIFT  12u
++#define GXP_MASK_SHIFT  24u
++#define GXP_EPOCH_SHIFT 40u
++_Static_assert(CSM_MAX_VCPUS <= 16u, "GxpWindow mask supports up to 16 vCPUs");
+ // Private counters. BSP only. Read at the existing five-second sample.
+ CSM_U64 G7Windows, G7Late, G7Ready, G7PresentNs;
+
+@@ -571,14 +577,15 @@ GxpWakeShareNs(const CSM_MACHINE *M)
+ // One physical owner per CPU. The BSP keeps device service on a P core.
+ // All APs can execute together. Limit the wall time of their work rather
+ // than delaying the one CPU holding a guest spin lock for an entire rotation.
+-// Publish a generation and duration in one store. Each AP measures locally:
+-// counter offsets during USB boot can differ, so never send absolute times.
+-// Missed windows never accumulate. New epochs also service HLT timers.
++// Publish a generation, mask, wake grant, and ready grant in one store. Each
++// AP measures locally: counter offsets during USB boot can differ, so never
++// send absolute times. Missed windows never accumulate. New epochs also
++// service HLT timers.
+ static void
+ GxpAdmitWorkers(CSM_MACHINE *M, CSM_U64 NowNs)
+ {
+   const CSM_U64 WindowNs = GXP_WINDOW_NS;
+-  if (!M->GxpWorkers || NowNs - M->GxpEpochNs < WindowNs) return;
++  if (!M->GxpWorkers || NowNs < M->GxpEpochNs || NowNs - M->GxpEpochNs < WindowNs) return;
+   ++G7Windows;
+   if (M->GxpEpochNs && NowNs - M->GxpEpochNs >= 2u * WindowNs) ++G7Late;
+   M->GxpEpochNs = NowNs;
+@@ -595,21 +602,38 @@ GxpAdmitWorkers(CSM_MACHINE *M, CSM_U64 NowNs)
+     }
+   }
+ #ifdef AURORA_CSM_HOST
+-  CSM_U64 Floor = GxpWakeShareNs(M);
+-  CSM_U64 Duration = Ready ? Floor + WindowNs * (M->GxpBudget - 1u) / Ready : Floor;
++  CSM_U64 Floor = M->GxpBudget ? GxpWakeShareNs(M) : 0ULL;
++  CSM_U64 Extra = M->GxpBudget > 1u ? WindowNs * (CSM_U64)(M->GxpBudget - 1u) : 0ULL;
++  CSM_U64 Duration = M->GxpBudget ? (Ready ? Floor + Extra / Ready : Floor) : 0ULL;
++  if (Duration > WindowNs) Duration = WindowNs;
++  CSM_U64 WakeDuration = Floor;
++  if (WakeDuration > WindowNs) WakeDuration = WindowNs;
+ #else
+   // Even at budget one, lend idle shares to busy CPUs. Charge every
+   // unmasked worker its wake share before splitting the remaining time.
+-  // With all workers busy this reduces to the original equal split.
++  // Redistribute strictly unused authorized budget (when Ready < GxpBudget)
++  // across unmasked workers so newly woken APs run without exceeding GxpBudget.
+   G7Ready += Ready;
+-  CSM_U64 Reserved = (M->GxpWorkers - Ready) * GxpWakeShareNs(M);
+-  CSM_U64 Allowance = WindowNs * M->GxpBudget;
+-  CSM_U64 Duration = Ready && Allowance > Reserved ? (Allowance - Reserved) / Ready : 0u;
+-#endif
++  CSM_U32 IdleCount = M->GxpWorkers - Ready;
++  CSM_U64 Reserved = (CSM_U64)IdleCount * GxpWakeShareNs(M);
++  CSM_U64 Allowance = WindowNs * (CSM_U64)M->GxpBudget;
++  CSM_U64 Duration = Ready && Allowance > Reserved ? (Allowance - Reserved) / Ready : 0ULL;
+   if (Duration > WindowNs) Duration = WindowNs;
+-  CSM_U64 Epoch = (__atomic_load_n(&M->GxpWindow, __ATOMIC_RELAXED) >> 40) + 1u;
+-  // One coherent snapshot: 24-bit generation, 16-bit mask, 24-bit duration.
+-  CSM_U64 Window = (Epoch << 40) | ((CSM_U64)Mask << 24) | Duration;
++  CSM_U64 UsedByReady = (CSM_U64)Ready * Duration;
++  CSM_U64 Slack = (Allowance > UsedByReady) ? (Allowance - UsedByReady) : 0ULL;
++  CSM_U64 WakeDuration = IdleCount ? (Slack / IdleCount) : 0ULL;
++  if (WakeDuration > WindowNs) WakeDuration = WindowNs;
++#endif
++  // Truncate down to 256 ns units so decoded grants never exceed Allowance.
++  CSM_U64 DurUnits  = Duration >> GXP_DUR_SHIFT;
++  CSM_U64 WakeUnits = WakeDuration >> GXP_DUR_SHIFT;
++  if (DurUnits > GXP_DUR_MASK) DurUnits = GXP_DUR_MASK;
++  if (WakeUnits > GXP_DUR_MASK) WakeUnits = GXP_DUR_MASK;
++  CSM_U64 Epoch = ((__atomic_load_n(&M->GxpWindow, __ATOMIC_RELAXED) >> GXP_EPOCH_SHIFT) + 1ULL) & 0xFFFFFFULL;
++  if (Epoch == 0ULL) Epoch = 1ULL;
++  // One coherent snapshot: 24-bit epoch, 16-bit mask, 12-bit wake, 12-bit dur.
++  CSM_U64 Window = (Epoch << GXP_EPOCH_SHIFT) | ((CSM_U64)Mask << GXP_MASK_SHIFT) |
++                   (WakeUnits << GXP_WAKE_SHIFT) | DurUnits;
+   __atomic_store_n(&M->GxpWindow, Window, __ATOMIC_RELEASE);
+   CsmWakeEvent();
+ }
+@@ -625,7 +649,7 @@ CorePollInputAndPresent(CSM_MACHINE *M, CSM_U64 NowNs, CSM_BOOL Force)
+     M->Host.BspService(M->Host.Ctx);
+   }
+
+-  if (Force || NowNs - M->LastPollNs >= kInputPollIntervalNs) {
++  if (Force || (NowNs >= M->LastPollNs && NowNs - M->LastPollNs >= kInputPollIntervalNs)) {
+     M->LastPollNs = NowNs;
+     if (M->Host.PollInput) {
+       CSM_INPUT_EVENT Events[32];
+@@ -639,13 +663,25 @@ CorePollInputAndPresent(CSM_MACHINE *M, CSM_U64 NowNs, CSM_BOOL Force)
+         CsmDevicesProcessInput(M, &Events[i]);
+       }
+     }
++    // PollInput may have slept in a cooling pause or slow input poll. Refresh
++    // the scheduling window and tick expired timers immediately on return.
++    CSM_U64 AfterPollNs = CoreNowNs(M);
++    if (AfterPollNs > NowNs) {
++      NowNs = AfterPollNs;
++      GxpAdmitWorkers(M, NowNs);
++      CsmDevicesTick(M, NowNs);
++    }
+   }
+
+-  if (Force || NowNs - M->LastPresentNs >= kFrameIntervalNs) {
++  if (Force || (NowNs >= M->LastPresentNs && NowNs - M->LastPresentNs >= kFrameIntervalNs)) {
+     M->LastPresentNs = NowNs;
+     CSM_U64 G7Start = CoreNowNs(M);
+     CsmVgaPresentIfDirty(M);
+-    G7PresentNs += CoreNowNs(M) - G7Start;
++    CSM_U64 G7End = CoreNowNs(M);
++    if (G7End > G7Start) {
++      G7PresentNs += G7End - G7Start;
++    }
++    GxpAdmitWorkers(M, G7End);
+   }
+ }
+
+@@ -874,7 +910,7 @@ CsmRunApWorker(CSM_MACHINE *M, CSM_U32 VcpuId)
+   CsmSetVcpuId(VcpuId);
+   if (!M->JitEnabled || !CsmJitInitForVcpu(M, VcpuId, 32u * 1024u * 1024u)) return;
+   CSM_U32 SeenSipi[CSM_MAX_VCPUS] = {0};
+-  CSM_U64 LastTick = 0, LocalWindow = 0, StartNs = 0;
++  CSM_U64 LastTick = 0, LocalWindow = 0, UsedNs = 0;
+   CSM_BOOL Demand = CSM_FALSE;
+ #ifndef AURORA_CSM_HOST
+   CSM_U64 Physical, Virtual;
+@@ -910,10 +946,13 @@ CsmRunApWorker(CSM_MACHINE *M, CSM_U32 VcpuId)
+       if (LocalWindow != Window) {
+         Demand = CSM_FALSE;
+         LocalWindow = Window;
+-        StartNs = CoreNowNs(M);
++        UsedNs = 0ULL;
+       }
+-      CSM_U32 Duration = (Window & (1ULL << (I + 24u))) ?
+-                         (CSM_U32)(Window & 0xFFFFFFu) : GxpWakeShareNs(M);
++      CSM_U32 Duration = Window ?
++                         ((Window & (1ULL << (I + GXP_MASK_SHIFT))) ?
++                          (CSM_U32)((Window & GXP_DUR_MASK) << GXP_DUR_SHIFT) :
++                          (CSM_U32)(((Window >> GXP_WAKE_SHIFT) & GXP_DUR_MASK) << GXP_DUR_SHIFT)) :
++                         GxpWakeShareNs(M);
+       // Only wait outside emulated instructions and all device locks.
+       // A halted AP can still poll LAPIC/NMI/IPI without a work grant.
+       if (Cpu->Halted && LastTick == Window &&
+@@ -923,7 +962,7 @@ CsmRunApWorker(CSM_MACHINE *M, CSM_U32 VcpuId)
+         Scheduled = CSM_FALSE;
+         continue;
+       }
+-      CSM_BOOL Expired = CoreNowNs(M) - StartNs >= Duration;
++      CSM_BOOL Expired = UsedNs >= Duration;
+       if (!Cpu->Halted && Expired && LastTick == Window &&
+           !__atomic_load_n(&Peer->PendingNmi, __ATOMIC_ACQUIRE) &&
+           !(Cpu->Rflags & X86_FLAG_IF && !Cpu->InhibitIrq &&
+@@ -939,22 +978,34 @@ CsmRunApWorker(CSM_MACHINE *M, CSM_U32 VcpuId)
+         while (Active > Peak && !__atomic_compare_exchange_n(&M->GxpPeakBurst, &Peak,
+                Active, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+         Busy = CSM_TRUE;
+-        // Bound each dispatch and check the physical time grant between
+-        // dispatches, including while a guest is spinning with IRQs off.
++        // Bound each dispatch and charge only active execution time against
++        // this window's grant so halted APs woken mid-window run immediately.
++        CSM_U64 BurstStartNs = CoreNowNs(M);
++        CSM_U64 BurstLimitNs = (CSM_U64)Duration - UsedNs;
++        CSM_U64 CurRemNs = BurstLimitNs;
+         CSM_U32 Done = 0;
+         while (Done < 2048u && !Cpu->Halted && M->Running &&
+                __atomic_load_n(&Peer->State, __ATOMIC_ACQUIRE) == CSM_AP_RUNNING &&
+                __atomic_load_n(&Peer->SipiVector, __ATOMIC_ACQUIRE) == Sipi &&
+                !__atomic_load_n(&Peer->PendingNmi, __ATOMIC_ACQUIRE)) {
+-          CSM_U32 Ran = CsmJitRunBurst(M, 64u);
++          CSM_U32 Step = (CurRemNs >= 16384ULL) ? 256u : 64u;
++          if (Step > 2048u - Done) Step = 2048u - Done;
++          CSM_U32 Ran = CsmJitRunBurst(M, Step);
+           if (!Ran) break;
+           Done += Ran;
+-          if (Done >= 128u || Cpu->Cpl == 3u) Demand = CSM_TRUE;
+-          if (__atomic_load_n(&M->GxpCooling, __ATOMIC_ACQUIRE) ||
+-              CoreNowNs(M) - StartNs >= Duration) break;
++          CSM_U64 NowNs = CoreNowNs(M);
++          CSM_U64 SliceUsed = (NowNs > BurstStartNs) ? (NowNs - BurstStartNs) : 0ULL;
++          CSM_BOOL BudgetHit = SliceUsed >= BurstLimitNs;
++          if (Done >= 128u || Cpu->Cpl == 3u || BudgetHit) Demand = CSM_TRUE;
++          if (__atomic_load_n(&M->GxpCooling, __ATOMIC_ACQUIRE) || BudgetHit ||
++              __atomic_load_n(&M->GxpWindow, __ATOMIC_ACQUIRE) != LocalWindow) break;
++          CurRemNs = BurstLimitNs - SliceUsed;
+           if (!Cpu->InhibitIrq && (Cpu->Rflags & X86_FLAG_IF) &&
+               __atomic_load_n(&Cpu->IrqCheckPending, __ATOMIC_ACQUIRE)) break;
+         }
++        CSM_U64 EndNs = CoreNowNs(M);
++        UsedNs += (EndNs > BurstStartNs) ? (EndNs - BurstStartNs) : 1ULL;
++        if (!Cpu->Halted && UsedNs >= Duration) Demand = CSM_TRUE;
+         __atomic_sub_fetch(&M->GxpInBurst, 1u, __ATOMIC_RELAXED);
+       }
+       if (__atomic_load_n(&Peer->State, __ATOMIC_ACQUIRE) != CSM_AP_RUNNING ||
+@@ -963,12 +1014,14 @@ CsmRunApWorker(CSM_MACHINE *M, CSM_U32 VcpuId)
+       if (__atomic_exchange_n(&Peer->PendingNmi, 0u, __ATOMIC_ACQ_REL)) {
+         Cpu->Halted = 0u;
+         CsmDeliverExternalInterrupt(M, 2u);
++        if (UsedNs < Duration) Busy = CSM_TRUE;
+       } else if ((Cpu->Rflags & X86_FLAG_IF) && !Cpu->InhibitIrq) {
+         __atomic_store_n(&Cpu->IrqCheckPending, 0u, __ATOMIC_RELEASE);
+         CSM_S32 Irq = CsmInterruptPollVcpu(M, I);
+         if (Irq >= 0) {
+           Cpu->Halted = 0u;
+           CsmDeliverExternalInterrupt(M, (CSM_U8)Irq);
++          if (UsedNs < Duration) Busy = CSM_TRUE;
+         }
+       }
+       __atomic_store_n(&Peer->GxpShort, Cpu->Halted || !Demand, __ATOMIC_RELEASE);

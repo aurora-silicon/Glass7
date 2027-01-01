@@ -321,6 +321,7 @@ static bool pack_g15c_code_container(uint8_t *dst, size_t dst_cap,
     const size_t block_size = agx3_code_block_size(main_span);
 
     if (!part->binary || !block_size || part->info.has_preamble ||
+        part->info.main_size == 0 ||
         part->info.main_offset != 0 ||
         part->info.main_size > part->info.binary_size ||
         lead_size + block_size > dst_cap) {
@@ -341,8 +342,23 @@ static bool pack_g15c_code_container(uint8_t *dst, size_t dst_cap,
         return false;
     }
 
+    uint8_t expected_const[AGX3_CONTAINER_CONSTANT_PROGRAM_SIZE];
+    agx3_build_container_constant_program(expected_const, fragment, false);
+    if (memcmp(dst + lead_size + AGX3_CODE_BLOCK_HEADER_SIZE,
+               expected_const, sizeof(expected_const)) != 0) {
+        fprintf(stderr,
+                "compiler: container constant program mismatch (fragment=%u)\n",
+                fragment ? 1u : 0u);
+        return false;
+    }
+
     *container_bytes_out = lead_size + block_size;
     *entry_offset_out = lead_size + AGX3_CODE_BLOCK_ENTRY_OFFSET;
+    if ((*entry_offset_out & 63u) != 0u) {
+        fprintf(stderr, "compiler: unaligned container entry offset %zu\n",
+                *entry_offset_out);
+        return false;
+    }
     return true;
 }
 
@@ -487,7 +503,8 @@ int main(int argc, char **argv)
     if (vs_part.info.has_preamble || vs_part.info.scratch_size ||
         vs_part.info.agx3_spectpr_scratch_size || vs_part.info.local_size ||
         vs_part.info.uses_sampler_heap || vs_part.info.uses_txf ||
-        !vs_part.info.agx3_staging_known ||
+        vs_part.info.uses_resource_info_query || vs_part.info.uses_ray_traversal ||
+        !vs_part.info.agx3_staging_known || vs_part.info.nr_gprs == 0 ||
         vs_part.info.rodata.size_16 * 2u > G7R_RODATA_MAX_BYTES) {
         fprintf(stderr,
                 "compiler: VS unsupported resource shape: preamble=%u scratch=%u spectpr=%u rodata=%u\n",
@@ -539,7 +556,9 @@ int main(int argc, char **argv)
     if (fs_part.info.has_preamble || fs_part.info.scratch_size ||
         fs_part.info.agx3_spectpr_scratch_size || fs_part.info.local_size ||
         fs_part.info.uses_sampler_heap || fs_part.info.uses_txf ||
+        fs_part.info.uses_resource_info_query || fs_part.info.uses_ray_traversal ||
         fs_part.info.rodata.size_16 != 0 || !fs_part.info.agx3_staging_known ||
+        fs_part.info.nr_gprs == 0 ||
         fs_part.info.reads_tib || fs_part.info.writes_sample_mask ||
         fs_part.info.tag_write_disable) {
         fprintf(stderr,
@@ -643,7 +662,11 @@ int main(int argc, char **argv)
 
     if (!agx3_g17p_rt0_bg_shader_resources_match(AGX3_G17P_RT0_BG_CLEAR,
                                                  bg_part.info.push_count,
-                                                 bg_part.info.uses_txf)) {
+                                                 bg_part.info.uses_txf) ||
+        bg_part.info.has_preamble || bg_part.info.scratch_size ||
+        bg_part.info.agx3_spectpr_scratch_size || bg_part.info.local_size ||
+        bg_part.info.uses_sampler_heap || bg_part.info.uses_resource_info_query ||
+        bg_part.info.uses_ray_traversal) {
         fprintf(stderr, "compiler: BG Clear shader push_count=%u txf=%u mismatch\n",
                 bg_part.info.push_count, bg_part.info.uses_txf);
         return 13;
@@ -676,7 +699,11 @@ int main(int argc, char **argv)
     ralloc_free(eot_b.shader);
 
     if (eot_part.info.binary_size != 68 || eot_part.info.nr_gprs != 8 ||
-        !eot_part.info.agx3_staging_known || eot_part.info.agx3_staging_halfs != 8) {
+        !eot_part.info.agx3_staging_known || eot_part.info.agx3_staging_halfs != 8 ||
+        eot_part.info.has_preamble || eot_part.info.scratch_size ||
+        eot_part.info.agx3_spectpr_scratch_size || eot_part.info.local_size ||
+        eot_part.info.uses_sampler_heap || eot_part.info.uses_txf ||
+        eot_part.info.uses_resource_info_query || eot_part.info.uses_ray_traversal) {
         fprintf(stderr, "compiler: unexpected EOT Store geometry: size=%u gprs=%u staging=%u\n",
                 eot_part.info.binary_size, eot_part.info.nr_gprs,
                 eot_part.info.agx3_staging_halfs);

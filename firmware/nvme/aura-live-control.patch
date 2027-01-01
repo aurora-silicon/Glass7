@@ -1,0 +1,17 @@
+--- a/src/hv/windows/hv_xfer.h
++++ b/src/hv/windows/hv_xfer.h
+@@ -122,2 +122,3 @@
+ void hv_g7_monitor_poll(void);
++void hv_g7_console_poll(u64 *args);
+ void hv_g7_monitor_sample(u64 instructions, u64 mode, u64 pause_us, u64 gpu, u64 frames, const u64 *power);
+--- a/src/hv/windows/hv_exc_sysreg.c
++++ b/src/hv/windows/hv_exc_sysreg.c
+@@ -1072,3 +1072,8 @@
+         }
++        if (ctx->regs[1] == 0x47374331 && hv_csm_power_prepared()) { /* G7C1 */
++            hv_g7_console_poll(&ctx->regs[1]);
++            ctx->regs[0] = HV_CSM_CTL_ACK;
++            return true;
++        }
+         if (ctx->regs[1] == HV_CSM_CTL_OP_POWER && hv_csm_power_prepared()) {
+             u64 instructions = ctx->regs[2], mode = ctx->regs[3], pause_us = ctx->regs[4];

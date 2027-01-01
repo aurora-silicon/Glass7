@@ -1,0 +1,140 @@
+--- a/src/hv/windows/hv.h
++++ b/src/hv/windows/hv.h
+@@ -393,6 +393,8 @@
+ #define HV_CSM_CTL_OP_ENUM_CPUS    3ULL
+ #define HV_CSM_CTL_OP_POWER        4ULL
+ #define HV_CSM_CTL_OP_POWER_CLOSE  5ULL
++#define HV_CSM_CTL_OP_MTP_AFE      6ULL
++#define HV_CSM_CTL_CAP_MTP_AFE     BIT(5)
+ #define HV_CSM_CTL_CAP_POWER       BIT(4)
+ #define HV_CSM_CTL_CAP_TSO_SUP     BIT(0)
+ #define HV_CSM_CTL_CAP_TSO_ACTIVE  BIT(1)
+@@ -423,6 +425,7 @@
+ #ifdef AURA_CSM_SMC
+ bool hv_csm_power_available(void);
+ bool hv_csm_power_prepared(void);
++bool hv_csm_mtp_afe(u64 phase);
+ void hv_csm_power_read(u64 *out);
+ void hv_csm_power_close(void);
+ #endif
+--- a/src/hv/windows/hv.c
++++ b/src/hv/windows/hv.c
+@@ -712,7 +712,7 @@
+         caps |= HV_CSM_CTL_CAP_XFER_READY;
+ #ifdef AURA_CSM_SMC
+     if (hv_csm_power_available())
+-        caps |= HV_CSM_CTL_CAP_POWER;
++        caps |= HV_CSM_CTL_CAP_POWER | HV_CSM_CTL_CAP_MTP_AFE;
+ #endif
+ 
+     if (cpu_count_out)
+--- a/src/hv/windows/hv_exc_sysreg.c
++++ b/src/hv/windows/hv_exc_sysreg.c
+@@ -1064,6 +1064,11 @@
+             return true;
+         }
+ #ifdef AURA_CSM_SMC
++        if (ctx->regs[1] == HV_CSM_CTL_OP_MTP_AFE && hv_csm_power_prepared()) {
++            ctx->regs[1] = hv_csm_mtp_afe(ctx->regs[2]) ? 0 : 1;
++            ctx->regs[0] = HV_CSM_CTL_ACK;
++            return true;
++        }
+         if (ctx->regs[1] == HV_CSM_CTL_OP_POWER && hv_csm_power_prepared()) {
+             hv_csm_power_read(&ctx->regs[1]);
+             ctx->regs[0] = HV_CSM_CTL_ACK;
+--- a/src/hv/windows/hv_csm_smc.c
++++ b/src/hv/windows/hv_csm_smc.c
+@@ -353,6 +353,66 @@
+ }
+ #endif
+ 
++static bool open_controller(void)
++{
++    if (!controller) {
++        controller = smc_init_timed(300000);
++        if (!controller) {
++            failed = true;
++            return false;
++        }
++        smc_set_timeout(controller, 10000);
++    }
++    return true;
++}
++
++/* J516c dockchannel-mtp: apple,afe-reset-gpios = <&smc_gpio_low 25 GPIO_ACTIVE_LOW>.
++ * Offset 25 is key gp19 (lowercase bank, hexadecimal index). Only the BSP
++ * during CSM bootstrap can begin a single PM2 cycle before power polling.
++ * No SMC keys, command payloads or pin numbers come from the caller. */
++#define MTP_AFE_KEY 0x67703139u /* gp19 */
++static bool afe_attempted, afe_held;
++
++static bool release_afe(void)
++{
++    if (!afe_held || smc_write_u32(controller, MTP_AFE_KEY, SMC_GPIO_CMD_OUTPUT | 1))
++        return false;
++    afe_held = false;
++    return true;
++}
++
++bool hv_csm_mtp_afe(u64 phase)
++{
++    struct smc_adt_function fn;
++    u8 width;
++    if (!hv_csm_power_prepared())
++        return false;
++    if (phase == 1)
++        return release_afe();
++    if (phase || afe_attempted || next_read || failed)
++        return false;
++    afe_attempted = true;
++    if (smc_adt_function_get("/arm-io/dockchannel-mtp/mtp-transport/multi-touch",
++                             "function-afe-reset", &fn) ||
++        fn.wide || fn.key != MTP_AFE_KEY || fn.lo != 0x10000) {
++        printf("HV: CSM trackpad AFE descriptor mismatch\n");
++        return false;
++    }
++    /* The ADT identifies the pin. Drive it using the SMC GPIO protocol,
++     * not the pKW4 template (which uses a different command word). */
++    if (!open_controller() || smc_key_size(controller, MTP_AFE_KEY, &width) || width != 4) {
++        printf("HV: CSM trackpad AFE key unavailable\n");
++        return false;
++    }
++    /* An unacknowledged write might still have reached the latch. */
++    afe_held = true;
++    if (smc_write_u32(controller, MTP_AFE_KEY, SMC_GPIO_CMD_OUTPUT)) {
++        release_afe();
++        return false;
++    }
++    return true;
++}
++
+ void hv_csm_power_close(void)
+ {
+     if (!hv_csm_power_available())
+@@ -361,6 +421,9 @@
+     release_fans(true);
+     boost = (typeof(boost)){0};
+ #endif
++    if (afe_held && !release_afe())
++        printf("HV: CSM trackpad AFE release failed\n");
++    afe_held = false;
+     smc_shutdown_timed(controller, 100000);
+     controller = NULL;
+     next_read = 0;
+@@ -417,14 +480,8 @@
+     if (!hv_csm_power_available() || failed || (next_read && !timeout_expired(next_read)))
+         return;
+     next_read = timeout_calculate(1000000);
+-    if (!controller) {
+-        controller = smc_init_timed(300000);
+-        if (!controller) {
+-            failed = true;
+-            return;
+-        }
+-        smc_set_timeout(controller, 10000);
+-    }
++    if (!open_controller())
++        return;
+ 
+     /* x1 low 16 bits are independent validity flags. The next four bytes
+      * are percent, AC online, charging and verified automatic fan mode. */

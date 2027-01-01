@@ -1,0 +1,52 @@
+--- a/src/hv/windows/hv_xfer.h
++++ b/src/hv/windows/hv_xfer.h
+@@ -116,6 +116,8 @@
+     u64 file_size; /* host fills: 64-bit file size for OPEN_BLK */
+ } PACKED;
+ 
++void hv_g7_prepare(void);
++bool hv_g7_shutdown(void);
+ u64 hv_xfer_doorbell_base(void);
+ 
+ /*
+--- a/src/hv/windows/hv.c
++++ b/src/hv/windows/hv.c
+@@ -3156,6 +3156,7 @@
+ #endif
+ 
+     hv_windows_secboot_guest_enter((const struct boot_args *)regs[0]);
++    hv_g7_prepare();
+ 
+     hv_t8152_quiesce_guest_vtimer(true);
+     /* ACPI000E Time & Alarm Device MMIO backend backed by primary SPMI PMU RTC. */
+@@ -3204,6 +3205,8 @@
+     spin_unlock(&bhl);
+     hv_windows_trial_watcher_end(hv_trial_watcher);
+     int result = hv_join_cpus();
++    if (!result && !hv_g7_shutdown())
++        result = -1;
+     if (!result) {
+         if (!hv_windows_mtp_stop()) {
+             hv_windows_quarantine();
+--- a/src/hv/windows/hv_xfer.c
++++ b/src/hv/windows/hv_xfer.c
+@@ -57,6 +57,8 @@
+ };
+ 
+ static struct xfer_dev *xfer_device = NULL;
++
++#include "hv_g7_disk.inc"
+ 
+ u64 hv_xfer_doorbell_base(void)
+ {
+@@ -168,6 +170,10 @@
+  */
+ static void xfer_call_host(struct exc_info *ctx, struct xfer_dev *dev, u32 cmd)
+ {
++    if ((dev->tag & HV_XFER_TAG_ID_MASK) == 2 && cmd != HV_XFER_CMD_PING) {
++        g7_request(dev, cmd);
++        return;
++    }
+     struct hv_xfer_exc_info info = {
+         .devbase = dev->base,
+         .win_phys = dev->win,

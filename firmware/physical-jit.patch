@@ -1,0 +1,273 @@
+--- a/Glass7Disk.inc
++++ b/Glass7Disk.inc
+@@ -1,8 +1,8 @@
+ // SPDX-License-Identifier: MIT
+ // Only the BSP services the disk. Dirty blocks survive a guest reset, never a firmware exit.
+ // A tag of zero means absent. Clean lines may be refetched, dirty ones never are.
+-// With two vCPUs the Mu port/disk mailbox forwards all AP accesses.
+-_Static_assert (GXP_NCPU == 2, "one AP disk client");
++// APs hold CsmDevLock while submitting and waiting on the single BSP mailbox.
++_Static_assert (GXP_NCPU <= 16, "physical worker mask is 16 bits");
+ #define G7_BLOCK_BYTES 65536u
+ #define G7_CLEAN_COUNT 4096u
+ #define G7_DIRTY_COUNT 16384u
+--- a/AuroraCsmMachine.h
++++ b/AuroraCsmMachine.h
+@@ -831,6 +831,7 @@
+   CSM_U32          SerialCol;
+ 
+   // Multi-vCPU SMP state (vCPU 0 = embedded Cpu/Lapic/Jit; APs 1..N-1 in ApVcpus)
++  CSM_JIT_CTX       *JitContexts;
+   CSM_U32           GxpWorkers;  // PSCI workers, excluding BSP
+   CSM_U32           GxpCooling;
+   CSM_U64           GxpWindow;
+@@ -1012,6 +1013,7 @@
+ CSM_BOOL CsmExecFxrstor(CSM_MACHINE *M, X86_SEG_ID Seg, CSM_U64 EffAddr, CSM_BOOL Is64);
+ 
+ // --- Module C: AArch64 Hardware-TSO JIT (AuroraCsmJitA64.c) ---
++CSM_SIZE CsmJitContextBytes(void);
+ CSM_BOOL CsmJitInit(CSM_MACHINE *M, CSM_SIZE CodeCacheBytes);
+ CSM_BOOL CsmJitInitForVcpu(CSM_MACHINE *M, CSM_U32 VcpuId, CSM_SIZE CodeCacheBytes);
+ void     CsmJitDestroy(CSM_MACHINE *M);
+--- a/AuroraCsmJitA64.c
++++ b/AuroraCsmJitA64.c
+@@ -363,8 +363,13 @@
+ _Static_assert(CSM_OFFSETOF(CSM_JIT_CTX, FastMap) == 128u, "FastMap must be at offset 128");
+ #endif
+ 
++// Keep large per-core translation tables out of the decompressed firmware
++// volume. The BSP reserves the complete array before any AP can execute.
++CSM_SIZE CsmJitContextBytes(void) {
++  return CSM_MAX_VCPUS * sizeof(CSM_JIT_CTX);
++}
++
+ #if CSM_JIT_AARCH64 && !defined(AURORA_CSM_HOST)
+-static CSM_JIT_CTX gStaticJitCtx[CSM_MAX_VCPUS];
+ static CSM_BOOL    gStaticJitInUse[CSM_MAX_VCPUS];
+ #endif
+ 
+@@ -8077,7 +8082,7 @@
+     }
+     return CSM_FALSE;
+   }
+-  CSM_JIT_CTX *Ctx = &gStaticJitCtx[VcpuId];
++  CSM_JIT_CTX *Ctx = &M->JitContexts[VcpuId];
+   CsmZeroMem(Ctx, sizeof(*Ctx));
+   gStaticJitInUse[VcpuId] = CSM_TRUE;
+ #endif
+--- a/AuroraCsmUefiHost.c
++++ b/AuroraCsmUefiHost.c
+@@ -258,7 +258,7 @@
+   )
+ {
+ #if defined(__aarch64__) || defined(_M_ARM64)
+-  // This interpreter has no inline JIT clock. Read the physical system
++  // The JIT uses the shared slow path for RDTSC. Read the physical system
+   // counter so a timer armed on an AP and polled on the BSP uses one epoch.
+   if (H != NULL && H->UseCntpct) {
+     UINT64  Vct = 0ULL;
+@@ -3042,7 +3042,7 @@
+   EFI_PHYSICAL_ADDRESS   VramAddr = 0;
+   EFI_PHYSICAL_ADDRESS   ScratchAddr = 0;
+   UINT64                 RamBytes = 0;
+-  UINTN                  ScratchBytes = 16u * 1024u * 1024u +
++  UINTN                  ScratchBytes = 16u * 1024u * 1024u + CsmJitContextBytes () +
+                                           GXP_NCPU * ALIGN_VALUE (sizeof (CSM_AP_VCPU), EFI_PAGE_SIZE);
+   UINT32                 TryMiB[5];
+   UINTN                  I;
+@@ -3096,6 +3096,12 @@
+     }
+     __asm__ volatile ("mrs %0, cntpct_el0" : "=r"(V1));
+     H->UseCntpct = (V1 > V0);
++    if (!H->UseCntpct) {
++      FreePool (M);
++      FreePool (H);
++      return EFI_UNSUPPORTED;
++    }
++    DEBUG ((DEBUG_ERROR, "[G7] shared physical clock=1\r\n"));
+   }
+ #endif
+   UefiInitWallClockBase (H);
+@@ -3113,7 +3119,7 @@
+                    &H->FullHeightScale);
+   BootMode = CSM_BOOT_LEGACY_BIOS;
+   ReqRamMiB = 2048u;
+-  // One trampoline slot per physical owner. Guest contexts can outnumber slots.
++  // This profile requires a separate trampoline slot for each worker.
+   ReqVcpus = MIN (GXP_NCPU, EFI_PAGE_SIZE / sizeof (UEFI_AP_BOOT_BLOCK));
+   WantHwMmu = FALSE;
+   H->CsmBootDeviceOrder = AURORA_CSM_BOOT_HDD_FIRST;
+@@ -3376,7 +3382,7 @@
+   // Pre-allocate AP stacks, RWX JIT caches, trampoline page, and boot blocks on BSP
+ #if defined(__aarch64__) || defined(_M_ARM64)
+   if (H->NumVcpus > 1u) {
+-    STATIC_ASSERT (sizeof (UEFI_AP_BOOT_BLOCK) * 2u <= EFI_PAGE_SIZE, "AP boot blocks");
++    STATIC_ASSERT (sizeof (UEFI_AP_BOOT_BLOCK) * GXP_NCPU <= EFI_PAGE_SIZE, "AP boot blocks");
+     BOOLEAN               ApAllocOk = TRUE;
+     EFI_PHYSICAL_ADDRESS  BbAddr = 0;
+ 
+@@ -3690,10 +3696,10 @@
+ #endif
+ 
+ #if defined(__aarch64__) || defined(_M_ARM64)
+-    // Launch secondary P-cores via standard ARM PSCI CPU_ON (0xC4000003)
++    // Launch one PSCI worker per secondary core.
+     UINT32 Started = 0;
+     if (M->NumVcpus == GXP_NCPU && H->NumVcpus > 1 && H->TsoActive && !M->HwMmuEnabled &&
+-        M->JitEnabled && H->UseCntpct && H->ApJitBuf[1] != NULL &&
++        M->JitEnabled && H->UseCntpct && H->NumVcpus == GXP_NCPU &&
+         H->ApTrampolinePage != NULL && H->ApBootBlocks != NULL) {
+       UINT64  MairEl1 = 0, TcrEl1 = 0, Ttbr0El1 = 0, Ttbr1El1 = 0;
+       UINT64  SctlrEl1 = 0, CpacrEl1 = 0, VbarEl1 = 0;
+--- a/AuroraCsmCore.c
++++ b/AuroraCsmCore.c
+@@ -347,13 +347,21 @@
+   if (ReqCpus < 1u) ReqCpus = 1u;
+   if (ReqCpus > CSM_MAX_VCPUS) ReqCpus = CSM_MAX_VCPUS;
+   M->NumVcpus     = ReqCpus;
++#ifdef AURORA_CSM_HOST
++  // The macOS runner creates one pthread per AP and has no SMC.
++  M->GxpWorkers = ReqCpus - 1u;
++  M->GxpBudget = 2u;
++#else
++  M->JitContexts = CoreScratchAlloc(ScratchBuf, ScratchSize, &ScratchOff, CsmJitContextBytes(), 64u);
++  if (!M->JitContexts) return CSM_FALSE;
++#endif
+   M->SmcGlobalGen = 1u;
+ 
+   if (M->NumVcpus > 1u) {
+     CSM_SIZE ApBytes = (CSM_SIZE)(M->NumVcpus - 1u) * sizeof(CSM_AP_VCPU);
+     M->ApVcpus = CoreScratchAlloc(ScratchBuf, ScratchSize, &ScratchOff, ApBytes, 64u);
+     if (!M->ApVcpus) {
+-      M->NumVcpus = 1u;
++      return CSM_FALSE;
+     } else {
+       for (CSM_U32 i = 1u; i < M->NumVcpus; i++) {
+         CSM_AP_VCPU *Ap = CsmGetApVcpu(M, i);
+@@ -543,6 +551,21 @@
+   }
+ }
+ 
++#define GXP_WINDOW_NS 500000ULL
++
++static CSM_U32
++GxpWakeShareNs(const CSM_MACHINE *M)
++{
++#ifdef AURORA_CSM_HOST
++  // The pthread runner uses one full window for wakeups at fixed budget two.
++  return (CSM_U32)(GXP_WINDOW_NS / M->GxpWorkers);
++#else
++  // Reserve a quarter of one window across all workers so a newly woken
++  // CPU can handle an interrupt even before the BSP sees its demand.
++  return (CSM_U32)(GXP_WINDOW_NS / (4u * M->GxpWorkers));
++#endif
++}
++
+ // One physical owner per CPU. The BSP keeps device service on a P core.
+ // All APs can execute together. Limit the wall time of their work rather
+ // than delaying the one CPU holding a guest spin lock for an entire rotation.
+@@ -552,7 +575,7 @@
+ static void
+ GxpAdmitWorkers(CSM_MACHINE *M, CSM_U64 NowNs)
+ {
+-  const CSM_U64 WindowNs = 500000ULL;
++  const CSM_U64 WindowNs = GXP_WINDOW_NS;
+   if (!M->GxpWorkers || NowNs - M->GxpEpochNs < WindowNs) return;
+   M->GxpEpochNs = NowNs;
+   // Give every AP a minimum share, including newly woken cores. Lend
+@@ -567,8 +590,17 @@
+       ++Ready;
+     }
+   }
+-  CSM_U64 Floor = WindowNs / M->GxpWorkers;
++#ifdef AURORA_CSM_HOST
++  CSM_U64 Floor = GxpWakeShareNs(M);
+   CSM_U64 Duration = Ready ? Floor + WindowNs * (M->GxpBudget - 1u) / Ready : Floor;
++#else
++  // Even at budget one, lend idle shares to busy CPUs. Charge every
++  // unmasked worker its wake share before splitting the remaining time.
++  // With all workers busy this reduces to the original equal split.
++  CSM_U64 Reserved = (M->GxpWorkers - Ready) * GxpWakeShareNs(M);
++  CSM_U64 Allowance = WindowNs * M->GxpBudget;
++  CSM_U64 Duration = Ready && Allowance > Reserved ? (Allowance - Reserved) / Ready : 0u;
++#endif
+   if (Duration > WindowNs) Duration = WindowNs;
+   CSM_U64 Epoch = (__atomic_load_n(&M->GxpWindow, __ATOMIC_RELAXED) >> 40) + 1u;
+   // One coherent snapshot: 24-bit generation, 16-bit mask, 24-bit duration.
+@@ -829,16 +861,20 @@
+     return;
+   }
+ 
+-  // One owner per AP. Excess virtual CPUs rotate on the same hardware
+-  // worker, without sharing register, TLB, interrupt or timer state.
+-  CSM_U32 Stride = M->GxpWorkers ? M->GxpWorkers : M->NumVcpus - 1u;
++  // Each translation cache belongs to exactly one physical worker.
++  if (M->GxpWorkers != M->NumVcpus - 1u) return;
++  CSM_U32 Stride = M->GxpWorkers;
++  CsmSetVcpuId(VcpuId);
++  if (!M->JitEnabled || !CsmJitInitForVcpu(M, VcpuId, 32u * 1024u * 1024u)) return;
+   CSM_U32 SeenSipi[CSM_MAX_VCPUS] = {0};
+   CSM_U64 LastTick = 0, LocalWindow = 0, StartNs = 0;
+   CSM_BOOL Demand = CSM_FALSE;
++#ifndef AURORA_CSM_HOST
+   CSM_U64 Physical, Virtual;
+   __asm__ volatile ("mrs %0, cntvct_el0" : "=r"(Virtual));
+   __asm__ volatile ("mrs %0, cntpct_el0" : "=r"(Physical));
+   Ap->GxpCounterOffset = Physical - Virtual;
++#endif
+   __atomic_store_n(&Ap->HostOnline, 1u, __ATOMIC_RELEASE);
+   while (__atomic_load_n(&M->Running, __ATOMIC_ACQUIRE)) {
+     CSM_BOOL Busy = CSM_FALSE, Scheduled = CSM_FALSE;
+@@ -857,6 +893,7 @@
+       CsmSetVcpuId(I);
+       CSM_U32 Sipi = __atomic_load_n(&Peer->SipiVector, __ATOMIC_ACQUIRE);
+       if (SeenSipi[I] != Sipi) {
++        CsmJitInvalidateAll(M);
+         CoreInitApForSipi(M, Peer, (CSM_U8)Sipi);
+         __atomic_store_n(&Peer->GxpShort, 0u, __ATOMIC_RELEASE);
+         SeenSipi[I] = Sipi;
+@@ -869,7 +906,7 @@
+         StartNs = CoreNowNs(M);
+       }
+       CSM_U32 Duration = (Window & (1ULL << (I + 24u))) ?
+-                         (CSM_U32)(Window & 0xFFFFFFu) : 500000u / M->GxpWorkers;
++                         (CSM_U32)(Window & 0xFFFFFFu) : GxpWakeShareNs(M);
+       // Only wait outside emulated instructions and all device locks.
+       // A halted AP can still poll LAPIC/NMI/IPI without a work grant.
+       if (Cpu->Halted && LastTick == Window &&
+@@ -895,15 +932,19 @@
+         while (Active > Peak && !__atomic_compare_exchange_n(&M->GxpPeakBurst, &Peak,
+                Active, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+         Busy = CSM_TRUE;
+-        for (CSM_U32 N = 0; N < 2048u && !Cpu->Halted && M->Running &&
+-             __atomic_load_n(&Peer->State, __ATOMIC_ACQUIRE) == CSM_AP_RUNNING &&
+-             __atomic_load_n(&Peer->SipiVector, __ATOMIC_ACQUIRE) == Sipi; N++) {
+-          if (!CsmCpuStepOne(M)) break;
+-          if (N >= 127u || Cpu->Cpl == 3u) Demand = CSM_TRUE;
+-          if ((N & 63u) == 63u &&
+-              (__atomic_load_n(&M->GxpCooling, __ATOMIC_ACQUIRE) ||
+-               CoreNowNs(M) - StartNs >= Duration)) break;
+-          if (__atomic_load_n(&Peer->PendingNmi, __ATOMIC_ACQUIRE)) break;
++        // Bound each dispatch and check the physical time grant between
++        // dispatches, including while a guest is spinning with IRQs off.
++        CSM_U32 Done = 0;
++        while (Done < 2048u && !Cpu->Halted && M->Running &&
++               __atomic_load_n(&Peer->State, __ATOMIC_ACQUIRE) == CSM_AP_RUNNING &&
++               __atomic_load_n(&Peer->SipiVector, __ATOMIC_ACQUIRE) == Sipi &&
++               !__atomic_load_n(&Peer->PendingNmi, __ATOMIC_ACQUIRE)) {
++          CSM_U32 Ran = CsmJitRunBurst(M, 64u);
++          if (!Ran) break;
++          Done += Ran;
++          if (Done >= 128u || Cpu->Cpl == 3u) Demand = CSM_TRUE;
++          if (__atomic_load_n(&M->GxpCooling, __ATOMIC_ACQUIRE) ||
++              CoreNowNs(M) - StartNs >= Duration) break;
+           if (!Cpu->InhibitIrq && (Cpu->Rflags & X86_FLAG_IF) &&
+               __atomic_load_n(&Cpu->IrqCheckPending, __ATOMIC_ACQUIRE)) break;
+         }
+@@ -942,5 +983,6 @@
+     }
+   }
+   CsmSetVcpuId(VcpuId);
++  CsmJitDestroyForVcpu(M, VcpuId);
+   __atomic_store_n(&Ap->HostOnline, 0u, __ATOMIC_RELEASE);
+ }

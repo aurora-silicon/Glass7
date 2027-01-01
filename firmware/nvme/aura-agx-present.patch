@@ -1,0 +1,55 @@
+--- a/src/hv/windows/hv.c
++++ b/src/hv/windows/hv.c
+@@ -2528,4 +2528,6 @@
+ }
+ 
++#include "hv_g7_agx.inc"
++
+ int hv_boot_windows_mu_standalone(void *mu_image, size_t mu_size)
+ {
+@@ -2540,4 +2542,9 @@
+     }
+     standalone_mu_active = true;
++    if (!hv_g7_present_allowed(hv_windows_trial_seconds != 0)) {
++        printf("G7AGX: timer incompatible with paired storage profile\n");
++        standalone_mu_active = false;
++        return -1;
++    }
+ 
+     /*
+@@ -2712,2 +2719,8 @@
+     size_t guest_adt_size = cur_boot_args.devtree_size;
++    /* Keep later EL2 allocations out of the UEFI/GPU pool. Do not
++     * relax an existing lower platform limit. */
++    if (heapblock_high_water() >= guest_phys_base || guest_phys_base >= mem_top)
++        return -1;
++    if (!heapblock_limit() || heapblock_limit() > guest_phys_base)
++        heapblock_set_limit((void *)guest_phys_base);
+     u64 cursor = guest_phys_base + (16UL << 20);
+@@ -2898,4 +2911,8 @@
+         }
+     }
++
++    g7_agx_mapped = g7_map_agx_regions(mem_top);
++    if (!g7_agx_mapped)
++        printf("G7AGX: unavailable, retaining CPU display\n");
+ 
+     /* Native 32bpp BGRA needs no 250 Hz shadow conversion tick: use 100 Hz for housekeeping. */
+--- a/src/hv/windows/hv_xfer.h
++++ b/src/hv/windows/hv_xfer.h
+@@ -122,1 +122,3 @@
++bool hv_g7_present_mapped(void);
++bool hv_g7_present_allowed(bool timed);
+ bool hv_g7_console_reserve(u8 *copy, size_t size);
+--- a/src/hv/windows/hv_g7_local.inc
++++ b/src/hv/windows/hv_g7_local.inc
+@@ -48,2 +48,9 @@
++#ifndef G7_AGX_PRESENT
++#error "pair the AGX patch with a GPU presentation build"
++#endif
++    if (!hv_g7_present_allowed(hv_windows_trial_running()))
++        return false;
++    if (hv_g7_present_mapped())
++        xfer_device->features |= BIT(29);
+     g7_initial = g7_used;
+     g7_ready = true;

@@ -1,0 +1,31 @@
+--- a/nt_physical.py
++++ b/nt_physical.py
+@@ -128,28 +128,6 @@
+         "    UINT64  Vct = 0ULL;\n"
+         "    __asm__ volatile (\"mrs %0, cntpct_el0\" : \"=r\"(Vct));",
+         "physical UefiNowNs cntpct",
+-    )
+-    host = rep(
+-        host,
+-        '    "smpcount", "smpwork", "smpids", "smp"\n#endif',
+-        '    "smpcount", "smpwork", "smpids", "smp", "workstart", "workend", "workrc",\n'
+-        '    "loadstart", "loadend", "loadrc"\n#endif',
+-        "physical desktop check names",
+-    )
+-    host = rep(
+-        host,
+-        "      Reported |= 1ULL << I;\n"
+-        "#ifndef GXP_PICKER_CHECK\n"
+-        "      // Check guest timing against an independent firmware interval.",
+-        "      Reported |= 1ULL << I;\n"
+-        '      if (!Code && (!AsciiStrCmp (Names[I], "workstart") || !AsciiStrCmp (Names[I], "workend") ||\n'
+-        '                    !AsciiStrCmp (Names[I], "loadstart") || !AsciiStrCmp (Names[I], "loadend"))) {\n'
+-        "        UINT64 Stamp = GetTimeInNanoSecond (GetPerformanceCounter ());\n"
+-        '        DEBUG ((DEBUG_ERROR, "[GXPCLOCK] %a %Lu\\r\\n", Names[I], Stamp));\n'
+-        "      }\n"
+-        "#ifndef GXP_PICKER_CHECK\n"
+-        "      // Check guest timing against an independent firmware interval.",
+-        "physical workload clock markers",
+     )
+     host = rep(
+         host,

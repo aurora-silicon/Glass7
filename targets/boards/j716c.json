@@ -1,0 +1,248 @@
+{
+  "schema": "glass7.target.v2",
+  "slug": "j716c",
+  "soc": "t6050",
+  "model": "Mac17,6",
+  "chip_id": "0x6050",
+  "board_id": "0xe",
+  "compatible": [
+    "J716cAP",
+    "Mac17,6",
+    "AppleARM"
+  ],
+  "marketing_name": "Apple MacBook Pro (16-inch, M5 Max, 2026)",
+  "qualification": "unverified",
+  "adt_source": {
+    "kind": "live",
+    "version": "27.2",
+    "relative_path": "live/27.2/t6050-j716c.txt",
+    "device_tree_tag": "EmbeddedDeviceTrees-12661.41.1",
+    "live_available": true
+  },
+  "identity": {
+    "chip_id": "0x6050",
+    "board_id": "0xe",
+    "board_id_verified": true,
+    "pa_bits": 42,
+    "dram_base": "0x10000000000",
+    "phys_limit": "0x40000000000"
+  },
+  "mu": {
+    "device": "j716c",
+    "firmware_fd": "MACBOOKPRO16M5MAX_EFI.fd"
+  },
+  "cpu": {
+    "count": 18,
+    "extracted_max_count": 36,
+    "p_cores": 12,
+    "e_cores": 6,
+    "clusters": {
+      "0": 6,
+      "1": 6,
+      "2": 6
+    },
+    "expected_vcpus": 18
+  },
+  "mmio": {
+    "arm_io_range0": {
+      "node": "/arm-io",
+      "base": "0x200000000",
+      "size": "0x3c0000000"
+    },
+    "disp0_base": "0x488000000",
+    "mmio_guard_0x400000000": false,
+    "sgx": {
+      "node": "/arm-io/sgx",
+      "base": "0x2300000000",
+      "size": "0x3fdc000"
+    },
+    "asc": {
+      "node": "/arm-io/gfx-asc",
+      "base": "0x2302600000",
+      "size": "0x88000"
+    },
+    "asc1": {
+      "node": "/arm-io/gfx1-asc",
+      "base": "0x2302e00000",
+      "size": "0x88000"
+    },
+    "disp0": {
+      "node": "/arm-io/disp0",
+      "base": "0x488000000",
+      "size": "0x4000000"
+    },
+    "dcp": {
+      "node": "/arm-io/dcp",
+      "base": "0x48ae00000",
+      "size": "0x88000"
+    },
+    "ans": {
+      "node": "/arm-io/ans",
+      "base": "0x419600000",
+      "size": "0x88000"
+    },
+    "smc": {
+      "node": "/arm-io/smc",
+      "base": "0x28c600000",
+      "size": "0x88000"
+    },
+    "extra_display_windows": [
+      {
+        "node": "/arm-io/dispext0",
+        "base": "0x2b0000000",
+        "size": "0x4000000"
+      },
+      {
+        "node": "/arm-io/dcpext0",
+        "base": "0x2b2e00000",
+        "size": "0x88000"
+      },
+      {
+        "node": "/arm-io/dispext2",
+        "base": "0x300000000",
+        "size": "0x4000000"
+      },
+      {
+        "node": "/arm-io/dcpext2",
+        "base": "0x302e00000",
+        "size": "0x88000"
+      },
+      {
+        "node": "/arm-io/dispext3",
+        "base": "0x304000000",
+        "size": "0x4000000"
+      },
+      {
+        "node": "/arm-io/dcpext3",
+        "base": "0x306e00000",
+        "size": "0x88000"
+      },
+      {
+        "node": "/arm-io/dispext1",
+        "base": "0x390000000",
+        "size": "0x4000000"
+      },
+      {
+        "node": "/arm-io/dcpext1",
+        "base": "0x392e00000",
+        "size": "0x88000"
+      }
+    ]
+  },
+  "mmio_guard_quirks": [],
+  "gpu": {
+    "agxw_profile_id": "AGXW_PROFILE_T6050_C",
+    "backend_kind": "AGX3_DUAL",
+    "generation": 17,
+    "variant": "C",
+    "shader_chip": "G17C",
+    "shader_isa": "AGX3B",
+    "dual_asc": true,
+    "ascwrap_version": 6,
+    "gfx_nub_path": "/arm-io/gfx-asc/iop-gfx-nub",
+    "gfx1_nub_path": "/arm-io/gfx1-asc/iop-gfx1-nub",
+    "needs_uat_clean": true,
+    "uat_ias_bits": 42,
+    "uat_oas_bits": 42
+  },
+  "display": {
+    "native_width": 3456,
+    "native_height": 2234,
+    "usable_height_below_notch": 2160,
+    "scale": 2,
+    "max_fb_w": 8192,
+    "max_fb_h": 4608,
+    "width_mm": null,
+    "height_mm": null
+  },
+  "thermal": {
+    "fan_count": 2,
+    "smc_compatible": "iop,ascwrap-v6",
+    "smc_fan_mode_keys": [
+      "F0md",
+      "F1md"
+    ]
+  },
+  "input": {
+    "mtp_transport": "dockchannel-mtp",
+    "trackpad_transport": "dockchannel-mtp",
+    "has_dockchannel_mtp": true,
+    "has_iop_mtp": true,
+    "spi_hid_bus": null
+  },
+  "audio": {
+    "controller_kind": "iop-audio-controller",
+    "controller_node": "/arm-io/iop-audio-controller",
+    "speaker_amp_nodes": [
+      "/arm-io/i2c1/audio-speaker",
+      "/arm-io/i2c1/audio-speaker-left-tweeter",
+      "/arm-io/i2c1/audio-speaker-left-woofer-2",
+      "/arm-io/i2c3/audio-speaker-right-tweeter",
+      "/arm-io/i2c3/audio-speaker-right-woofer-1",
+      "/arm-io/i2c3/audio-speaker-right-woofer-2",
+      "/arm-io/iop-audio-controller/audio-speaker",
+      "/arm-io/iop-audio-controller/audio-speaker-tap",
+      "/arm-io/iop-audio-controller/audio-speaker-tap/audio-speaker-tap",
+      "/arm-io/iop-audio-controller/audio-speaker/audio-speaker"
+    ],
+    "codec_nodes": [
+      "/arm-io/i2c2/audio-codec-output",
+      "/arm-io/iop-audio-controller/audio-codec-input",
+      "/arm-io/iop-audio-controller/audio-codec-input/audio-codec-input",
+      "/arm-io/iop-audio-controller/audio-codec-output",
+      "/arm-io/iop-audio-controller/audio-codec-output/audio-codec-output"
+    ],
+    "amp_hw_unmute": false,
+    "safety_profile": null
+  },
+  "wireless": {
+    "kind": "centauri",
+    "chip": "apple,centauri-n1",
+    "pcie_bus": "/arm-io/apcie0/pci-bridge0",
+    "nodes": [
+      "/arm-io/apcie0/pci-bridge0/centauri-alpha",
+      "/arm-io/apcie0/pci-bridge0/centauri-beta",
+      "/arm-io/apcie0/pci-bridge0/centauri-control"
+    ],
+    "dts_board_type": null
+  },
+  "xfer": {
+    "doorbell": "0x200000000",
+    "window_bytes": 1048576
+  },
+  "storage": {
+    "volatile_ans_defines": {
+      "BLD_*_NTASI_ENABLE_ANS": "FALSE",
+      "BLD_*_NTASI_ANS_PUBLISH_ACPI": "FALSE",
+      "BLD_*_NTASI_ANS_DXE_BRINGUP": "FALSE",
+      "BLD_*_NTASI_ANS_PUBLISH_BLOCK_IO": "FALSE",
+      "BLD_*_NTASI_ANS_PRESERVE_FOR_OS": "FALSE"
+    }
+  },
+  "reserved_memory": [
+    {
+      "name": "mu-boot-handoff",
+      "base": "0x10220000000",
+      "size": "0x404000"
+    },
+    {
+      "name": "mu-uefi-workspace",
+      "from_ram_top": "0x8000000",
+      "size": "0x8000000"
+    }
+  ],
+  "boot": {
+    "framebuffer": "bgra-shadow",
+    "guest_compatibility": "none",
+    "usb": "passthrough-adt",
+    "n1": "disabled",
+    "pcie": "passthrough-handoff",
+    "serial": "cdc",
+    "mtp": "rtkit-handoff",
+    "cpufreq": "boot-dvfs",
+    "unified_display": "direct-dcp-gpu",
+    "tso": true,
+    "gic_cpuif": "software",
+    "nested_el2": true
+  }
+}

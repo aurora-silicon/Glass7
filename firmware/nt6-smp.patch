@@ -42,7 +42,7 @@
          "  CsmDevUnlock (M);",
          "  CsmDevLock (M);\n"
 -        "  if (CsmGetVcpuId () && Port >= G9_BASE && Port <= 0x50dc) {\n"
-+        "  if (CsmGetVcpuId () && Port >= 0x03F8u && Port <= 0x03FFu) {\n"
++        "  if (M->Host.BspService && CsmGetVcpuId () && Port >= 0x03F8u && Port <= 0x03FFu) {\n"
          "    extern CSM_U32 GxpBspPort (CSM_MACHINE *, CSM_U16, CSM_U32, CSM_U32, CSM_BOOL);\n"
          "    Val = GxpBspPort (M, Port, Size, 0, CSM_FALSE);\n"
          "  } else {\n"
@@ -51,7 +51,7 @@
          "  CsmDevUnlock (M);",
          "  CsmDevLock (M);\n"
 -        "  if (CsmGetVcpuId () && Port >= G9_BASE && Port <= 0x50dc) {\n"
-+        "  if (CsmGetVcpuId () && Port >= 0x03F8u && Port <= 0x03FFu) {\n"
++        "  if (M->Host.BspService && CsmGetVcpuId () && Port >= 0x03F8u && Port <= 0x03FFu) {\n"
          "    extern CSM_U32 GxpBspPort (CSM_MACHINE *, CSM_U16, CSM_U32, CSM_U32, CSM_BOOL);\n"
          "    GxpBspPort (M, Port, Size, Val, CSM_TRUE);\n"
          "  } else {\n"
@@ -103,8 +103,8 @@
 -    # Configure ATA geometry and (on AMD64) PIIX3 IDE subsystem.
 -    _transform_ide_in_memory(files, originals, overlay, source, amd64=amd64)
 +    # NT6 already preserves PIIX3 and uses a larger, LBA-addressed disk.
-+    if not amd64 or count != 2 or physical or stream:
-+        raise NtSmpError("expected a two-CPU offline NT6 desktop")
++    if not amd64 or (count != 2 and not physical) or stream:
++        raise NtSmpError("expected a dual or physical offline NT6 desktop")
  
      # Large NT guests bring many CPUs online between SMC samples. Limit
      # the burst before the first hot sample, retaining all higher delays.

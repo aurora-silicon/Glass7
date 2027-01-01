@@ -24,6 +24,31 @@
 extern int g7_agx_start(const uint64_t *ranges);
 extern void g7_agx_stop(void);
 extern int g7_agx_run_selftest(void);
+#if defined(G7_AGX_MODE) && (G7_AGX_MODE == 4 || G7_AGX_MODE == 5 || G7_AGX_MODE == 6)
+extern int g7_agx_idle(void);
+#endif
+#if defined(G7_AGX_MODE) && (G7_AGX_MODE == 4 || G7_AGX_MODE == 6)
+struct g7_present;
+extern int g7_present_submit(const struct g7_present *params,
+                             const uint32_t *source,
+                             uint32_t **result);
+#endif
+#if defined(G7_AGX_MODE) && (G7_AGX_MODE == 5 || G7_AGX_MODE == 6)
+extern int g7_agx_triangle(void *tri);
+#endif
+#if defined(G7_ACCEL2D) && defined(G7_AGX_MODE) && (G7_AGX_MODE == 4 || G7_AGX_MODE == 6)
+struct agxw_g17_job_memory;
+extern int g7_agx_alloc_accel2d_pool(uint32_t purpose, uint64_t n, struct agxw_g17_job_memory *mem);
+extern uint32_t g7_agx_2d_open(void *guest_ctx, void *copy_fn);
+extern uint32_t g7_agx_2d_submit_batch(const void *desc_page, uint32_t desc_bytes);
+extern uint32_t g7_agx_2d_sync(uint32_t sync_op, uint32_t sync_arg,
+                               const void *desc_page, uint32_t desc_bytes);
+extern uint32_t g7_agx_2d_is_faulted(void);
+extern void g7_agx_2d_get_telemetry(uint32_t *batches, uint32_t *ops,
+                                    uint32_t *blt, uint32_t *quad, uint32_t *blur,
+                                    uint32_t *sync_ops, uint32_t *faults,
+                                    uint64_t *gpu_us, uint32_t *verified_pages);
+#endif
 
 /* Synthetic BSP host stubs for standalone EFI closed-link verification only. */
 void g7_agx_log(const char *phase, uint64_t a, uint64_t b, uint64_t c)
@@ -68,6 +93,23 @@ uintptr_t EfiMain(void *ImageHandle, void *SystemTable)
         rc |= g7_agx_j516c_vdm_va_valid(UINT64_C(0x1000800000), UINT64_C(0x4000));
         rc |= g7_agx_start(g_probe_ranges);
         rc |= g7_agx_run_selftest();
+#if defined(G7_AGX_MODE) && (G7_AGX_MODE == 4 || G7_AGX_MODE == 5 || G7_AGX_MODE == 6)
+        rc |= g7_agx_idle();
+#endif
+#if defined(G7_AGX_MODE) && (G7_AGX_MODE == 4 || G7_AGX_MODE == 6)
+        rc |= g7_present_submit(NULL, NULL, NULL);
+#endif
+#if defined(G7_AGX_MODE) && (G7_AGX_MODE == 5 || G7_AGX_MODE == 6)
+        rc |= g7_agx_triangle(NULL);
+#endif
+#if defined(G7_ACCEL2D) && defined(G7_AGX_MODE) && (G7_AGX_MODE == 4 || G7_AGX_MODE == 6)
+        rc |= g7_agx_alloc_accel2d_pool(0u, 0u, NULL);
+        rc |= (int)g7_agx_2d_open(NULL, NULL);
+        rc |= (int)g7_agx_2d_submit_batch(NULL, 0u);
+        rc |= (int)g7_agx_2d_sync(0u, 0u, NULL, 0u);
+        rc |= (int)g7_agx_2d_is_faulted();
+        g7_agx_2d_get_telemetry(NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
+#endif
         g7_agx_stop();
         return (uintptr_t)(rc != 0 || boot_sz == 0u || job_sz == 0u || g15_sz == 0u);
     }

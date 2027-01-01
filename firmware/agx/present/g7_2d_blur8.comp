@@ -1,0 +1,274 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_scalar_block_layout : require
+
+/* SPDX-License-Identifier: MIT
+ * Native G15C (T6031 / AGX3B / HAL200) DWM Aero Glass 8-tap separable Gaussian
+ * blur compute shader.
+ *
+ * Samples 8 bilinear taps with per-tap (du, dv) UV offsets and RGBA float32
+ * weights plus constant RGBA add/tint, matching umd_raster.inc bilinear tap
+ * rounding, [0, 1] clamp, +0.5 uint8 pack, and umd_write_pixel_fast_blend_argb.
+ *
+ * All descriptor fields are loaded unconditionally before the single combined
+ * bounds guard so Mesa AGX3 never emits speculative 0x100000000 zero-page loads.
+ */
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(push_constant, scalar) uniform Push {
+    uint64_t desc_va;
+} pc;
+
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Blur8Desc {
+    uint64_t self_va; /* +0x00 */
+    uint64_t src_va;  /* +0x08 */
+    uint64_t dst_va;  /* +0x10 */
+    uvec2    s0a;     /* +0x18: src_w, src_h */
+    uvec4    s0b;     /* +0x20: src_pitch_px, dst_w, dst_h, dst_pitch_px */
+    uvec4    s1;      /* +0x30: clip_x0, clip_y0, disp_w, disp_h */
+    uvec4    b0;      /* +0x40: dst_x0, dst_y0, flags, border_argb */
+    uvec4    b1;      /* +0x50: force_a, blend, uv_base_x, uv_base_y */
+    uvec4    b2;      /* +0x60: du_dx, dv_dy, du_dy, dv_dx */
+    uvec4    du0;     /* +0x70: tap_du[0..3] */
+    uvec4    du1;     /* +0x80: tap_du[4..7] */
+    uvec4    dv0;     /* +0x90: tap_dv[0..3] */
+    uvec4    dv1;     /* +0xA0: tap_dv[4..7] */
+    uvec4    w0;      /* +0xB0: tap_weight[0] */
+    uvec4    w1;      /* +0xC0: tap_weight[1] */
+    uvec4    w2;      /* +0xD0: tap_weight[2] */
+    uvec4    w3;      /* +0xE0: tap_weight[3] */
+    uvec4    w4;      /* +0xF0: tap_weight[4] */
+    uvec4    w5;      /* +0x100: tap_weight[5] */
+    uvec4    w6;      /* +0x110: tap_weight[6] */
+    uvec4    w7;      /* +0x120: tap_weight[7] */
+    uvec4    cadd;    /* +0x130: const_add[0..3] */
+};
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer PixelReadBuffer {
+    uint pixels[];
+};
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer PixelRWBuffer {
+    uint pixels[];
+};
+
+const uint FLAG_SRC_XRGB    = 1u << 0u;
+const uint FLAG_DST_XRGB    = 1u << 1u;
+const uint FLAG_ADDR_U_WRAP = 1u << 2u;
+const uint FLAG_ADDR_V_WRAP = 1u << 3u;
+
+const uint BLEND_OPAQUE   = 0u;
+const uint BLEND_PREMUL   = 1u;
+const uint BLEND_STRAIGHT = 2u;
+
+uint div255_2x8(uint rb) {
+    rb += 0x00800080u;
+    return ((rb + ((rb >> 8u) & 0x00FF00FFu)) >> 8u) & 0x00FF00FFu;
+}
+
+uint add_sat_2x8(uint a, uint b) {
+    uint sum = a + b;
+    uint ov = sum & 0x01000100u;
+    return (sum | (ov - (ov >> 8u))) & 0x00FF00FFu;
+}
+
+uint bilinear_argb(uint p00, uint p10, uint p01, uint p11, uint ix, uint iy) {
+    uint omx = 256u - ix;
+    uint omy = 256u - iy;
+    uint top_rb = (((p00 & 0x00FF00FFu) * omx + (p10 & 0x00FF00FFu) * ix + 0x00800080u) >> 8u) & 0x00FF00FFu;
+    uint bot_rb = (((p01 & 0x00FF00FFu) * omx + (p11 & 0x00FF00FFu) * ix + 0x00800080u) >> 8u) & 0x00FF00FFu;
+    uint res_rb = ((top_rb * omy + bot_rb * iy + 0x00800080u) >> 8u) & 0x00FF00FFu;
+    uint top_ag = ((((p00 >> 8u) & 0x00FF00FFu) * omx + ((p10 >> 8u) & 0x00FF00FFu) * ix + 0x00800080u) >> 8u) & 0x00FF00FFu;
+    uint bot_ag = ((((p01 >> 8u) & 0x00FF00FFu) * omx + ((p11 >> 8u) & 0x00FF00FFu) * ix + 0x00800080u) >> 8u) & 0x00FF00FFu;
+    uint res_ag = ((top_ag * omy + bot_ag * iy + 0x00800080u) >> 8u) & 0x00FF00FFu;
+    return res_rb | (res_ag << 8u);
+}
+
+bool wrap_or_clamp_coord(inout float c, uint addr_mode) {
+    if (!(c >= 0.0 && c <= 1.0)) {
+        if (isnan(c) || isinf(c)) {
+            return false;
+        }
+        if (addr_mode == 0u) {
+            c = (c < 0.0) ? 0.0 : 1.0;
+        } else if (c >= 16777216.0 || c <= -16777216.0) {
+            c = 0.0;
+        } else {
+            c = c - floor(c);
+            if (c < 0.0 || c >= 1.0) {
+                c = 0.0;
+            }
+        }
+    } else if (c == 1.0 && addr_mode != 0u) {
+        c = 0.0;
+    }
+    return true;
+}
+
+vec4 sample_tap_rgba(PixelReadBuffer src, uint src_w, uint src_h, uint src_pitch_px,
+                     float u, float v, uint addr_u, uint addr_v,
+                     bool src_is_xrgb, uint border_argb) {
+    uint px;
+    if (!wrap_or_clamp_coord(u, addr_u) || !wrap_or_clamp_coord(v, addr_v)) {
+        px = border_argb;
+    } else {
+        float fx = u * float(src_w) - 0.5;
+        float fy = v * float(src_h) - 0.5;
+        int x0 = int(floor(fx));
+        int y0 = int(floor(fy));
+        float wx = clamp(fx - float(x0), 0.0, 1.0);
+        float wy = clamp(fy - float(y0), 0.0, 1.0);
+        int x1;
+        int y1;
+        if (addr_u == 0u) {
+            x1 = clamp(x0 + 1, 0, int(src_w) - 1);
+            x0 = clamp(x0, 0, int(src_w) - 1);
+        } else {
+            if (x0 < 0) x0 = int(src_w) - 1;
+            else if (x0 >= int(src_w)) x0 = 0;
+            x1 = (x0 + 1 < int(src_w)) ? (x0 + 1) : 0;
+        }
+        if (addr_v == 0u) {
+            y1 = clamp(y0 + 1, 0, int(src_h) - 1);
+            y0 = clamp(y0, 0, int(src_h) - 1);
+        } else {
+            if (y0 < 0) y0 = int(src_h) - 1;
+            else if (y0 >= int(src_h)) y0 = 0;
+            y1 = (y0 + 1 < int(src_h)) ? (y0 + 1) : 0;
+        }
+        uint row0 = uint(y0) * src_pitch_px;
+        uint row1 = uint(y1) * src_pitch_px;
+        uint p00 = src.pixels[row0 + uint(x0)];
+        uint p10 = src.pixels[row0 + uint(x1)];
+        uint p01 = src.pixels[row1 + uint(x0)];
+        uint p11 = src.pixels[row1 + uint(x1)];
+        uint ix = uint(wx * 256.0 + 0.5);
+        uint iy = uint(wy * 256.0 + 0.5);
+        px = bilinear_argb(p00, p10, p01, p11, ix, iy);
+        if (src_is_xrgb) {
+            px |= 0xFF000000u;
+        }
+    }
+    const float inv255 = 1.0 / 255.0;
+    return vec4(
+        float((px >> 16u) & 255u) * inv255,
+        float((px >>  8u) & 255u) * inv255,
+        float( px         & 255u) * inv255,
+        float( px >> 24u)         * inv255
+    );
+}
+
+vec4 uvec4_to_vec4(uvec4 raw) {
+    return vec4(uintBitsToFloat(raw.x), uintBitsToFloat(raw.y),
+                uintBitsToFloat(raw.z), uintBitsToFloat(raw.w));
+}
+
+void main() {
+    Blur8Desc d = Blur8Desc(pc.desc_va);
+    uint64_t src_va = d.src_va;
+    uint64_t dst_va = d.dst_va;
+    uvec2 s0a = d.s0a;
+    uvec4 s0b = d.s0b;
+    uvec4 s1 = d.s1;
+    uvec4 b0 = d.b0;
+    uvec4 b1 = d.b1;
+    uvec4 b2 = d.b2;
+    vec4 du0 = uvec4_to_vec4(d.du0);
+    vec4 du1 = uvec4_to_vec4(d.du1);
+    vec4 dv0 = uvec4_to_vec4(d.dv0);
+    vec4 dv1 = uvec4_to_vec4(d.dv1);
+    vec4 w0  = uvec4_to_vec4(d.w0);
+    vec4 w1  = uvec4_to_vec4(d.w1);
+    vec4 w2  = uvec4_to_vec4(d.w2);
+    vec4 w3  = uvec4_to_vec4(d.w3);
+    vec4 w4  = uvec4_to_vec4(d.w4);
+    vec4 w5  = uvec4_to_vec4(d.w5);
+    vec4 w6  = uvec4_to_vec4(d.w6);
+    vec4 w7  = uvec4_to_vec4(d.w7);
+    vec4 cadd = uvec4_to_vec4(d.cadd);
+
+    uint src_w        = s0a.x;
+    uint src_h        = s0a.y;
+    uint src_pitch_px = s0b.x;
+    uint dst_pitch_px = s0b.w;
+    int  clip_x0      = int(s1.x);
+    int  clip_y0      = int(s1.y);
+    uint disp_w       = s1.z;
+    uint disp_h       = s1.w;
+
+    int  dst_x0      = int(b0.x);
+    int  dst_y0      = int(b0.y);
+    uint flags       = b0.z;
+    uint border_argb = b0.w;
+    int  force_a     = int(b1.x);
+    uint blend       = b1.y;
+    float uv_base_x  = uintBitsToFloat(b1.z);
+    float uv_base_y  = uintBitsToFloat(b1.w);
+    float du_dx      = uintBitsToFloat(b2.x);
+    float dv_dy      = uintBitsToFloat(b2.y);
+    float du_dy      = uintBitsToFloat(b2.z);
+    float dv_dx      = uintBitsToFloat(b2.w);
+
+    uint gx = gl_GlobalInvocationID.x;
+    uint gy = gl_GlobalInvocationID.y;
+    if (gx >= disp_w || gy >= disp_h || src_w == 0u || src_h == 0u) {
+        return;
+    }
+
+    bool src_is_xrgb = (flags & FLAG_SRC_XRGB) != 0u;
+    bool dst_is_xrgb = (flags & FLAG_DST_XRGB) != 0u;
+    uint addr_u = ((flags & FLAG_ADDR_U_WRAP) != 0u) ? 1u : 0u;
+    uint addr_v = ((flags & FLAG_ADDR_V_WRAP) != 0u) ? 1u : 0u;
+
+    int px = clip_x0 + int(gx);
+    int py = clip_y0 + int(gy);
+    float dx = float(px - dst_x0);
+    float dy = float(py - dst_y0);
+    float u0 = uv_base_x + dx * du_dx + dy * du_dy;
+    float v0 = uv_base_y + dx * dv_dx + dy * dv_dy;
+
+    PixelReadBuffer src = PixelReadBuffer(src_va);
+    vec4 acc = cadd;
+    acc += sample_tap_rgba(src, src_w, src_h, src_pitch_px, u0 + du0.x, v0 + dv0.x, addr_u, addr_v, src_is_xrgb, border_argb) * w0;
+    acc += sample_tap_rgba(src, src_w, src_h, src_pitch_px, u0 + du0.y, v0 + dv0.y, addr_u, addr_v, src_is_xrgb, border_argb) * w1;
+    acc += sample_tap_rgba(src, src_w, src_h, src_pitch_px, u0 + du0.z, v0 + dv0.z, addr_u, addr_v, src_is_xrgb, border_argb) * w2;
+    acc += sample_tap_rgba(src, src_w, src_h, src_pitch_px, u0 + du0.w, v0 + dv0.w, addr_u, addr_v, src_is_xrgb, border_argb) * w3;
+    acc += sample_tap_rgba(src, src_w, src_h, src_pitch_px, u0 + du1.x, v0 + dv1.x, addr_u, addr_v, src_is_xrgb, border_argb) * w4;
+    acc += sample_tap_rgba(src, src_w, src_h, src_pitch_px, u0 + du1.y, v0 + dv1.y, addr_u, addr_v, src_is_xrgb, border_argb) * w5;
+    acc += sample_tap_rgba(src, src_w, src_h, src_pitch_px, u0 + du1.z, v0 + dv1.z, addr_u, addr_v, src_is_xrgb, border_argb) * w6;
+    acc += sample_tap_rgba(src, src_w, src_h, src_pitch_px, u0 + du1.w, v0 + dv1.w, addr_u, addr_v, src_is_xrgb, border_argb) * w7;
+
+    vec4 sat = clamp(acc, 0.0, 1.0);
+    uint cr = uint(sat.r * 255.0 + 0.5);
+    uint cg = uint(sat.g * 255.0 + 0.5);
+    uint cb = uint(sat.b * 255.0 + 0.5);
+    uint ca = uint(sat.a * 255.0 + 0.5);
+    uint src_px = (ca << 24u) | (cr << 16u) | (cg << 8u) | cb;
+    if (force_a >= 0) {
+        src_px = (src_px & 0x00FFFFFFu) | (uint(force_a) << 24u);
+    }
+
+    PixelRWBuffer dst = PixelRWBuffer(dst_va);
+    uint dst_idx = uint(py) * dst_pitch_px + uint(px);
+    uint dp = dst.pixels[dst_idx];
+    uint sa = src_px >> 24u;
+    uint inv_sa = (blend == BLEND_OPAQUE) ? 0u : (255u - sa);
+    uint s_rb = src_px & 0x00FF00FFu;
+    uint s_ag = (src_px >> 8u) & 0x00FF00FFu;
+    if (blend == BLEND_STRAIGHT) {
+        s_rb = div255_2x8(s_rb * sa);
+        s_ag = div255_2x8(s_ag * sa);
+    }
+    uint d_rb = div255_2x8((dp & 0x00FF00FFu) * inv_sa);
+    uint d_ag = div255_2x8(((dp >> 8u) & 0x00FF00FFu) * inv_sa);
+    uint out_rb = add_sat_2x8(s_rb, d_rb);
+    uint out_ag = add_sat_2x8(s_ag, d_ag);
+    uint out_px = out_rb | (out_ag << 8u);
+    if (dst_is_xrgb) {
+        out_px |= 0xFF000000u;
+    }
+
+    dst.pixels[dst_idx] = out_px;
+}

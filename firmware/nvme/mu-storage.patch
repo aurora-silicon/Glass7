@@ -1,0 +1,159 @@
+--- a/AuroraCsmStorage.c
++++ b/AuroraCsmStorage.c
+@@ -1125,7 +1125,7 @@
+   Off = ByteOffset;
+   while (Rem > 0 && Cur->CurEntry < Cur->Prdtl) {
+     CSM_U32  Chunk = CSM_MIN (Rem, TmpSize);
+-    StorageReadDiskPadded (M, DriveId, Off, Chunk, Tmp);
++    if (!StorageReadDiskPadded (M, DriveId, Off, Chunk, Tmp)) return 0;
+     Copied = AhciPrdtCopyToGuest (M, Cur, Tmp, Chunk);
+     Off += Copied;
+     Rem -= Copied;
+@@ -1164,7 +1164,7 @@
+     if (Copied == 0) {
+       break;
+     }
+-    StorageWriteDisk (M, DriveId, Off, Copied, Tmp);
++    if (!StorageWriteDisk (M, DriveId, Off, Copied, Tmp)) return 0;
+     Off += Copied;
+     Rem -= Copied;
+   }
+@@ -1341,7 +1341,10 @@
+                 ((CSM_U64)(Cfis[7] & 0x0Fu) << 24);
+           Count = (Cfis[12] == 0) ? 256u : (CSM_U32)Cfis[12];
+         }
+-        AhciStreamDiskToPrdt (M, P->DriveId, Lba * 512ULL, Count * 512u, &Cur);
++        if (AhciStreamDiskToPrdt (M, P->DriveId, Lba * 512ULL, Count * 512u, &Cur) != Count * 512u) {
++          Status = 0x51;
++          Error = 0x04;
++        }
+         break;
+       }
+ 
+@@ -1375,7 +1378,10 @@
+                 ((CSM_U64)(Cfis[7] & 0x0Fu) << 24);
+           Count = (Cfis[12] == 0) ? 256u : (CSM_U32)Cfis[12];
+         }
+-        AhciStreamPrdtToDisk (M, P->DriveId, Lba * 512ULL, Count * 512u, &Cur);
++        if (AhciStreamPrdtToDisk (M, P->DriveId, Lba * 512ULL, Count * 512u, &Cur) != Count * 512u) {
++          Status = 0x51;
++          Error = 0x04;
++        }
+         break;
+       }
+ 
+@@ -1832,7 +1838,9 @@
+   CSM_U32       Rem;
+   CSM_U64       DiskOff;
+   CSM_U32       BufPos;
+-  CSM_U8        ChunkBuf[2048];
++  CSM_U32       ChunkCapacity;
++  CSM_U8        *ChunkBuf;
++  CSM_U32       Buffered = 0;
+   CSM_U32       Entries;
+ 
+   C   = &M->Ide.Chan[ChanIdx];
+@@ -1841,6 +1849,9 @@
+     return;
+   }
+ 
++  // The channel's idle PIO buffer is private to this command. Gather
++  // consecutive PRDs before publishing a line, even for fragmented DMA.
++  ChunkBuf = IdeGetPioBuf (C, ChanIdx, &ChunkCapacity);
+   PrdtAddr = C->BmPrdt & ~3u;
+   Rem      = Req->ByteLength;
+   DiskOff  = Req->ByteOffset;
+@@ -1868,6 +1879,7 @@
+       CSM_U8   *Buf   = IdeGetPioBuf (C, ChanIdx, &PioCap);
+       CSM_U32  Avail  = (BufPos < PioCap) ? (PioCap - BufPos) : 0u;
+       CSM_U32  Safe   = CSM_MIN (ToCopy, Avail);
++      if (Safe != ToCopy) goto IoError;
+       if (Safe > 0u) {
+         if (Req->IsWrite) {
+           CsmPhysRead (M, (CSM_U64)BufAddr, Safe, Buf + BufPos);
+@@ -1880,12 +1892,21 @@
+       CSM_U32  Left = ToCopy;
+       CSM_U32  Off  = 0;
+       while (Left > 0) {
+-        CSM_U32  Step = CSM_MIN (Left, (CSM_U32)sizeof (ChunkBuf));
++        CSM_U32  Step = CSM_MIN (Left, ChunkCapacity - Buffered);
++        if (!Step) goto IoError;
+         if (Req->IsWrite) {
+-          CsmPhysRead (M, (CSM_U64)BufAddr + Off, Step, ChunkBuf);
+-          StorageWriteDisk (M, Req->DriveId, DiskOff, Step, ChunkBuf);
++          Step = CSM_MIN (Step, 65536u - (CSM_U32)(DiskOff & 65535u));
++          CsmPhysRead (M, (CSM_U64)BufAddr + Off, Step, ChunkBuf + Buffered);
++          Buffered += Step;
++          if (Buffered == ChunkCapacity || ((DiskOff + Step) & 65535u) == 0 ||
++              (Rem == ToCopy && Step == Left)) {
++            if (!StorageWriteDisk (M, Req->DriveId, DiskOff + Step - Buffered, Buffered, ChunkBuf))
++              goto IoError;
++            Buffered = 0;
++          }
+         } else {
+-          StorageReadDiskPadded (M, Req->DriveId, DiskOff, Step, ChunkBuf);
++          if (!StorageReadDiskPadded (M, Req->DriveId, DiskOff, Step, ChunkBuf))
++            goto IoError;
+           CsmPhysWrite (M, (CSM_U64)BufAddr + Off, Step, ChunkBuf);
+         }
+         DiskOff += Step;
+@@ -1901,6 +1922,7 @@
+     }
+   }
+ 
++  if (Rem || Buffered) goto IoError;
+   Req->Pending  = CSM_FALSE;
+   C->BmCmd     &= ~0x01u;
+   C->BmStatus  &= ~0x01u;  // Active = 0
+@@ -1913,6 +1935,15 @@
+     C->Status      = 0x50;
+     C->DataErr     = 0x00;
+   }
++  IdeRaiseIrq (M, ChanIdx);
++  return;
++
++IoError:
++  Req->Pending = CSM_FALSE;
++  C->BmCmd &= ~1u;
++  C->BmStatus = (C->BmStatus & ~1u) | 6u; // Error and interrupt, inactive
++  C->Status = 0x51;
++  C->DataErr = 0x04; // ABRT
+   IdeRaiseIrq (M, ChanIdx);
+ }
+ 
+@@ -2210,7 +2241,10 @@
+       Bytes = Cnt * 512u;
+       {
+         CSM_U32  LoadLen = CSM_MIN (Bytes, PioCap);
+-        StorageReadDiskPadded (M, CSM_DRIVE_HDD, Lba * 512ULL, LoadLen, Buf);
++        if (!StorageReadDiskPadded (M, CSM_DRIVE_HDD, Lba * 512ULL, LoadLen, Buf)) {
++          IdeRejectAddress (M, ChanIdx, 0x04u);
++          return;
++        }
+         C->PioSize          = LoadLen;
+         C->PioPos           = 0;
+         C->PioWrite         = CSM_FALSE;
+@@ -2456,7 +2490,10 @@
+     }
+     if (C->PioPos >= C->PioSize && C->PioStreamActive && C->PioStreamRem > 0u) {
+       CSM_U32  NextLoad = CSM_MIN (C->PioStreamRem, PioCap);
+-      StorageReadDiskPadded (M, C->PioStreamDriveId, C->PioStreamDiskOff, NextLoad, Buf);
++      if (!StorageReadDiskPadded (M, C->PioStreamDriveId, C->PioStreamDiskOff, NextLoad, Buf)) {
++        IdeRejectAddress (M, ChanIdx, 0x04u);
++        return Val;
++      }
+       C->PioStreamDiskOff += (CSM_U64)NextLoad;
+       C->PioStreamRem     -= NextLoad;
+       if (C->PioStreamRem == 0u) {
+@@ -2574,7 +2611,10 @@
+         }
+       }
+       if (C->PioPos >= C->PioSize) {
+-        StorageWriteDisk (M, CSM_DRIVE_HDD, sIdePioWriteOff[ChanIdx], C->PioSize, Buf);
++        if (!StorageWriteDisk (M, CSM_DRIVE_HDD, sIdePioWriteOff[ChanIdx], C->PioSize, Buf)) {
++          IdeRejectAddress (M, ChanIdx, 0x04u);
++          return;
++        }
+         if (C->PioStreamActive && C->PioStreamRem > 0u) {
+           CSM_U32  NextChunk = CSM_MIN (C->PioStreamRem, PioCap);
+           sIdePioWriteOff[ChanIdx] += (CSM_U64)C->PioSize;

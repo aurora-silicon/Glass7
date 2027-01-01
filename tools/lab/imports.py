@@ -16,7 +16,7 @@ from build_winpe_iso import TARGETS
 
 INDEX = {"vista": 1, "win7": 3, "win81": 1}
 DRIVERS = ("G7.SYS", "G7CTL.EXE", "G7SMC.EXE", "G7REPORT.EXE", "G7WORK.EXE",
-           "G7WIFI.EXE", "G7GFX.EXE", "g7net.sys", "g7netbind.exe")
+           "G7INPUT.EXE", "G7WIFI.EXE", "G7GFX.EXE", "g7net.sys", "g7netbind.exe")
 
 
 def read(tool, image, option):

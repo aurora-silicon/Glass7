@@ -1,0 +1,1777 @@
+--- a/AuroraCsmAudioUsb.h
++++ b/AuroraCsmAudioUsb.h
+@@ -53,7 +53,7 @@
+ #define CSM_PCI_DID_PIIX3_UHCI     0x7020u
+ #define CSM_PIO_UHCI_BASE          0xC040u        // 32B I/O BAR4 (0xC040..0xC05F)
+ #define CSM_PIO_UHCI_SIZE          0x0020u
+-#define CSM_IRQ_UHCI               11u            // INTD# -> LNKD / GSI 11
++#define CSM_IRQ_UHCI               10u            // INTD# -> LNKD / GSI 10 (disjoint from xHCI/AHCI IRQ 11)
+ 
+ // ---------------------------------------------------------------------------
+ // Bus DMA/IRQ & Optional Host Audio Output Callbacks
+@@ -197,13 +197,59 @@
+ } CSM_SB16_STATE;
+ 
+ // ---------------------------------------------------------------------------
+-// 3. xHCI USB 3.0 Host Controller (PCI 00:05.0, 1B36:000D) + HID Tablet & Kbd
++// 3. xHCI USB 3.0 Host Controller (PCI 00:05.0, 1B36:000D) + HID & BOT MSC
+ // ---------------------------------------------------------------------------
+ #define CSM_XHCI_MAX_SLOTS     16u
+ #define CSM_XHCI_NUM_PORTS     4u
+-#define CSM_XHCI_MAX_EPS       32u   // DCI 0..31 (1=EP0, 3=EP1 IN, etc.)
++#define CSM_XHCI_MAX_EPS       32u   // DCI 0..31 (1=EP0, 3=EP1 IN, 4=EP2 OUT, etc.)
+ #define CSM_XHCI_HID_QSIZE     16u
++
++#define CSM_XHCI_DEV_NONE          0u
++#define CSM_XHCI_DEV_HID_TABLET    1u
++#define CSM_XHCI_DEV_HID_KEYBOARD  2u
++#define CSM_XHCI_DEV_MSC_BOT       3u
++
++#define CSM_XHCI_BOT_SECTOR_SIZE   512u
++#define CSM_XHCI_BOT_MAX_BYTES     (256ULL * 1024ULL * 1024ULL)
++
++#define CSM_XHCI_BOT_PHASE_IDLE     0u
++#define CSM_XHCI_BOT_PHASE_DATA_IN  1u
++#define CSM_XHCI_BOT_PHASE_DATA_OUT 2u
++#define CSM_XHCI_BOT_PHASE_CSW      3u
++
++typedef struct {
++  CSM_U8   *BackingBuf;       // Caller/firmware-owned bounded backing buffer
++  CSM_U64  BackingSize;       // Valid byte size (multiple of 512, <= CSM_XHCI_BOT_MAX_BYTES)
++  CSM_U64  SectorCount;       // BackingSize / 512
++  CSM_BOOL Attached;
++  CSM_BOOL ReadOnly;
++
++  // Bulk-Only Transport (BOT) state machine
++  CSM_U8   Phase;             // CSM_XHCI_BOT_PHASE_*
++  CSM_U32  CbwTag;
++  CSM_U32  DataExpected;
++  CSM_U32  DataDone;
++  CSM_U8   CswStatus;         // 0=Passed, 1=Failed, 2=PhaseError
++  CSM_BOOL UseScratch;
++  CSM_BOOL StallSent;
++  CSM_U8   RespBuf[64];
++  CSM_U32  RespLen;
++  CSM_U64  ActiveByteOff;
++  CSM_U32  ActiveByteLen;
++
++  // SCSI Fixed Sense data
++  CSM_U8   SenseKey;
++  CSM_U8   Asc;
++  CSM_U8   Ascq;
+ 
++  // Diagnostic telemetry
++  CSM_U32  InquiryCount;
++  CSM_U32  ReadCapCount;
++  CSM_U32  Read10Count;
++  CSM_U32  Write10Count;
++  CSM_U32  RejectedOobCount;
++} CSM_XHCI_BOT_STATE;
++
+ typedef struct {
+   CSM_BOOL Enabled;
+   CSM_U8   State;        // 0=Disabled, 1=Running, 2=Halted, 3=Stopped
+@@ -242,6 +288,7 @@
+ typedef struct {
+   CSM_U8         Irq;
+   CSM_BOOL       IrqAsserted;
++  CSM_BOOL       IntxDisabled;
+ 
+   // Operational registers
+   CSM_U32        UsbCmd;
+@@ -286,6 +333,9 @@
+   CSM_U32        KbdQTail;
+   CSM_U32        KbdQCount;
+   CSM_U8         LastKbdReport[8];
++
++  // Virtual USB 3.0 Bulk-Only Transport (BOT) Mass Storage device (Port 3)
++  CSM_XHCI_BOT_STATE  Bot;
+ } CSM_XHCI_STATE;
+ 
+ // ---------------------------------------------------------------------------
+@@ -294,6 +344,7 @@
+ typedef struct {
+   CSM_U8   Irq;
+   CSM_BOOL IrqAsserted;
++  CSM_BOOL IntxDisabled;
+   CSM_U16  UsbCmd;
+   CSM_U16  UsbSts;
+   CSM_U16  UsbIntr;
+@@ -302,6 +353,21 @@
+   CSM_U8   SofMod;
+   CSM_U16  PortSc[2];
+   CSM_U64  FrFracNs;
++
++  // Virtual USB 1.1 Full-Speed HID Tablet on Port 1 (for Win7 inbox usbuhci.sys)
++  CSM_BOOL Port1Attached;
++  CSM_U8   DevAddr;
++  CSM_U8   PendingAddr;
++  CSM_U8   DevConfig;
++  CSM_U8   HidProtocol;
++  CSM_U8   HidIdle;
++  CSM_U8   CtrlBuf[256];
++  CSM_U32  CtrlLen;
++  CSM_U32  CtrlPos;
++  CSM_U8   TabletReport[6];
++  CSM_BOOL TabletPending;
++  CSM_U32  FramesWalked;
++  CSM_U32  TdsCompleted;
+ } CSM_UHCI_STATE;
+ 
+ // ---------------------------------------------------------------------------
+@@ -336,6 +402,11 @@
+                            CSM_U16 AbsX, CSM_U16 AbsY, CSM_U8 Buttons, CSM_S8 Wheel);
+ void     CsmXhciFeedKeyboard(CSM_XHCI_STATE *S, const CSM_AU_BUS_OPS *Bus,
+                              CSM_U8 Modifiers, const CSM_U8 Keys[6]);
++void     CsmXhciSetIrqLine(CSM_XHCI_STATE *S, const CSM_AU_BUS_OPS *Bus, CSM_U8 NewIrq);
++void     CsmXhciSetIntxDisable(CSM_XHCI_STATE *S, const CSM_AU_BUS_OPS *Bus, CSM_BOOL Disabled);
++CSM_BOOL CsmXhciAttachMassStorage(CSM_XHCI_STATE *S, const CSM_AU_BUS_OPS *Bus,
++                                  CSM_U8 *BackingBuf, CSM_U64 SizeBytes, CSM_BOOL ReadOnly);
++void     CsmXhciDetachMassStorage(CSM_XHCI_STATE *S, const CSM_AU_BUS_OPS *Bus);
+ 
+ // ---------------------------------------------------------------------------
+ // Public API: Intel PIIX3 UHCI USB 1.1 Host Controller
+@@ -344,5 +415,8 @@
+ CSM_U32  CsmUhciIoRead(CSM_UHCI_STATE *S, CSM_U16 Off, CSM_U32 Size);
+ void     CsmUhciIoWrite(CSM_UHCI_STATE *S, const CSM_AU_BUS_OPS *Bus, CSM_U16 Off, CSM_U32 Size, CSM_U32 Val);
+ void     CsmUhciTick(CSM_UHCI_STATE *S, const CSM_AU_BUS_OPS *Bus, CSM_U64 DeltaNs);
++void     CsmUhciSetIrqLine(CSM_UHCI_STATE *S, const CSM_AU_BUS_OPS *Bus, CSM_U8 NewIrq);
++void     CsmUhciSetIntxDisable(CSM_UHCI_STATE *S, const CSM_AU_BUS_OPS *Bus, CSM_BOOL Disabled);
++void     CsmUhciFeedTablet(CSM_UHCI_STATE *S, CSM_U16 AbsX, CSM_U16 AbsY, CSM_U8 Buttons, CSM_S8 Wheel);
+ 
+ #endif  // AURORA_CSM_AUDIO_USB_H_
+--- a/AuroraCsmAudioUsb.c
++++ b/AuroraCsmAudioUsb.c
+@@ -1343,8 +1343,11 @@
+ #define XHCI_PORTSC_PLS_MASK   (0x0Fu << 5)
+ #define XHCI_PORTSC_PP         (1u << 9)
+ #define XHCI_PORTSC_SPD_FS     (1u << 10)  // Full-Speed (12 Mbps)
++#define XHCI_PORTSC_SPD_SS     (4u << 10)  // SuperSpeed (5 Gbps)
+ #define XHCI_PORTSC_CSC        (1u << 17)
++#define XHCI_PORTSC_WRC        (1u << 19)  // Warm Port Reset Change
+ #define XHCI_PORTSC_PRC        (1u << 21)
++#define XHCI_PORTSC_WPR        (1u << 31)  // Warm Port Reset (USB 3.0)
+ #define XHCI_PORTSC_W1C_MASK   0x00FE0000u
+ 
+ // TRB Types
+@@ -1370,15 +1373,17 @@
+ 
+ // TRB Completion Codes
+ #define XHCI_CC_SUCCESS        1u
++#define XHCI_CC_STALL          6u
+ #define XHCI_CC_SHORT_PKT      13u
+ #define XHCI_CC_NO_SLOTS       9u
+ #define XHCI_CC_SLOT_NOT_EN    11u
+ #define XHCI_CC_CMD_STOPPED    24u
+ 
+ // Device kinds on root hub ports
+-#define XHCI_DEV_NONE          0u
+-#define XHCI_DEV_HID_TABLET    1u
+-#define XHCI_DEV_HID_KEYBOARD  2u
++#define XHCI_DEV_NONE          CSM_XHCI_DEV_NONE
++#define XHCI_DEV_HID_TABLET    CSM_XHCI_DEV_HID_TABLET
++#define XHCI_DEV_HID_KEYBOARD  CSM_XHCI_DEV_HID_KEYBOARD
++#define XHCI_DEV_MSC_BOT       CSM_XHCI_DEV_MSC_BOT
+ 
+ // --- USB HID Absolute Tablet Descriptors (Port 1) ---
+ static const CSM_U8 sHidTabletReportDesc[74] = {
+@@ -1495,15 +1500,73 @@
+   9, 0x04, 0, 0, 1, 0x03, 0x01, 0x01, 0,  // HID Boot Keyboard
+   9, 0x21, 0x11, 0x01, 0x00, 1, 0x22, sizeof (sHidKbdReportDesc), 0,
+   7, 0x05, 0x81, 0x03, 8, 0, 10
++};
++
++// --- USB 3.0 Mass Storage Bulk-Only Transport (BOT) Descriptors (Port 3) ---
++static const CSM_U8 sMscBotDevDesc[18] = {
++  18, 0x01,          // bLength, bDescriptorType (Device)
++  0x00, 0x03,        // bcdUSB = 3.00 (SuperSpeed)
++  0x00, 0x00, 0x00,  // Class/SubClass/Proto (defined at Interface)
++  9,                 // bMaxPacketSize0 = 2^9 = 512 bytes (USB 3.0)
++  0x27, 0x06,        // idVendor  = 0x0627 (Aurora/QEMU)
++  0x03, 0x00,        // idProduct = 0x0003 (Virtual USB Mass Storage)
++  0x00, 0x01,        // bcdDevice = 1.00
++  1, 2, 3,           // iManufacturer, iProduct, iSerialNumber
++  1                  // bNumConfigurations
+ };
+ 
++static const CSM_U8 sMscBotCfgDesc[44] = {
++  // Configuration Descriptor (9 bytes)
++  9, 0x02, 44, 0, 1, 1, 0, 0xC0, 0,
++  // Interface Descriptor (9 bytes): Class=0x08 (MSC), SubClass=0x06 (SCSI), Proto=0x50 (BOT)
++  9, 0x04, 0, 0, 2, 0x08, 0x06, 0x50, 0,
++  // Endpoint 1 IN (7 bytes): Bulk IN (0x81, DCI 3), MaxPacket=1024
++  7, 0x05, 0x81, 0x02, 0x00, 0x04, 0,
++  // SuperSpeed Endpoint Companion (6 bytes)
++  6, 0x30, 0, 0, 0, 0,
++  // Endpoint 2 OUT (7 bytes): Bulk OUT (0x02, DCI 4), MaxPacket=1024
++  7, 0x05, 0x02, 0x02, 0x00, 0x04, 0,
++  // SuperSpeed Endpoint Companion (6 bytes)
++  6, 0x30, 0, 0, 0, 0
++};
++
++static const CSM_U8 sMscBotBosDesc[22] = {
++  // BOS Header (5 bytes)
++  5, 0x0F, 22, 0, 2,
++  // USB 2.0 Extension Capability (7 bytes)
++  7, 0x10, 0x02, 0x02, 0x00, 0x00, 0x00,
++  // SuperSpeed USB Device Capability (10 bytes)
++  10, 0x10, 0x03, 0x00, 0x0E, 0x00, 0x01, 0x0A, 0x20, 0x00
++};
++
+ static void
++XhciBotResetTransport (
++  CSM_XHCI_BOT_STATE  *B
++  )
++{
++  B->Phase         = CSM_XHCI_BOT_PHASE_IDLE;
++  B->CbwTag        = 0u;
++  B->DataExpected  = 0u;
++  B->DataDone      = 0u;
++  B->CswStatus     = 0u;
++  B->UseScratch    = CSM_FALSE;
++  B->StallSent     = CSM_FALSE;
++  B->RespLen       = 0u;
++  B->ActiveByteOff = 0ULL;
++  B->ActiveByteLen = 0u;
++  B->SenseKey      = 0u;
++  B->Asc           = 0u;
++  B->Ascq          = 0u;
++}
++
++static void
+ XhciUpdateIrq (
+   CSM_XHCI_STATE        *S,
+   const CSM_AU_BUS_OPS  *Bus
+   )
+ {
+-  CSM_BOOL  Want = ((S->UsbCmd & XHCI_CMD_INTE) != 0) &&
++  CSM_BOOL  Want = (!S->IntxDisabled) &&
++                   ((S->UsbCmd & XHCI_CMD_INTE) != 0) &&
+                    ((S->Iman & 0x03u) == 0x03u);  // IE | IP
+ 
+   if (Bus && Bus->SetIrq) {
+@@ -1617,28 +1680,56 @@
+   Slot->CtrlLen = 0;
+   Slot->CtrlPos = 0;
+ 
++  if (DevKind == XHCI_DEV_NONE) {
++    return;
++  }
++
+   if ((BmReqType & 0x60u) == 0x00u) {
+     // Standard USB Device/Interface/Endpoint Requests
+     switch (BReq) {
+       case 0x00u:  // GET_STATUS
+-        Slot->CtrlBuf[0] = 0x00u;
++        Slot->CtrlBuf[0] = (DevKind == XHCI_DEV_MSC_BOT && (BmReqType & 0x1Fu) == 0u) ? 0x01u : 0x00u;
+         Slot->CtrlBuf[1] = 0x00u;
+         Slot->CtrlLen    = 2u;
+         break;
+ 
++      case 0x01u:  // CLEAR_FEATURE (e.g. ENDPOINT_HALT recovery for BOT)
++        if (DevKind == XHCI_DEV_MSC_BOT) {
++          S->Bot.StallSent = CSM_FALSE;
++        }
++        break;
++
+       case 0x06u:  // GET_DESCRIPTOR
+       {
+         CSM_U8  DescType = (CSM_U8)((WVal >> 8) & 0xFFu);
+         CSM_U8  DescIdx  = (CSM_U8)(WVal & 0xFFu);
+ 
+         if (DescType == 0x01u) {
+-          const CSM_U8  *Src = (DevKind == XHCI_DEV_HID_KEYBOARD) ? sHidKbdDevDesc : sHidTabletDevDesc;
+-          CsmCopyMem (Slot->CtrlBuf, Src, 18u);
+-          Slot->CtrlLen = 18u;
++          if (DevKind == XHCI_DEV_HID_KEYBOARD) {
++            CsmCopyMem (Slot->CtrlBuf, sHidKbdDevDesc, 18u);
++            Slot->CtrlLen = 18u;
++          } else if (DevKind == XHCI_DEV_HID_TABLET) {
++            CsmCopyMem (Slot->CtrlBuf, sHidTabletDevDesc, 18u);
++            Slot->CtrlLen = 18u;
++          } else if (DevKind == XHCI_DEV_MSC_BOT) {
++            CsmCopyMem (Slot->CtrlBuf, sMscBotDevDesc, 18u);
++            Slot->CtrlLen = 18u;
++          }
+         } else if (DescType == 0x02u) {
+-          const CSM_U8  *Src = (DevKind == XHCI_DEV_HID_KEYBOARD) ? sHidKbdCfgDesc : sHidTabletCfgDesc;
+-          CsmCopyMem (Slot->CtrlBuf, Src, 34u);
+-          Slot->CtrlLen = 34u;
++          if (DevKind == XHCI_DEV_HID_KEYBOARD) {
++            CsmCopyMem (Slot->CtrlBuf, sHidKbdCfgDesc, 34u);
++            Slot->CtrlLen = 34u;
++          } else if (DevKind == XHCI_DEV_HID_TABLET) {
++            CsmCopyMem (Slot->CtrlBuf, sHidTabletCfgDesc, 34u);
++            Slot->CtrlLen = 34u;
++          } else if (DevKind == XHCI_DEV_MSC_BOT) {
++            CsmCopyMem (Slot->CtrlBuf, sMscBotCfgDesc, sizeof (sMscBotCfgDesc));
++            Slot->CtrlLen = (CSM_U32)sizeof (sMscBotCfgDesc);
++          }
++        } else if (DescType == 0x0Fu && DevKind == XHCI_DEV_MSC_BOT) {
++          // USB 3.0 Binary Device Object Store (BOS) Descriptor
++          CsmCopyMem (Slot->CtrlBuf, sMscBotBosDesc, sizeof (sMscBotBosDesc));
++          Slot->CtrlLen = (CSM_U32)sizeof (sMscBotBosDesc);
+         } else if (DescType == 0x03u) {
+           if (DescIdx == 0u) {
+             Slot->CtrlBuf[0] = 4u;
+@@ -1649,20 +1740,28 @@
+           } else if (DescIdx == 1u) {
+             Slot->CtrlLen = XhciBuildStringDesc ("Aurora Silicon", Slot->CtrlBuf, sizeof (Slot->CtrlBuf));
+           } else if (DescIdx == 2u) {
+-            const char  *Prod = (DevKind == XHCI_DEV_HID_KEYBOARD)
+-                                ? "Aurora USB HID Keyboard"
+-                                : "Aurora USB HID Tablet";
++            const char  *Prod = "Aurora USB HID Tablet";
++            if (DevKind == XHCI_DEV_HID_KEYBOARD) {
++              Prod = "Aurora USB HID Keyboard";
++            } else if (DevKind == XHCI_DEV_MSC_BOT) {
++              Prod = "Aurora USB Mass Storage";
++            }
+             Slot->CtrlLen = XhciBuildStringDesc (Prod, Slot->CtrlBuf, sizeof (Slot->CtrlBuf));
+           } else {
+-            const char  *Ser = (DevKind == XHCI_DEV_HID_KEYBOARD) ? "0002" : "0001";
++            const char  *Ser = "0001";
++            if (DevKind == XHCI_DEV_HID_KEYBOARD) {
++              Ser = "0002";
++            } else if (DevKind == XHCI_DEV_MSC_BOT) {
++              Ser = "G7MSC001";
++            }
+             Slot->CtrlLen = XhciBuildStringDesc (Ser, Slot->CtrlBuf, sizeof (Slot->CtrlBuf));
+           }
+-        } else if (DescType == 0x21u) {
++        } else if (DescType == 0x21u && DevKind != XHCI_DEV_MSC_BOT) {
+           // HID Descriptor (embedded at offset 18 inside CfgDesc)
+           const CSM_U8  *Src = (DevKind == XHCI_DEV_HID_KEYBOARD) ? (sHidKbdCfgDesc + 18) : (sHidTabletCfgDesc + 18);
+           CsmCopyMem (Slot->CtrlBuf, Src, 9u);
+           Slot->CtrlLen = 9u;
+-        } else if (DescType == 0x22u) {
++        } else if (DescType == 0x22u && DevKind != XHCI_DEV_MSC_BOT) {
+           // HID Report Descriptor
+           if (DevKind == XHCI_DEV_HID_KEYBOARD) {
+             CsmCopyMem (Slot->CtrlBuf, sHidKbdReportDesc, sizeof (sHidKbdReportDesc));
+@@ -1682,6 +1781,9 @@
+ 
+       case 0x09u:  // SET_CONFIGURATION
+         Slot->Configuration = (CSM_U8)(WVal & 0xFFu);
++        if (DevKind == XHCI_DEV_MSC_BOT) {
++          XhciBotResetTransport (&S->Bot);
++        }
+         break;
+ 
+       case 0x0Au:  // GET_INTERFACE
+@@ -1693,33 +1795,43 @@
+         break;
+     }
+   } else if ((BmReqType & 0x60u) == 0x20u) {
+-    // USB HID Class Requests
+-    switch (BReq) {
+-      case 0x01u:  // GET_REPORT
+-        if (DevKind == XHCI_DEV_HID_KEYBOARD) {
+-          CsmCopyMem (Slot->CtrlBuf, S->LastKbdReport, 8u);
+-          Slot->CtrlLen = 8u;
+-        } else {
+-          CsmCopyMem (Slot->CtrlBuf, S->LastTabletReport, 6u);
+-          Slot->CtrlLen = 6u;
+-        }
+-        break;
+-      case 0x02u:  // GET_IDLE
+-        Slot->CtrlBuf[0] = Slot->HidIdle;
+-        Slot->CtrlLen    = 1u;
+-        break;
+-      case 0x03u:  // GET_PROTOCOL
+-        Slot->CtrlBuf[0] = Slot->HidProtocol;
++    if (DevKind == XHCI_DEV_MSC_BOT) {
++      // USB Mass Storage Bulk-Only Transport (BOT) Class Requests
++      if (BReq == 0xFEu) {  // GET_MAX_LUN
++        Slot->CtrlBuf[0] = 0u;  // Single LUN (LUN 0)
+         Slot->CtrlLen    = 1u;
+-        break;
+-      case 0x0Au:  // SET_IDLE
+-        Slot->HidIdle = (CSM_U8)((WVal >> 8) & 0xFFu);
+-        break;
+-      case 0x0Bu:  // SET_PROTOCOL
+-        Slot->HidProtocol = (CSM_U8)(WVal & 0xFFu);
+-        break;
+-      default:
+-        break;
++      } else if (BReq == 0xFFu) {  // BULK_ONLY_MASS_STORAGE_RESET
++        XhciBotResetTransport (&S->Bot);
++      }
++    } else {
++      // USB HID Class Requests
++      switch (BReq) {
++        case 0x01u:  // GET_REPORT
++          if (DevKind == XHCI_DEV_HID_KEYBOARD) {
++            CsmCopyMem (Slot->CtrlBuf, S->LastKbdReport, 8u);
++            Slot->CtrlLen = 8u;
++          } else {
++            CsmCopyMem (Slot->CtrlBuf, S->LastTabletReport, 6u);
++            Slot->CtrlLen = 6u;
++          }
++          break;
++        case 0x02u:  // GET_IDLE
++          Slot->CtrlBuf[0] = Slot->HidIdle;
++          Slot->CtrlLen    = 1u;
++          break;
++        case 0x03u:  // GET_PROTOCOL
++          Slot->CtrlBuf[0] = Slot->HidProtocol;
++          Slot->CtrlLen    = 1u;
++          break;
++        case 0x0Au:  // SET_IDLE
++          Slot->HidIdle = (CSM_U8)((WVal >> 8) & 0xFFu);
++          break;
++        case 0x0Bu:  // SET_PROTOCOL
++          Slot->HidProtocol = (CSM_U8)(WVal & 0xFFu);
++          break;
++        default:
++          break;
++      }
+     }
+   }
+ 
+@@ -1807,10 +1919,491 @@
+       if (Ctrl & (1u << 5)) {  // IOC
+         XhciPostEvent (S, Bus, TrbAddr, (XHCI_CC_SUCCESS << 24),
+                        (SlotId << 24) | (1u << 16) | (XHCI_TRB_XFER_EVT << 10));
++      }
++    }
++    Steps++;
++  }
++}
++
++static void
++XhciBotHandleCbw (
++  CSM_XHCI_STATE  *S,
++  const CSM_U8    *Cbw,
++  CSM_U32         Len
++  )
++{
++  CSM_XHCI_BOT_STATE  *B = &S->Bot;
++  CSM_U32             Sig;
++  CSM_U32             DataLen;
++  CSM_U8              Lun;
++  CSM_U8              CbLen;
++  const CSM_U8        *Cdb;
++
++  B->DataDone      = 0u;
++  B->UseScratch    = CSM_FALSE;
++  B->StallSent     = CSM_FALSE;
++  B->RespLen       = 0u;
++  B->ActiveByteOff = 0ULL;
++  B->ActiveByteLen = 0u;
++
++  if (Len != 31u) {
++    B->CbwTag       = (Len >= 8u) ? CsmReadLe32 (Cbw + 4) : 0u;
++    B->DataExpected = (Len >= 12u) ? CsmReadLe32 (Cbw + 8) : 0u;
++    B->CswStatus    = 2u;  // Phase Error
++    B->Phase        = CSM_XHCI_BOT_PHASE_CSW;
++    return;
++  }
++
++  Sig             = CsmReadLe32 (Cbw + 0);
++  B->CbwTag       = CsmReadLe32 (Cbw + 4);
++  DataLen         = CsmReadLe32 (Cbw + 8);
++  B->DataExpected = DataLen;
++  Lun             = Cbw[13] & 0x0Fu;
++  CbLen           = Cbw[14] & 0x1Fu;
++  Cdb             = Cbw + 15;
++
++  if (Sig != 0x43425355u || Lun != 0u || CbLen == 0u || CbLen > 16u) {
++    B->CswStatus = 2u;  // Phase Error
++    B->Phase     = CSM_XHCI_BOT_PHASE_CSW;
++    return;
++  }
++
++  switch (Cdb[0]) {
++    case 0x00u:  // TEST UNIT READY
++      if (!B->Attached || !B->BackingBuf || B->SectorCount == 0ULL) {
++        B->SenseKey  = 0x02u; B->Asc = 0x3Au; B->Ascq = 0x00u;
++        B->CswStatus = 1u;
++      } else {
++        B->CswStatus = 0u;
++      }
++      B->Phase = CSM_XHCI_BOT_PHASE_CSW;
++      break;
++
++    case 0x03u:  // REQUEST SENSE
++    {
++      CSM_U32  Alloc = Cdb[4];
++      CsmZeroMem (B->RespBuf, 18u);
++      B->RespBuf[0]  = 0x70u;  // Current errors, fixed format
++      B->RespBuf[2]  = B->SenseKey;
++      B->RespBuf[7]  = 10u;    // Additional sense length
++      B->RespBuf[12] = B->Asc;
++      B->RespBuf[13] = B->Ascq;
++      B->SenseKey    = 0u;
++      B->Asc         = 0u;
++      B->Ascq        = 0u;
++      B->UseScratch  = CSM_TRUE;
++      B->RespLen     = CSM_MIN (DataLen, CSM_MIN (Alloc, 18u));
++      B->CswStatus   = 0u;
++      B->Phase       = (B->RespLen > 0u) ? CSM_XHCI_BOT_PHASE_DATA_IN : CSM_XHCI_BOT_PHASE_CSW;
++      break;
++    }
++
++    case 0x12u:  // INQUIRY
++    {
++      CSM_U32  Alloc = Cdb[4];
++      B->InquiryCount++;
++      CsmZeroMem (B->RespBuf, 64u);
++      if ((Cdb[1] & 0x01u) != 0u) {
++        // Vital Product Data (EVPD=1)
++        if (Cdb[2] == 0x00u) {
++          B->RespBuf[0] = 0x00u; B->RespBuf[1] = 0x00u; B->RespBuf[3] = 2u;
++          B->RespBuf[4] = 0x00u; B->RespBuf[5] = 0x80u;
++          B->RespLen    = CSM_MIN (DataLen, CSM_MIN (Alloc, 6u));
++          B->CswStatus  = 0u;
++        } else if (Cdb[2] == 0x80u) {
++          B->RespBuf[0] = 0x00u; B->RespBuf[1] = 0x80u; B->RespBuf[3] = 8u;
++          CsmCopyMem (B->RespBuf + 4, "G7MSC001", 8u);
++          B->RespLen   = CSM_MIN (DataLen, CSM_MIN (Alloc, 12u));
++          B->CswStatus = 0u;
++        } else {
++          B->SenseKey  = 0x05u; B->Asc = 0x24u; B->Ascq = 0x00u;
++          B->RespLen   = 0u;
++          B->CswStatus = 1u;
++        }
++      } else {
++        B->RespBuf[0] = 0x00u;  // Direct-access block device
++        B->RespBuf[1] = 0x80u;  // Removable media (RMB=1)
++        B->RespBuf[2] = 0x04u;  // SPC-2
++        B->RespBuf[3] = 0x02u;  // Response Data Format = 2
++        B->RespBuf[4] = 31u;    // Additional length (36 - 5)
++        CsmCopyMem (B->RespBuf + 8,  "AURORA  ", 8u);
++        CsmCopyMem (B->RespBuf + 16, "VIRTUAL USB DISK", 16u);
++        CsmCopyMem (B->RespBuf + 32, "1.00", 4u);
++        B->RespLen   = CSM_MIN (DataLen, CSM_MIN (Alloc, 36u));
++        B->CswStatus = 0u;
++      }
++      B->UseScratch = CSM_TRUE;
++      B->Phase      = (B->CswStatus == 0u && B->RespLen > 0u) ? CSM_XHCI_BOT_PHASE_DATA_IN : CSM_XHCI_BOT_PHASE_CSW;
++      break;
++    }
++
++    case 0x1Au:  // MODE SENSE(6)
++      CsmZeroMem (B->RespBuf, 4u);
++      B->RespBuf[0] = 3u;
++      B->RespBuf[2] = B->ReadOnly ? 0x80u : 0x00u;
++      B->UseScratch = CSM_TRUE;
++      B->RespLen    = CSM_MIN (DataLen, 4u);
++      B->CswStatus  = 0u;
++      B->Phase      = (B->RespLen > 0u) ? CSM_XHCI_BOT_PHASE_DATA_IN : CSM_XHCI_BOT_PHASE_CSW;
++      break;
++
++    case 0x5Au:  // MODE SENSE(10)
++      CsmZeroMem (B->RespBuf, 8u);
++      B->RespBuf[1] = 6u;
++      B->RespBuf[3] = B->ReadOnly ? 0x80u : 0x00u;
++      B->UseScratch = CSM_TRUE;
++      B->RespLen    = CSM_MIN (DataLen, 8u);
++      B->CswStatus  = 0u;
++      B->Phase      = (B->RespLen > 0u) ? CSM_XHCI_BOT_PHASE_DATA_IN : CSM_XHCI_BOT_PHASE_CSW;
++      break;
++
++    case 0x1Bu:  // START STOP UNIT
++    case 0x1Eu:  // PREVENT ALLOW MEDIUM REMOVAL
++    case 0x35u:  // SYNCHRONIZE CACHE(10)
++      B->CswStatus = 0u;
++      B->Phase     = CSM_XHCI_BOT_PHASE_CSW;
++      break;
++
++    case 0x23u:  // READ FORMAT CAPACITIES
++    {
++      CSM_U32  Secs = (B->Attached && B->SectorCount > 0ULL) ? (CSM_U32)B->SectorCount : 0u;
++      CsmZeroMem (B->RespBuf, 12u);
++      B->RespBuf[3]  = 8u;
++      B->RespBuf[4]  = (CSM_U8)((Secs >> 24) & 0xFFu);
++      B->RespBuf[5]  = (CSM_U8)((Secs >> 16) & 0xFFu);
++      B->RespBuf[6]  = (CSM_U8)((Secs >> 8) & 0xFFu);
++      B->RespBuf[7]  = (CSM_U8)(Secs & 0xFFu);
++      B->RespBuf[8]  = B->Attached ? 0x02u : 0x03u;  // 2=Formatted, 3=No Media
++      B->RespBuf[9]  = 0x00u;
++      B->RespBuf[10] = 0x02u;  // 512 bytes
++      B->RespBuf[11] = 0x00u;
++      B->UseScratch  = CSM_TRUE;
++      B->RespLen     = CSM_MIN (DataLen, 12u);
++      B->CswStatus   = 0u;
++      B->Phase       = (B->RespLen > 0u) ? CSM_XHCI_BOT_PHASE_DATA_IN : CSM_XHCI_BOT_PHASE_CSW;
++      break;
++    }
++
++    case 0x25u:  // READ CAPACITY(10)
++      B->ReadCapCount++;
++      if (!B->Attached || !B->BackingBuf || B->SectorCount == 0ULL) {
++        B->SenseKey  = 0x02u; B->Asc = 0x3Au; B->Ascq = 0x00u;
++        B->CswStatus = 1u;
++        B->Phase     = CSM_XHCI_BOT_PHASE_CSW;
++      } else {
++        CSM_U32  LastLba = (CSM_U32)(B->SectorCount - 1ULL);
++        CSM_U32  BlkSz   = CSM_XHCI_BOT_SECTOR_SIZE;
++        B->RespBuf[0] = (CSM_U8)((LastLba >> 24) & 0xFFu);
++        B->RespBuf[1] = (CSM_U8)((LastLba >> 16) & 0xFFu);
++        B->RespBuf[2] = (CSM_U8)((LastLba >> 8) & 0xFFu);
++        B->RespBuf[3] = (CSM_U8)(LastLba & 0xFFu);
++        B->RespBuf[4] = (CSM_U8)((BlkSz >> 24) & 0xFFu);
++        B->RespBuf[5] = (CSM_U8)((BlkSz >> 16) & 0xFFu);
++        B->RespBuf[6] = (CSM_U8)((BlkSz >> 8) & 0xFFu);
++        B->RespBuf[7] = (CSM_U8)(BlkSz & 0xFFu);
++        B->UseScratch = CSM_TRUE;
++        B->RespLen    = CSM_MIN (DataLen, 8u);
++        B->CswStatus  = 0u;
++        B->Phase      = (B->RespLen > 0u) ? CSM_XHCI_BOT_PHASE_DATA_IN : CSM_XHCI_BOT_PHASE_CSW;
++      }
++      break;
++
++    case 0x28u:  // READ(10)
++    {
++      CSM_U64  Lba  = ((CSM_U64)Cdb[2] << 24) | ((CSM_U64)Cdb[3] << 16) |
++                      ((CSM_U64)Cdb[4] << 8)  | (CSM_U64)Cdb[5];
++      CSM_U64  Blks = ((CSM_U64)Cdb[7] << 8)  | (CSM_U64)Cdb[8];
++
++      if (!B->Attached || !B->BackingBuf || B->SectorCount == 0ULL) {
++        B->SenseKey  = 0x02u; B->Asc = 0x3Au; B->Ascq = 0x00u;
++        B->CswStatus = 1u;
++        B->Phase     = CSM_XHCI_BOT_PHASE_CSW;
++      } else if (Lba >= B->SectorCount || Blks > (B->SectorCount - Lba)) {
++        // Overflow-safe strict LBA bounds check: fail closed!
++        B->RejectedOobCount++;
++        B->SenseKey  = 0x05u; B->Asc = 0x21u; B->Ascq = 0x00u;  // ILLEGAL REQUEST / LBA OUT OF RANGE
++        B->CswStatus = 1u;
++        B->Phase     = CSM_XHCI_BOT_PHASE_CSW;
++      } else if (Blks == 0ULL || DataLen == 0u) {
++        B->Read10Count++;
++        B->CswStatus = 0u;
++        B->Phase     = CSM_XHCI_BOT_PHASE_CSW;
++      } else {
++        CSM_U64  Bytes64 = Blks * (CSM_U64)CSM_XHCI_BOT_SECTOR_SIZE;
++        B->Read10Count++;
++        B->UseScratch    = CSM_FALSE;
++        B->ActiveByteOff = Lba * (CSM_U64)CSM_XHCI_BOT_SECTOR_SIZE;
++        B->ActiveByteLen = (Bytes64 > (CSM_U64)DataLen) ? DataLen : (CSM_U32)Bytes64;
++        B->CswStatus     = 0u;
++        B->Phase         = CSM_XHCI_BOT_PHASE_DATA_IN;
++      }
++      break;
++    }
++
++    case 0x2Au:  // WRITE(10)
++    {
++      CSM_U64  Lba  = ((CSM_U64)Cdb[2] << 24) | ((CSM_U64)Cdb[3] << 16) |
++                      ((CSM_U64)Cdb[4] << 8)  | (CSM_U64)Cdb[5];
++      CSM_U64  Blks = ((CSM_U64)Cdb[7] << 8)  | (CSM_U64)Cdb[8];
++
++      if (!B->Attached || !B->BackingBuf || B->SectorCount == 0ULL) {
++        B->SenseKey  = 0x02u; B->Asc = 0x3Au; B->Ascq = 0x00u;
++        B->CswStatus = 1u;
++        B->Phase     = CSM_XHCI_BOT_PHASE_CSW;
++      } else if (B->ReadOnly) {
++        B->SenseKey  = 0x07u; B->Asc = 0x27u; B->Ascq = 0x00u;  // DATA PROTECT / WRITE PROTECTED
++        B->CswStatus = 1u;
++        B->Phase     = CSM_XHCI_BOT_PHASE_CSW;
++      } else if (Lba >= B->SectorCount || Blks > (B->SectorCount - Lba)) {
++        B->RejectedOobCount++;
++        B->SenseKey  = 0x05u; B->Asc = 0x21u; B->Ascq = 0x00u;
++        B->CswStatus = 1u;
++        B->Phase     = CSM_XHCI_BOT_PHASE_CSW;
++      } else if (Blks == 0ULL || DataLen == 0u) {
++        B->Write10Count++;
++        B->CswStatus = 0u;
++        B->Phase     = CSM_XHCI_BOT_PHASE_CSW;
++      } else {
++        CSM_U64  Bytes64 = Blks * (CSM_U64)CSM_XHCI_BOT_SECTOR_SIZE;
++        B->Write10Count++;
++        B->UseScratch    = CSM_FALSE;
++        B->ActiveByteOff = Lba * (CSM_U64)CSM_XHCI_BOT_SECTOR_SIZE;
++        B->ActiveByteLen = (Bytes64 > (CSM_U64)DataLen) ? DataLen : (CSM_U32)Bytes64;
++        B->CswStatus     = 0u;
++        B->Phase         = CSM_XHCI_BOT_PHASE_DATA_OUT;
++      }
++      break;
++    }
++
++    default:
++      B->SenseKey  = 0x05u; B->Asc = 0x20u; B->Ascq = 0x00u;  // INVALID COMMAND OPERATION CODE
++      B->CswStatus = 1u;
++      B->Phase     = CSM_XHCI_BOT_PHASE_CSW;
++      break;
++  }
++}
++
++static void
++XhciProcessBotInRing (
++  CSM_XHCI_STATE        *S,
++  const CSM_AU_BUS_OPS  *Bus,
++  CSM_U32               SlotId
++  )
++{
++  CSM_XHCI_SLOT       *Slot = &S->Slots[SlotId];
++  CSM_XHCI_EP         *Ep   = &Slot->Ep[3];  // DCI 3 = EP1 IN (Bulk IN)
++  CSM_XHCI_BOT_STATE  *B    = &S->Bot;
++  CSM_U32             Steps = 0;
++
++  if (!Slot->Enabled || !Ep->Enabled || Ep->DeqPtr == 0 || !Bus || !Bus->DmaRead || !Bus->DmaWrite) {
++    return;
++  }
++
++  while (Steps < 64u) {
++    CSM_U8   Trb[16];
++    CSM_U64  TrbAddr = Ep->DeqPtr;
++    CSM_U64  Param;
++    CSM_U32  Status;
++    CSM_U32  Ctrl;
++    CSM_U32  Type;
++    CSM_U32  TrbLen;
++
++    if (!Bus->DmaRead (Bus->Ctx, TrbAddr, 16u, Trb)) {
++      break;
++    }
++    Param  = CsmReadLe64 (Trb + 0);
++    Status = CsmReadLe32 (Trb + 8);
++    Ctrl   = CsmReadLe32 (Trb + 12);
++
++    if ((Ctrl & 1u) != (CSM_U32)(Ep->Cycle & 1u)) {
++      break;
++    }
++
++    Type = (Ctrl >> 10) & 0x3Fu;
++    if (Type == XHCI_TRB_LINK) {
++      Ep->DeqPtr = Param & ~0xFULL;
++      if (Ctrl & (1u << 1)) {
++        Ep->Cycle ^= 1u;
++      }
++      Steps++;
++      continue;
++    }
++
++    TrbLen = Status & 0x1FFFFu;
++
++    if (B->Phase == CSM_XHCI_BOT_PHASE_DATA_IN) {
++      CSM_U32  TotalAvail = B->UseScratch ? B->RespLen : B->ActiveByteLen;
++      CSM_U32  Left       = (TotalAvail > B->DataDone) ? (TotalAvail - B->DataDone) : 0u;
++      CSM_U32  Copy       = CSM_MIN (TrbLen, Left);
++      CSM_U32  Rem        = TrbLen - Copy;
++      CSM_U32  Cc         = (Rem > 0u) ? XHCI_CC_SHORT_PKT : XHCI_CC_SUCCESS;
++
++      if (Copy > 0u) {
++        if (B->UseScratch) {
++          Bus->DmaWrite (Bus->Ctx, Param, Copy, B->RespBuf + B->DataDone);
++        } else if (B->BackingBuf &&
++                   B->ActiveByteOff <= B->BackingSize &&
++                   (CSM_U64)B->DataDone + (CSM_U64)Copy <= B->BackingSize - B->ActiveByteOff)
++        {
++          Bus->DmaWrite (Bus->Ctx, Param, Copy, B->BackingBuf + B->ActiveByteOff + B->DataDone);
++        }
++        B->DataDone += Copy;
++      }
++      if (B->DataDone >= TotalAvail) {
++        B->Phase = CSM_XHCI_BOT_PHASE_CSW;
++      }
++      Ep->DeqPtr += 16ULL;
++      if ((Ctrl & (1u << 5)) != 0 || (Rem > 0u && (Ctrl & (1u << 2)) != 0)) {
++        XhciPostEvent (S, Bus, TrbAddr, (Cc << 24) | Rem,
++                       (SlotId << 24) | (3u << 16) | (XHCI_TRB_XFER_EVT << 10));
++      }
++    } else if (B->Phase == CSM_XHCI_BOT_PHASE_CSW) {
++      if (B->CswStatus != 0u && B->DataExpected > 0u && B->DataDone == 0u &&
++          !B->StallSent && TrbLen != 13u)
++      {
++        // Host posted a Data-IN TRB for a failed SCSI command: stall with 0 bytes transferred
++        B->StallSent = CSM_TRUE;
++        Ep->DeqPtr  += 16ULL;
++        XhciPostEvent (S, Bus, TrbAddr, (XHCI_CC_STALL << 24) | TrbLen,
++                       (SlotId << 24) | (3u << 16) | (XHCI_TRB_XFER_EVT << 10));
++      } else {
++        CSM_U8   Csw[13];
++        CSM_U32  Residue = (B->DataExpected > B->DataDone) ? (B->DataExpected - B->DataDone) : 0u;
++        CSM_U32  Copy    = CSM_MIN (TrbLen, 13u);
++        CSM_U32  Rem     = TrbLen - Copy;
++        CSM_U32  Cc      = (Rem > 0u) ? XHCI_CC_SHORT_PKT : XHCI_CC_SUCCESS;
++
++        CsmWriteLe32 (Csw + 0, 0x53425355u);  // "USBS"
++        CsmWriteLe32 (Csw + 4, B->CbwTag);
++        CsmWriteLe32 (Csw + 8, Residue);
++        Csw[12] = B->CswStatus;
++        if (Copy > 0u) {
++          Bus->DmaWrite (Bus->Ctx, Param, Copy, Csw);
++        }
++        B->Phase     = CSM_XHCI_BOT_PHASE_IDLE;
++        B->StallSent = CSM_FALSE;
++        Ep->DeqPtr  += 16ULL;
++        if ((Ctrl & (1u << 5)) != 0 || (Rem > 0u && (Ctrl & (1u << 2)) != 0)) {
++          XhciPostEvent (S, Bus, TrbAddr, (Cc << 24) | Rem,
++                         (SlotId << 24) | (3u << 16) | (XHCI_TRB_XFER_EVT << 10));
++        }
++      }
++    } else {
++      break;  // Wait for CBW / DATA_OUT to finish before completing Bulk IN TRB
++    }
++    Steps++;
++  }
++}
++
++static void
++XhciProcessBotOutRing (
++  CSM_XHCI_STATE        *S,
++  const CSM_AU_BUS_OPS  *Bus,
++  CSM_U32               SlotId
++  )
++{
++  CSM_XHCI_SLOT       *Slot;
++  CSM_XHCI_EP         *Ep;
++  CSM_XHCI_BOT_STATE  *B = &S->Bot;
++  CSM_U32             Steps = 0;
++
++  if (SlotId == 0u || SlotId > CSM_XHCI_MAX_SLOTS || !Bus || !Bus->DmaRead) {
++    return;
++  }
++  Slot = &S->Slots[SlotId];
++  Ep   = &Slot->Ep[4];  // DCI 4 = EP2 OUT (Bulk OUT)
++  if (!Slot->Enabled || !Ep->Enabled || Ep->DeqPtr == 0) {
++    return;
++  }
++  if (Slot->RootPort < 1u || Slot->RootPort > CSM_XHCI_NUM_PORTS ||
++      S->Ports[Slot->RootPort - 1u].DevKind != XHCI_DEV_MSC_BOT)
++  {
++    return;
++  }
++
++  while (Steps < 64u) {
++    CSM_U8   Trb[16];
++    CSM_U64  TrbAddr = Ep->DeqPtr;
++    CSM_U64  Param;
++    CSM_U32  Status;
++    CSM_U32  Ctrl;
++    CSM_U32  Type;
++    CSM_U32  TrbLen;
++
++    if (!Bus->DmaRead (Bus->Ctx, TrbAddr, 16u, Trb)) {
++      break;
++    }
++    Param  = CsmReadLe64 (Trb + 0);
++    Status = CsmReadLe32 (Trb + 8);
++    Ctrl   = CsmReadLe32 (Trb + 12);
++
++    if ((Ctrl & 1u) != (CSM_U32)(Ep->Cycle & 1u)) {
++      break;
++    }
++
++    Type = (Ctrl >> 10) & 0x3Fu;
++    if (Type == XHCI_TRB_LINK) {
++      Ep->DeqPtr = Param & ~0xFULL;
++      if (Ctrl & (1u << 1)) {
++        Ep->Cycle ^= 1u;
++      }
++      Steps++;
++      continue;
++    }
++
++    TrbLen = Status & 0x1FFFFu;
++
++    if (B->Phase == CSM_XHCI_BOT_PHASE_IDLE) {
++      CSM_U8   Cbw[31];
++      CSM_U32  ReadLen = CSM_MIN (TrbLen, 31u);
++      CsmZeroMem (Cbw, sizeof (Cbw));
++      if (ReadLen > 0u) {
++        Bus->DmaRead (Bus->Ctx, Param, ReadLen, Cbw);
++      }
++      XhciBotHandleCbw (S, Cbw, TrbLen);
++      Ep->DeqPtr += 16ULL;
++      if (Ctrl & (1u << 5)) {
++        XhciPostEvent (S, Bus, TrbAddr, (XHCI_CC_SUCCESS << 24),
++                       (SlotId << 24) | (4u << 16) | (XHCI_TRB_XFER_EVT << 10));
++      }
++    } else if (B->Phase == CSM_XHCI_BOT_PHASE_DATA_OUT) {
++      CSM_U32  Left = (B->ActiveByteLen > B->DataDone) ? (B->ActiveByteLen - B->DataDone) : 0u;
++      CSM_U32  Copy = CSM_MIN (TrbLen, Left);
++      CSM_U32  Rem  = TrbLen - Copy;
++
++      if (Copy > 0u && B->BackingBuf && !B->ReadOnly &&
++          B->ActiveByteOff <= B->BackingSize &&
++          (CSM_U64)B->DataDone + (CSM_U64)Copy <= B->BackingSize - B->ActiveByteOff)
++      {
++        Bus->DmaRead (Bus->Ctx, Param, Copy, B->BackingBuf + B->ActiveByteOff + B->DataDone);
++        B->DataDone += Copy;
+       }
++      if (B->DataDone >= B->ActiveByteLen) {
++        B->Phase = CSM_XHCI_BOT_PHASE_CSW;
++      }
++      Ep->DeqPtr += 16ULL;
++      if (Ctrl & (1u << 5)) {
++        XhciPostEvent (S, Bus, TrbAddr, (XHCI_CC_SUCCESS << 24) | Rem,
++                       (SlotId << 24) | (4u << 16) | (XHCI_TRB_XFER_EVT << 10));
++      }
++    } else {
++      B->CswStatus = 2u;  // Unexpected OUT during IN/CSW -> Phase Error
++      B->Phase     = CSM_XHCI_BOT_PHASE_CSW;
++      Ep->DeqPtr  += 16ULL;
++      if (Ctrl & (1u << 5)) {
++        XhciPostEvent (S, Bus, TrbAddr, (XHCI_CC_STALL << 24) | TrbLen,
++                       (SlotId << 24) | (4u << 16) | (XHCI_TRB_XFER_EVT << 10));
++      }
+     }
+     Steps++;
+   }
++
++  // Kick any pre-queued Bulk IN TRBs for Data-IN or CSW
++  if (Slot->Ep[3].Enabled &&
++      (B->Phase == CSM_XHCI_BOT_PHASE_DATA_IN || B->Phase == CSM_XHCI_BOT_PHASE_CSW))
++  {
++    XhciProcessBotInRing (S, Bus, SlotId);
++  }
+ }
+ 
+ static void
+@@ -1837,6 +2430,10 @@
+     return;
+   }
+   DevKind = S->Ports[Slot->RootPort - 1u].DevKind;
++  if (DevKind == XHCI_DEV_MSC_BOT) {
++    XhciProcessBotInRing (S, Bus, SlotId);
++    return;
++  }
+ 
+   while (Steps < 16u) {
+     CSM_U8        Trb[16];
+@@ -2172,14 +2769,26 @@
+   const CSM_AU_BUS_OPS  *Bus
+   )
+ {
+-  CSM_U8  SavedIrq;
++  CSM_U8    SavedIrq;
++  CSM_BOOL  SavedIntxDis;
++  CSM_U8    *SavedBotBuf;
++  CSM_U64   SavedBotSize;
++  CSM_BOOL  SavedBotAttached;
++  CSM_BOOL  SavedBotRo;
+ 
+   if (!S) {
+     return;
+   }
+-  SavedIrq = S->Irq;
++  SavedIrq         = S->Irq;
++  SavedIntxDis     = S->IntxDisabled;
++  SavedBotBuf      = S->Bot.BackingBuf;
++  SavedBotSize     = S->Bot.BackingSize;
++  SavedBotAttached = S->Bot.Attached;
++  SavedBotRo       = S->Bot.ReadOnly;
++
+   CsmZeroMem (S, sizeof (*S));
+   S->Irq          = SavedIrq;
++  S->IntxDisabled = SavedIntxDis;
+   S->UsbSts       = XHCI_STS_HCH;  // Halted after reset, CNR=0 (ready)
+   S->EvtRingCycle = 1u;
+   S->CmdRingCycle = 1u;
+@@ -2194,9 +2803,22 @@
+   S->Ports[1].PortSc  = XHCI_PORTSC_CCS | XHCI_PORTSC_PP | XHCI_PORTSC_SPD_FS |
+                         (7u << 5) | XHCI_PORTSC_CSC;
+ 
+-  // Ports 3 & 4 (USB 3.0): Empty, powered, RxDetect (PLS=5)
+-  S->Ports[2].DevKind = XHCI_DEV_NONE;
+-  S->Ports[2].PortSc  = XHCI_PORTSC_PP | (5u << 5);
++  // Port 3 (USB 3.0): Preserve attached Virtual USB BOT Mass Storage drive across controller reset
++  if (SavedBotAttached && SavedBotBuf && SavedBotSize >= CSM_XHCI_BOT_SECTOR_SIZE) {
++    S->Bot.BackingBuf  = SavedBotBuf;
++    S->Bot.BackingSize = SavedBotSize;
++    S->Bot.SectorCount = SavedBotSize / CSM_XHCI_BOT_SECTOR_SIZE;
++    S->Bot.Attached    = CSM_TRUE;
++    S->Bot.ReadOnly    = SavedBotRo;
++    S->Ports[2].DevKind = XHCI_DEV_MSC_BOT;
++    S->Ports[2].PortSc  = XHCI_PORTSC_CCS | XHCI_PORTSC_PED | XHCI_PORTSC_PP |
++                          XHCI_PORTSC_SPD_SS | XHCI_PORTSC_CSC;
++  } else {
++    S->Ports[2].DevKind = XHCI_DEV_NONE;
++    S->Ports[2].PortSc  = XHCI_PORTSC_PP | (5u << 5);
++  }
++
++  // Port 4 (USB 3.0): Empty, powered, RxDetect (PLS=5)
+   S->Ports[3].DevKind = XHCI_DEV_NONE;
+   S->Ports[3].PortSc  = XHCI_PORTSC_PP | (5u << 5);
+ 
+@@ -2410,10 +3032,18 @@
+       } else {
+         P->PortSc &= ~XHCI_PORTSC_PP;
+       }
+-      // Port Reset (PR): completes immediately for attached virtual USB HID devices!
+-      if ((Val & XHCI_PORTSC_PR) != 0 && P->DevKind != XHCI_DEV_NONE) {
++      // Port Reset (PR) or USB 3.0 Warm Port Reset (WPR): completes immediately for attached devices
++      if (((Val & XHCI_PORTSC_PR) != 0 || (Val & XHCI_PORTSC_WPR) != 0) &&
++          P->DevKind != XHCI_DEV_NONE)
++      {
+         P->PortSc &= ~(XHCI_PORTSC_PR | XHCI_PORTSC_PLS_MASK);
+         P->PortSc |= XHCI_PORTSC_PED | XHCI_PORTSC_PRC;  // Enabled, PLS=U0(0), Reset Change
++        if (Val & XHCI_PORTSC_WPR) {
++          P->PortSc |= XHCI_PORTSC_WRC;
++        }
++        if (P->DevKind == XHCI_DEV_MSC_BOT) {
++          XhciBotResetTransport (&S->Bot);
++        }
+         S->UsbSts |= XHCI_STS_PCD;
+         if ((S->UsbCmd & XHCI_CMD_RS) != 0) {
+           XhciPostEvent (S, Bus, ((CSM_U64)(PIdx + 1u) << 24),
+@@ -2473,6 +3103,8 @@
+         XhciProcessEp0Ring (S, Bus, DbIdx);
+       } else if (Target == 3u) {
+         XhciProcessEp1InRing (S, Bus, DbIdx);
++      } else if (Target == 4u) {
++        XhciProcessBotOutRing (S, Bus, DbIdx);
+       }
+     }
+   }
+@@ -2491,6 +3123,24 @@
+     return;
+   }
+   if (Size == 8u && (Off & 7u) == 0) {
++    // Atomic 64-bit writes for ERSTBA and CRCR avoid torn upper-32-bit reloads
++    if (Off == XHCI_RTSOFF + 0x30u) {
++      S->ErstBa = Val & ~0x3FULL;
++      XhciReloadErst (S, Bus);
++      return;
++    }
++    if (Off == XHCI_CAPLENGTH + 0x18u) {
++      if (Val & 0x06ULL) {
++        S->CmdRingRunning = CSM_FALSE;
++        XhciPostEvent (S, Bus, S->CmdRingPtr, (XHCI_CC_CMD_STOPPED << 24),
++                       (XHCI_TRB_CMD_COMP << 10));
++      } else {
++        S->Crcr         = Val;
++        S->CmdRingPtr   = Val & ~0x3FULL;
++        S->CmdRingCycle = (CSM_U8)(Val & 1ULL);
++      }
++      return;
++    }
+     XhciWriteReg32 (S, Bus, Off, (CSM_U32)(Val & 0xFFFFFFFFULL));
+     XhciWriteReg32 (S, Bus, Off + 4u, (CSM_U32)(Val >> 32));
+     return;
+@@ -2616,6 +3266,96 @@
+   }
+ }
+ 
++void
++CsmXhciSetIrqLine (
++  CSM_XHCI_STATE        *S,
++  const CSM_AU_BUS_OPS  *Bus,
++  CSM_U8                NewIrq
++  )
++{
++  if (!S || NewIrq == 0u || NewIrq >= 24u || NewIrq == S->Irq) {
++    return;
++  }
++  if (S->IrqAsserted && Bus && Bus->SetIrq) {
++    Bus->SetIrq (Bus->Ctx, S->Irq, CSM_FALSE);
++    S->IrqAsserted = CSM_FALSE;
++  }
++  S->Irq = NewIrq;
++  XhciUpdateIrq (S, Bus);
++}
++
++void
++CsmXhciSetIntxDisable (
++  CSM_XHCI_STATE        *S,
++  const CSM_AU_BUS_OPS  *Bus,
++  CSM_BOOL              Disabled
++  )
++{
++  if (!S) {
++    return;
++  }
++  S->IntxDisabled = Disabled;
++  XhciUpdateIrq (S, Bus);
++}
++
++CSM_BOOL
++CsmXhciAttachMassStorage (
++  CSM_XHCI_STATE        *S,
++  const CSM_AU_BUS_OPS  *Bus,
++  CSM_U8                *BackingBuf,
++  CSM_U64               SizeBytes,
++  CSM_BOOL              ReadOnly
++  )
++{
++  CSM_U64  AlignedSize;
++
++  if (!S || !BackingBuf || SizeBytes < CSM_XHCI_BOT_SECTOR_SIZE ||
++      SizeBytes > CSM_XHCI_BOT_MAX_BYTES)
++  {
++    return CSM_FALSE;
++  }
++
++  AlignedSize = SizeBytes & ~((CSM_U64)CSM_XHCI_BOT_SECTOR_SIZE - 1ULL);
++  if (AlignedSize < CSM_XHCI_BOT_SECTOR_SIZE) {
++    return CSM_FALSE;
++  }
++
++  CsmZeroMem (&S->Bot, sizeof (S->Bot));
++  S->Bot.BackingBuf  = BackingBuf;
++  S->Bot.BackingSize = AlignedSize;
++  S->Bot.SectorCount = AlignedSize / (CSM_U64)CSM_XHCI_BOT_SECTOR_SIZE;
++  S->Bot.Attached    = CSM_TRUE;
++  S->Bot.ReadOnly    = ReadOnly;
++
++  // Port 3 (index 2): SuperSpeed USB 3.0 Mass Storage BOT ready in U0
++  S->Ports[2].DevKind = XHCI_DEV_MSC_BOT;
++  S->Ports[2].PortSc  = XHCI_PORTSC_CCS | XHCI_PORTSC_PED | XHCI_PORTSC_PP |
++                        XHCI_PORTSC_SPD_SS | XHCI_PORTSC_CSC;
++  S->UsbSts |= XHCI_STS_PCD;
++  if (Bus && (S->UsbCmd & XHCI_CMD_RS) != 0) {
++    XhciPostEvent (S, Bus, (3ULL << 24), (XHCI_CC_SUCCESS << 24), (XHCI_TRB_PORT_CHG << 10));
++  }
++  return CSM_TRUE;
++}
++
++void
++CsmXhciDetachMassStorage (
++  CSM_XHCI_STATE        *S,
++  const CSM_AU_BUS_OPS  *Bus
++  )
++{
++  if (!S) {
++    return;
++  }
++  CsmZeroMem (&S->Bot, sizeof (S->Bot));
++  S->Ports[2].DevKind = XHCI_DEV_NONE;
++  S->Ports[2].PortSc  = XHCI_PORTSC_PP | (5u << 5) | XHCI_PORTSC_CSC;
++  S->UsbSts |= XHCI_STS_PCD;
++  if (Bus && (S->UsbCmd & XHCI_CMD_RS) != 0) {
++    XhciPostEvent (S, Bus, (3ULL << 24), (XHCI_CC_SUCCESS << 24), (XHCI_TRB_PORT_CHG << 10));
++  }
++}
++
+ // ===========================================================================
+ // 4. Intel PIIX3 UHCI USB 1.1 Host Controller (PCI 00:01.2, 8086:7020)
+ // ===========================================================================
+@@ -2626,7 +3366,9 @@
+   const CSM_AU_BUS_OPS  *Bus
+   )
+ {
+-  CSM_BOOL  Want = ((S->UsbSts & 0x001Fu) != 0) && ((S->UsbIntr & 0x000Fu) != 0);
++  CSM_BOOL  Want = (!S->IntxDisabled) &&
++                   ((S->UsbSts & 0x001Fu) != 0) &&
++                   ((S->UsbIntr & 0x000Fu) != 0);
+ 
+   if (Bus && Bus->SetIrq) {
+     if (Want != S->IrqAsserted || Want) {
+@@ -2635,7 +3377,273 @@
+     }
+   } else {
+     S->IrqAsserted = Want;
++  }
++}
++
++static void
++UhciPrepareControl (
++  CSM_UHCI_STATE  *S,
++  const CSM_U8    Setup[8]
++  )
++{
++  CSM_U8   BmReqType = Setup[0];
++  CSM_U8   BReq      = Setup[1];
++  CSM_U16  WVal      = CsmReadLe16 (Setup + 2);
++  CSM_U16  WLen      = CsmReadLe16 (Setup + 6);
++
++  S->CtrlLen = 0u;
++  S->CtrlPos = 0u;
++
++  if ((BmReqType & 0x60u) == 0x00u) {
++    switch (BReq) {
++      case 0x00u:  // GET_STATUS
++        S->CtrlBuf[0] = 0u; S->CtrlBuf[1] = 0u; S->CtrlLen = 2u;
++        break;
++      case 0x05u:  // SET_ADDRESS (takes effect after Status IN ZLP)
++        S->PendingAddr = (CSM_U8)(WVal & 0x7Fu);
++        break;
++      case 0x06u:  // GET_DESCRIPTOR
++      {
++        CSM_U8  DescType = (CSM_U8)((WVal >> 8) & 0xFFu);
++        CSM_U8  DescIdx  = (CSM_U8)(WVal & 0xFFu);
++        if (DescType == 0x01u) {
++          CsmCopyMem (S->CtrlBuf, sHidTabletDevDesc, 18u);
++          S->CtrlBuf[2] = 0x10u; S->CtrlBuf[3] = 0x01u;  // bcdUSB = 1.10
++          S->CtrlLen = 18u;
++        } else if (DescType == 0x02u) {
++          CsmCopyMem (S->CtrlBuf, sHidTabletCfgDesc, 34u);
++          S->CtrlLen = 34u;
++        } else if (DescType == 0x03u) {
++          if (DescIdx == 0u) {
++            S->CtrlBuf[0] = 4u; S->CtrlBuf[1] = 3u; S->CtrlBuf[2] = 0x09u; S->CtrlBuf[3] = 0x04u;
++            S->CtrlLen = 4u;
++          } else if (DescIdx == 1u) {
++            S->CtrlLen = XhciBuildStringDesc ("Aurora Silicon", S->CtrlBuf, sizeof (S->CtrlBuf));
++          } else if (DescIdx == 2u) {
++            S->CtrlLen = XhciBuildStringDesc ("Aurora UHCI HID Tablet", S->CtrlBuf, sizeof (S->CtrlBuf));
++          } else {
++            S->CtrlLen = XhciBuildStringDesc ("UHCI0001", S->CtrlBuf, sizeof (S->CtrlBuf));
++          }
++        } else if (DescType == 0x21u) {
++          CsmCopyMem (S->CtrlBuf, sHidTabletCfgDesc + 18, 9u);
++          S->CtrlLen = 9u;
++        } else if (DescType == 0x22u) {
++          CsmCopyMem (S->CtrlBuf, sHidTabletReportDesc, sizeof (sHidTabletReportDesc));
++          S->CtrlLen = (CSM_U32)sizeof (sHidTabletReportDesc);
++        }
++        break;
++      }
++      case 0x08u:  // GET_CONFIGURATION
++        S->CtrlBuf[0] = S->DevConfig;
++        S->CtrlLen    = 1u;
++        break;
++      case 0x09u:  // SET_CONFIGURATION
++        S->DevConfig = (CSM_U8)(WVal & 0xFFu);
++        break;
++      default:
++        break;
++    }
++  } else if ((BmReqType & 0x60u) == 0x20u) {
++    switch (BReq) {
++      case 0x01u:  // GET_REPORT
++        CsmCopyMem (S->CtrlBuf, S->TabletReport, 6u);
++        S->CtrlLen = 6u;
++        break;
++      case 0x02u: S->CtrlBuf[0] = S->HidIdle; S->CtrlLen = 1u; break;
++      case 0x03u: S->CtrlBuf[0] = S->HidProtocol; S->CtrlLen = 1u; break;
++      case 0x0Au: S->HidIdle = (CSM_U8)((WVal >> 8) & 0xFFu); break;
++      case 0x0Bu: S->HidProtocol = (CSM_U8)(WVal & 0xFFu); break;
++      default: break;
++    }
++  }
++  if (S->CtrlLen > WLen) {
++    S->CtrlLen = WLen;
++  }
++}
++
++static CSM_BOOL
++UhciExecTd (
++  CSM_UHCI_STATE        *S,
++  const CSM_AU_BUS_OPS  *Bus,
++  CSM_U32               TdAddr,
++  CSM_U32               *NextLinkOut,
++  CSM_BOOL              *CompletedOut
++  )
++{
++  CSM_U8   TdBytes[16];
++  CSM_U32  Link;
++  CSM_U32  CtrlSts;
++  CSM_U32  Token;
++  CSM_U32  BufPtr;
++  CSM_U8   Pid;
++  CSM_U8   DevAddr;
++  CSM_U8   EndPt;
++  CSM_U32  MaxField;
++  CSM_U32  MaxBytes;
++  CSM_U32  ActLen = 0x7FFu;
++  CSM_U32  NewSts;
++  CSM_BOOL Completed = CSM_TRUE;
++
++  *CompletedOut = CSM_FALSE;
++  if (!Bus->DmaRead (Bus->Ctx, TdAddr, 16u, TdBytes)) {
++    *NextLinkOut = 1u;
++    return CSM_FALSE;
++  }
++
++  Link     = CsmReadLe32 (TdBytes + 0);
++  CtrlSts  = CsmReadLe32 (TdBytes + 4);
++  Token    = CsmReadLe32 (TdBytes + 8);
++  BufPtr   = CsmReadLe32 (TdBytes + 12);
++  *NextLinkOut = Link;
++
++  if ((CtrlSts & (1u << 23)) == 0u) {
++    return CSM_TRUE;  // Inactive TD: advance horizontally/vertically
++  }
++
++  Pid      = (CSM_U8)(Token & 0xFFu);
++  DevAddr  = (CSM_U8)((Token >> 8) & 0x7Fu);
++  EndPt    = (CSM_U8)((Token >> 15) & 0x0Fu);
++  MaxField = (Token >> 21) & 0x7FFu;
++  MaxBytes = (MaxField == 0x7FFu) ? 0u : (MaxField + 1u);
++  NewSts   = CtrlSts & ~0x00FF07FFu;  // Clear Status[23:16] & ActLen[10:0]
++
++  if (S->Port1Attached && (S->PortSc[0] & 0x0004u) != 0u && DevAddr == S->DevAddr) {
++    if (Pid == 0x2Du && EndPt == 0u) {  // SETUP
++      CSM_U8  Setup[8];
++      CsmZeroMem (Setup, sizeof (Setup));
++      if (MaxBytes >= 8u && Bus->DmaRead (Bus->Ctx, BufPtr, 8u, Setup)) {
++        UhciPrepareControl (S, Setup);
++        ActLen = 7u;
++      } else {
++        NewSts |= (1u << 22);  // STALLED
++      }
++    } else if (Pid == 0x69u) {  // IN
++      if (EndPt == 0u) {
++        CSM_U32  Avail = (S->CtrlLen > S->CtrlPos) ? (S->CtrlLen - S->CtrlPos) : 0u;
++        CSM_U32  Copy  = CSM_MIN (MaxBytes, Avail);
++        if (Copy > 0u) {
++          Bus->DmaWrite (Bus->Ctx, BufPtr, Copy, S->CtrlBuf + S->CtrlPos);
++          S->CtrlPos += Copy;
++          ActLen      = Copy - 1u;
++        } else {
++          ActLen = 0x7FFu;  // ZLP (Status stage)
++          if (S->PendingAddr != 0xFFu) {
++            S->DevAddr     = S->PendingAddr;
++            S->PendingAddr = 0xFFu;
++          }
++        }
++      } else if (EndPt == 1u) {
++        if (S->TabletPending) {
++          CSM_U32  Copy = CSM_MIN (MaxBytes, 6u);
++          if (Copy > 0u) {
++            Bus->DmaWrite (Bus->Ctx, BufPtr, Copy, S->TabletReport);
++            ActLen = Copy - 1u;
++          }
++          S->TabletPending = CSM_FALSE;
++        } else {
++          // No pending HID report: NAK and keep Active for next frame
++          NewSts   |= (1u << 23) | (1u << 19);
++          Completed = CSM_FALSE;
++        }
++      } else {
++        NewSts |= (1u << 22);  // STALLED
++      }
++    } else if (Pid == 0xE1u) {  // OUT
++      ActLen = (MaxBytes == 0u) ? 0x7FFu : (MaxBytes - 1u);
++    } else {
++      NewSts |= (1u << 18);  // CRC/TimeOut
++    }
++  } else {
++    // Unattached address or disabled port: CRC/TimeOut + USBERRINT
++    NewSts    |= (1u << 18);
++    S->UsbSts |= 0x0002u;
++  }
++
++  NewSts |= (ActLen & 0x7FFu);
++  {
++    CSM_U8  StsBuf[4];
++    CsmWriteLe32 (StsBuf, NewSts);
++    Bus->DmaWrite (Bus->Ctx, (CSM_U64)TdAddr + 4ULL, 4u, StsBuf);
++  }
++
++  if (Completed) {
++    S->TdsCompleted++;
++    if ((CtrlSts & (1u << 24)) != 0u) {  // IOC
++      S->UsbSts |= 0x0001u;              // USBINT
++    }
++  }
++  *CompletedOut = Completed;
++  return CSM_TRUE;
++}
++
++static void
++UhciProcessFrame (
++  CSM_UHCI_STATE        *S,
++  const CSM_AU_BUS_OPS  *Bus
++  )
++{
++  CSM_U8   Ent[4];
++  CSM_U32  Ptr;
++  CSM_U32  Budget = 64u;
++  CSM_U16  OldSts = S->UsbSts;
++
++  if (!Bus || !Bus->DmaRead || !Bus->DmaWrite || S->FrBaseAdd == 0u) {
++    return;
++  }
++  if (!Bus->DmaRead (Bus->Ctx, (CSM_U64)S->FrBaseAdd + (CSM_U64)(S->FrNum & 0x3FFu) * 4ULL, 4u, Ent)) {
++    return;
++  }
++
++  S->FramesWalked++;
++  Ptr = CsmReadLe32 (Ent);
++
++  while ((Ptr & 1u) == 0u && Budget > 0u) {
++    Budget--;
++    if ((Ptr & 2u) != 0u) {
++      // Queue Head (QH)
++      CSM_U32  QhAddr = Ptr & ~0xFu;
++      CSM_U8   QhBytes[8];
++      CSM_U32  HeadLink;
++      CSM_U32  ElemLink;
++
++      if (!Bus->DmaRead (Bus->Ctx, QhAddr, 8u, QhBytes)) {
++        break;
++      }
++      HeadLink = CsmReadLe32 (QhBytes + 0);
++      ElemLink = CsmReadLe32 (QhBytes + 4);
++
++      while ((ElemLink & 1u) == 0u && (ElemLink & 2u) == 0u && Budget > 0u) {
++        CSM_U32   NextElem  = 1u;
++        CSM_BOOL  Completed = CSM_FALSE;
++        Budget--;
++        if (!UhciExecTd (S, Bus, ElemLink & ~0xFu, &NextElem, &Completed)) {
++          break;
++        }
++        if (!Completed) {
++          break;  // NAK: leave QH.ElemLink pointing at this TD
++        }
++        ElemLink = NextElem;
++        {
++          CSM_U8  ElBuf[4];
++          CsmWriteLe32 (ElBuf, ElemLink);
++          Bus->DmaWrite (Bus->Ctx, (CSM_U64)QhAddr + 4ULL, 4u, ElBuf);
++        }
++      }
++      Ptr = HeadLink;
++    } else {
++      // Standalone Transfer Descriptor (TD)
++      CSM_U32   NextPtr   = 1u;
++      CSM_BOOL  Completed = CSM_FALSE;
++      if (!UhciExecTd (S, Bus, Ptr & ~0xFu, &NextPtr, &Completed)) {
++        break;
++      }
++      Ptr = NextPtr;
++    }
+   }
++
++  if (S->UsbSts != OldSts) {
++    UhciUpdateIrq (S, Bus);
++  }
+ }
+ 
+ static void
+@@ -2644,14 +3652,19 @@
+   const CSM_AU_BUS_OPS  *Bus
+   )
+ {
+-  CSM_U8  SavedIrq = S->Irq;
++  CSM_U8    SavedIrq     = S->Irq;
++  CSM_BOOL  SavedIntxDis = S->IntxDisabled;
+ 
+   CsmZeroMem (S, sizeof (*S));
+-  S->Irq       = SavedIrq;
+-  S->UsbSts    = 0x0020u;  // HCH (Halted)
+-  S->SofMod    = 0x40u;
+-  S->PortSc[0] = 0x0080u;  // Bit 7 always 1 per UHCI spec
+-  S->PortSc[1] = 0x0080u;
++  S->Irq           = SavedIrq;
++  S->IntxDisabled  = SavedIntxDis;
++  S->UsbSts        = 0x0020u;  // HCH (Halted)
++  S->SofMod        = 0x40u;
++  S->Port1Attached = CSM_TRUE;
++  S->PendingAddr   = 0xFFu;
++  S->HidProtocol   = 1u;
++  S->PortSc[0]     = 0x0083u;  // Bit 7=1, CCS=1, CSC=1 (USB 1.1 HID Tablet attached)
++  S->PortSc[1]     = 0x0080u;  // Bit 7=1, empty
+   UhciUpdateIrq (S, Bus);
+ }
+ 
+@@ -2721,8 +3734,11 @@
+         return;
+       }
+       if (Val & 0x0004u) {  // GRESET
+-        S->PortSc[0] = 0x0080u;
+-        S->PortSc[1] = 0x0080u;
++        S->DevAddr     = 0u;
++        S->PendingAddr = 0xFFu;
++        S->DevConfig   = 0u;
++        S->PortSc[0]   = S->Port1Attached ? 0x0083u : 0x0080u;
++        S->PortSc[1]   = 0x0080u;
+       }
+       S->UsbCmd = (CSM_U16)(Val & 0x00FDu);
+       if (S->UsbCmd & 0x0001u) {
+@@ -2765,10 +3781,23 @@
+     case 0x10u:  // PORTSC1
+     case 0x12u:  // PORTSC2
+     {
+-      CSM_U32  PIdx = ((Off & 0x1Eu) == 0x12u) ? 1u : 0u;
+-      CSM_U16  Cur  = S->PortSc[PIdx];
++      CSM_U32  PIdx  = ((Off & 0x1Eu) == 0x12u) ? 1u : 0u;
++      CSM_U16  Cur   = S->PortSc[PIdx];
++      CSM_BOOL WasPr = (Cur & 0x0200u) != 0u;
++      CSM_BOOL NowPr = (Val & 0x0200u) != 0u;
++      CSM_BOOL Ccs   = (Cur & 0x0001u) != 0u;
++
+       Cur &= (CSM_U16)(~(Val & 0x000Au));              // W1C bits 1 (CSC) & 3 (PEDC)
+       Cur  = (CSM_U16)((Cur & ~0x1244u) | (Val & 0x1244u) | 0x0080u);
++      if (!Ccs) {
++        Cur &= (CSM_U16)~0x0004u;  // Cannot enable an empty port
++      } else if (WasPr && !NowPr && PIdx == 0u) {
++        // Port Reset completed: reset USB 1.1 device address and enable port
++        S->DevAddr     = 0u;
++        S->PendingAddr = 0xFFu;
++        S->DevConfig   = 0u;
++        Cur           |= 0x000Cu;  // PE | PEDC
++      }
+       S->PortSc[PIdx] = Cur;
+       break;
+     }
+@@ -2785,14 +3814,77 @@
+   CSM_U64               DeltaNs
+   )
+ {
+-  (void)Bus;
++  CSM_U64  TotalNs;
++  CSM_U64  Ms;
++  CSM_U32  Steps;
++
+   if (!S || (S->UsbCmd & 0x0001u) == 0 || DeltaNs == 0) {
+     return;
+   }
+-  {
+-    CSM_U64  TotalNs = S->FrFracNs + DeltaNs;
+-    CSM_U64  Ms      = TotalNs / 1000000ULL;
+-    S->FrNum         = (CSM_U16)((S->FrNum + (CSM_U32)Ms) & 0x07FFu);
+-    S->FrFracNs      = TotalNs % 1000000ULL;
++  TotalNs     = S->FrFracNs + DeltaNs;
++  Ms          = TotalNs / 1000000ULL;
++  S->FrFracNs = TotalNs % 1000000ULL;
++
++  // Walk up to 8 frames per tick so bursty ticks stay bounded
++  Steps = (Ms > 8ULL) ? 8u : (CSM_U32)Ms;
++  for (CSM_U32 i = 0u; i < Steps; i++) {
++    UhciProcessFrame (S, Bus);
++    S->FrNum = (CSM_U16)((S->FrNum + 1u) & 0x07FFu);
+   }
++  if (Ms > (CSM_U64)Steps) {
++    S->FrNum = (CSM_U16)((S->FrNum + (CSM_U32)(Ms - (CSM_U64)Steps)) & 0x07FFu);
++  }
+ }
++
++void
++CsmUhciSetIrqLine (
++  CSM_UHCI_STATE        *S,
++  const CSM_AU_BUS_OPS  *Bus,
++  CSM_U8                NewIrq
++  )
++{
++  if (!S || NewIrq == 0u || NewIrq >= 24u || NewIrq == S->Irq) {
++    return;
++  }
++  if (S->IrqAsserted && Bus && Bus->SetIrq) {
++    Bus->SetIrq (Bus->Ctx, S->Irq, CSM_FALSE);
++    S->IrqAsserted = CSM_FALSE;
++  }
++  S->Irq = NewIrq;
++  UhciUpdateIrq (S, Bus);
++}
++
++void
++CsmUhciSetIntxDisable (
++  CSM_UHCI_STATE        *S,
++  const CSM_AU_BUS_OPS  *Bus,
++  CSM_BOOL              Disabled
++  )
++{
++  if (!S) {
++    return;
++  }
++  S->IntxDisabled = Disabled;
++  UhciUpdateIrq (S, Bus);
++}
++
++void
++CsmUhciFeedTablet (
++  CSM_UHCI_STATE  *S,
++  CSM_U16         AbsX,
++  CSM_U16         AbsY,
++  CSM_U8          Buttons,
++  CSM_S8          Wheel
++  )
++{
++  if (!S) {
++    return;
++  }
++  if (AbsX > 32767u) { AbsX = 32767u; }
++  if (AbsY > 32767u) { AbsY = 32767u; }
++  S->TabletReport[0] = (CSM_U8)(Buttons & 0x07u);
++  CsmWriteLe16 (S->TabletReport + 1, AbsX);
++  CsmWriteLe16 (S->TabletReport + 3, AbsY);
++  S->TabletReport[5] = (CSM_U8)Wheel;
++  S->TabletPending   = CSM_TRUE;
++}
+--- a/AuroraCsmDevices.c
++++ b/AuroraCsmDevices.c
+@@ -2406,6 +2406,25 @@
+     return 0xFFFFFFFFu;
+   }
+ 
++  // Reflect live raw INTx status (PCI Status bit 3) for USB host controllers
++  if (!M->Host.DisableUsb) {
++    if (DevFn == ((CSM_PCI_DEV_XHCI << 3) | CSM_PCI_FN_XHCI)) {
++      CSM_BOOL  Raw = ((M->Xhci.UsbCmd & (1u << 2)) != 0u) && ((M->Xhci.Iman & 0x03u) == 0x03u);
++      if (Raw) {
++        D->Cfg[0x06] |= 0x08u;
++      } else {
++        D->Cfg[0x06] &= (CSM_U8)~0x08u;
++      }
++    } else if (DevFn == ((CSM_PCI_DEV_UHCI << 3) | CSM_PCI_FN_UHCI)) {
++      CSM_BOOL  Raw = ((M->Uhci.UsbSts & 0x001Fu) != 0u) && ((M->Uhci.UsbIntr & 0x000Fu) != 0u);
++      if (Raw) {
++        D->Cfg[0x06] |= 0x08u;
++      } else {
++        D->Cfg[0x06] &= (CSM_U8)~0x08u;
++      }
++    }
++  }
++
+   Val = 0;
+   for (I = 0; I < Size && I < 4u && (CSM_U32)Reg + I < 256u; I++) {
+     Val |= ((CSM_U32)D->Cfg[Reg + I] << (I * 8u));
+@@ -2508,6 +2527,29 @@
+       continue;
+     }
+     D->Cfg[Off] = Byte;
++    if (!M->Host.DisableUsb) {
++      if (DevFn == ((CSM_PCI_DEV_XHCI << 3) | CSM_PCI_FN_XHCI)) {
++        if (Off == 0x05u) {
++          CSM_AU_BUS_OPS  XhciBus;
++          CsmMakeAuBusOps (M, 2u, &XhciBus);
++          CsmXhciSetIntxDisable (&M->Xhci, &XhciBus, (Byte & 0x04u) != 0u);
++        } else if (Off == 0x3Cu && Byte >= 1u && Byte <= 15u) {
++          CSM_AU_BUS_OPS  XhciBus;
++          CsmMakeAuBusOps (M, 2u, &XhciBus);
++          CsmXhciSetIrqLine (&M->Xhci, &XhciBus, Byte);
++        }
++      } else if (DevFn == ((CSM_PCI_DEV_UHCI << 3) | CSM_PCI_FN_UHCI)) {
++        if (Off == 0x05u) {
++          CSM_AU_BUS_OPS  UhciBus;
++          CsmMakeAuBusOps (M, 3u, &UhciBus);
++          CsmUhciSetIntxDisable (&M->Uhci, &UhciBus, (Byte & 0x04u) != 0u);
++        } else if (Off == 0x3Cu && Byte >= 1u && Byte <= 15u) {
++          CSM_AU_BUS_OPS  UhciBus;
++          CsmMakeAuBusOps (M, 3u, &UhciBus);
++          CsmUhciSetIrqLine (&M->Uhci, &UhciBus, Byte);
++        }
++      }
++    }
+ #ifdef AURORA_CSM_ENABLE_PCNET
+     if (Off == 0x3Cu && CsmPcnetIsActive (M) &&
+         DevFn == ((CSM_PCI_DEV_PCNET << 3) | CSM_PCI_FN_PCNET) &&
+@@ -3002,7 +3044,58 @@
+       break;
+   }
+ }
++
++static CSM_U8
++Ps2Set1ToUsbHidUsage (
++  CSM_U8    Sc,
++  CSM_BOOL  IsExt,
++  CSM_U8    *ModBitOut
++  )
++{
++  static const CSM_U8  kBase[0x59] = {
++    0x00, 0x29, 0x1E, 0x1F, 0x20, 0x21, 0x22, 0x23, // 00..07: -, Esc, 1..6
++    0x24, 0x25, 0x26, 0x27, 0x2D, 0x2E, 0x2A, 0x2B, // 08..0F: 7..0, -, =, Bksp, Tab
++    0x14, 0x1A, 0x08, 0x15, 0x17, 0x1C, 0x18, 0x0C, // 10..17: Q..I
++    0x12, 0x13, 0x2F, 0x30, 0x28, 0x00, 0x04, 0x16, // 18..1F: O, P, [, ], Enter, LCtrl, A, S
++    0x07, 0x09, 0x0A, 0x0B, 0x0D, 0x0E, 0x0F, 0x33, // 20..27: D..L, ;
++    0x34, 0x35, 0x00, 0x31, 0x1D, 0x1B, 0x06, 0x19, // 28..2F: ', `, LShift, \, Z..V
++    0x05, 0x11, 0x10, 0x36, 0x37, 0x38, 0x00, 0x55, // 30..37: B, N, M, ,, ., /, RShift, KP*
++    0x00, 0x2C, 0x39, 0x3A, 0x3B, 0x3C, 0x3D, 0x3E, // 38..3F: LAlt, Space, Caps, F1..F5
++    0x3F, 0x40, 0x41, 0x42, 0x43, 0x53, 0x47, 0x5F, // 40..47: F6..F10, Num, Scroll, KP7
++    0x60, 0x61, 0x56, 0x5C, 0x5D, 0x5E, 0x57, 0x59, // 48..4F: KP8..KP1
++    0x5A, 0x5B, 0x62, 0x63, 0x00, 0x00, 0x00, 0x44, // 50..57: KP2..Del, -, -, -, F11
++    0x45                                            // 58: F12
++  };
+ 
++  *ModBitOut = 0u;
++  if (!IsExt) {
++    if (Sc == 0x1Du) { *ModBitOut = 0x01u; return 0u; }  // LCtrl
++    if (Sc == 0x2Au) { *ModBitOut = 0x02u; return 0u; }  // LShift
++    if (Sc == 0x38u) { *ModBitOut = 0x04u; return 0u; }  // LAlt
++    if (Sc == 0x36u) { *ModBitOut = 0x20u; return 0u; }  // RShift
++    return (Sc < sizeof (kBase)) ? kBase[Sc] : 0u;
++  }
++  switch (Sc) {
++    case 0x1Du: *ModBitOut = 0x10u; return 0u;    // RCtrl
++    case 0x38u: *ModBitOut = 0x40u; return 0u;    // RAlt
++    case 0x5Bu: *ModBitOut = 0x08u; return 0u;    // LGUI
++    case 0x5Cu: *ModBitOut = 0x80u; return 0u;    // RGUI
++    case 0x1Cu: return 0x58u;                     // KP Enter
++    case 0x35u: return 0x54u;                     // KP /
++    case 0x47u: return 0x4Au;                     // Home
++    case 0x48u: return 0x52u;                     // Up
++    case 0x49u: return 0x4Bu;                     // PageUp
++    case 0x4Bu: return 0x50u;                     // Left
++    case 0x4Du: return 0x4Fu;                     // Right
++    case 0x4Fu: return 0x4Du;                     // End
++    case 0x50u: return 0x51u;                     // Down
++    case 0x51u: return 0x4Eu;                     // PageDown
++    case 0x52u: return 0x49u;                     // Insert
++    case 0x53u: return 0x4Cu;                     // Delete
++    default:    return 0u;
++  }
++}
++
+ static void
+ Ps2WriteData (
+   CSM_MACHINE  *M,
+@@ -3079,6 +3172,50 @@
+       CSM_U8    Sc     = (CSM_U8)(Ev->Param1 & 0x7Fu);
+       CSM_BOOL  IsExt  = (Ev->Param1 & 0x100) != 0;
+       CSM_U8    Ascii  = (CSM_U8)(Ev->Param2 & 0xFF);
++
++      // If guest configured the xHCI USB HID Boot Keyboard (Port 2, EP1 IN active),
++      // route translated USB HID reports to xHCI without PS/2 double-typing.
++      if (!M->Host.DisableUsb && Sc != 0u) {
++        CSM_BOOL  XhciKbdReady = CSM_FALSE;
++        for (CSM_U32 sid = 1u; sid <= CSM_XHCI_MAX_SLOTS; sid++) {
++          if (M->Xhci.Slots[sid].Enabled && M->Xhci.Slots[sid].RootPort == 2u &&
++              M->Xhci.Slots[sid].Ep[3].Enabled) {
++            XhciKbdReady = CSM_TRUE;
++            break;
++          }
++        }
++        if (XhciKbdReady) {
++          CSM_U8  ModBit = 0u;
++          CSM_U8  Usage  = Ps2Set1ToUsbHidUsage (Sc, IsExt, &ModBit);
++          if (ModBit != 0u) {
++            if (IsDown) {
++              M->UsbKbdMods |= ModBit;
++            } else {
++              M->UsbKbdMods &= (CSM_U8)~ModBit;
++            }
++          } else if (Usage != 0u) {
++            if (IsDown) {
++              CSM_BOOL  Present = CSM_FALSE;
++              for (CSM_U32 k = 0u; k < 6u; k++) {
++                if (M->UsbKbdKeys[k] == Usage) { Present = CSM_TRUE; break; }
++              }
++              if (!Present) {
++                for (CSM_U32 k = 0u; k < 6u; k++) {
++                  if (M->UsbKbdKeys[k] == 0u) { M->UsbKbdKeys[k] = Usage; break; }
++                }
++              }
++            } else {
++              for (CSM_U32 k = 0u; k < 6u; k++) {
++                if (M->UsbKbdKeys[k] == Usage) { M->UsbKbdKeys[k] = 0u; }
++              }
++            }
++          }
++          CSM_AU_BUS_OPS  XhciBus;
++          CsmMakeAuBusOps (M, 2u, &XhciBus);
++          CsmXhciFeedKeyboard (&M->Xhci, &XhciBus, M->UsbKbdMods, M->UsbKbdKeys);
++          return;
++        }
++      }
+ 
+       // Mirror key-down into BIOS/UEFI queue only when PS/2 IRQ1->INT 09h is NOT active
+       // (UEFI boot modes or disabled PS/2), preventing duplicate characters in MS-DOS/Win9x!
+@@ -4677,7 +4814,7 @@
+     D->Cfg[0x43] = 0x80u;
+   }
+ 
+-  // 00:01.2 Intel PIIX3 UHCI USB 1.1 (BAR4 = 0xC041 32B I/O, INTD# -> IRQ 11)
++  // 00:01.2 Intel PIIX3 UHCI USB 1.1 (BAR4 = 0xC041 32B I/O, INTD# -> LNKD / IRQ 10)
+   if (!M->Host.DisableUsb) {
+     D = PciAddDev (M, CSM_PCI_DEV_UHCI, CSM_PCI_FN_UHCI,
+                    CSM_PCI_VEN_INTEL_AU, CSM_PCI_DID_PIIX3_UHCI,
+@@ -4685,7 +4822,7 @@
+     if (D) {
+       CsmWriteLe16 (D->Cfg + 0x04, 0x0005u);  // IO | BusMaster
+       CsmWriteLe32 (D->Cfg + 0x20, (CSM_U32)CSM_PIO_UHCI_BASE | 0x01u);
+-      D->Cfg[0x3C] = CSM_IRQ_UHCI;            // Interrupt Line = IRQ 11
++      D->Cfg[0x3C] = CSM_IRQ_UHCI;            // Interrupt Line = IRQ 10 (disjoint from xHCI IRQ 11)
+       D->Cfg[0x3D] = 4u;                      // Interrupt Pin = INTD#
+       D->Cfg[0x60] = 0x10u;                   // USB 1.0 SBRN
+       CsmWriteLe16 (D->Cfg + 0xC0, 0x2000u);  // USBLEGSUP PIRQD enable
+--- a/AuroraCsmUefiHost.c
++++ b/AuroraCsmUefiHost.c
+@@ -3149,6 +3149,12 @@
+   H->CsmNicEnable = H->CsmPxeEnable = H->CsmAudioEnable = FALSE;
+   H->ExternalUsbBoot = H->CsmUsbEnable = FALSE;
+   AsciiSPrint (IsoName, sizeof (IsoName), "glass7.iso");
++  // Glass7 virtual USB toggle: enables UHCI (Win7) + xHCI + BOT (Win8.1)
++  // while keeping physical ExternalUsbBoot strictly disabled.
++#ifndef G7_ENABLE_USB
++#define G7_ENABLE_USB 1u
++#endif
++  H->CsmUsbEnable = (G7_ENABLE_USB != 0u);
+   if (H->CsmNicEnable) {
+     UefiInitHostSnp (H);
+   }

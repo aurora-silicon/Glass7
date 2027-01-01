@@ -33,8 +33,10 @@
 #include <shellapi.h>
 #ifdef G7SMC_CUSTOM_GXP_INC
 #include "gxp.h"
+#include "gxp_boards.h"
 #else
 #include "../../include/gxp.h"
+#include "../../include/gxp_boards.h"
 #endif
 typedef char g7_assert_ptr_64[(sizeof(void *) == 8u) ? 1 : -1];
 typedef char g7_assert_nid_v2_x64[(FIELD_OFFSET(NOTIFYICONDATAA, guidItem) == 504u) ? 1 : -1];
@@ -42,8 +44,10 @@ typedef char g7_assert_rtl_osver_sz[(sizeof(RTL_OSVERSIONINFOEXW) == 284u) ? 1 :
 #else
 #ifdef G7SMC_CUSTOM_GXP_INC
 #include "gxp.h"
+#include "gxp_boards.h"
 #else
 #include "../../include/gxp.h"
+#include "../../include/gxp_boards.h"
 #endif
 #endif
 
@@ -315,6 +319,11 @@ typedef struct {
 
     int       last_evt;
     DWORD     status_evt_cnt, resume_cnt, suspend_denied_cnt, low_evt_cnt;
+
+    int       board_caps_known;
+    DWORD     board_fan_count;
+    DWORD     board_caps;
+    WORD      req_valid_mask;
 } SmcState;
 
 typedef struct {
@@ -838,13 +847,74 @@ static void UpdateThermalBand(void) {
         }
     }
 
-    if (g_s.tg_state >= TG_HIGH && (g_s.ok_mask & (B_F0 | B_F1)) != 0u) {
+    if (g_s.tg_state >= TG_HIGH &&
+        (!g_s.board_caps_known || g_s.board_fan_count > 0u) &&
+        (g_s.ok_mask & (B_F0 | B_F1)) != 0u) {
         int f0_zero = ((g_s.ok_mask & B_F0) == 0u) || (g_s.fan0_rpm == 0u);
         int f1_zero = ((g_s.ok_mask & B_F1) == 0u) || (g_s.fan1_rpm == 0u);
         g_s.fans_zero_hot = (f0_zero && f1_zero) ? 1 : 0;
     } else {
         g_s.fans_zero_hot = 0;
     }
+}
+
+static WORD ComputeRequiredSmcMask(DWORD fan_count, DWORD board_caps) {
+    WORD mask = (WORD)B_SOC;
+    if ((board_caps & (DWORD)GXP_BOARD_CAP_BATTERY) != 0u) {
+        mask = (WORD)(mask | B_BATT | B_EXT | B_CHG | B_BTMP);
+    }
+    if (fan_count >= 1u) {
+        mask = (WORD)(mask | B_POL | B_F0 | B_F0M);
+    }
+    if (fan_count >= 2u) {
+        mask = (WORD)(mask | B_F1 | B_F1M);
+    }
+    return mask;
+}
+
+static WORD ActiveRequiredMask(void) {
+    return g_s.board_caps_known ? g_s.req_valid_mask : (WORD)SMC_VALID_MASK;
+}
+
+/* Derive required SMC bits from board capabilities without retaining chip/board IDs. */
+static void QueryBoardPolicy(HANDLE h) {
+    GXP_BOARD_CAPS bcaps;
+    GXP_INFO info;
+    DWORD returned = 0u;
+
+    if (g_s.board_caps_known) return;
+
+    ZeroBytes(&bcaps, (DWORD)sizeof(bcaps));
+    if (DeviceIoControl(h, GXP_IOCTL_BOARD_CAPS, NULL, 0u,
+                        &bcaps, (DWORD)sizeof(bcaps), &returned, NULL) &&
+        returned == (DWORD)sizeof(GXP_BOARD_CAPS) &&
+        bcaps.version == GXP_VERSION &&
+        bcaps.size == (ULONG)sizeof(GXP_BOARD_CAPS)) {
+        g_s.board_fan_count = bcaps.fan_count;
+        g_s.board_caps = bcaps.board_caps;
+        g_s.req_valid_mask = ComputeRequiredSmcMask(bcaps.fan_count, bcaps.board_caps);
+        g_s.board_caps_known = 1;
+        ZeroBytes(&bcaps, (DWORD)sizeof(bcaps));
+        return;
+    }
+    ZeroBytes(&bcaps, (DWORD)sizeof(bcaps));
+
+    ZeroBytes(&info, (DWORD)sizeof(info));
+    returned = 0u;
+    if (DeviceIoControl(h, GXP_IOCTL_INFO, NULL, 0u,
+                        &info, (DWORD)sizeof(info), &returned, NULL) &&
+        returned == (DWORD)sizeof(GXP_INFO) &&
+        info.version == GXP_VERSION &&
+        info.size == (ULONG)sizeof(GXP_INFO)) {
+        const GXP_BOARD_DESC *bd = GxpLookupBoard(info.chip, info.board);
+        if (bd != NULL) {
+            g_s.board_fan_count = (DWORD)bd->fan_count;
+            g_s.board_caps = (DWORD)bd->board_caps;
+            g_s.req_valid_mask = ComputeRequiredSmcMask(g_s.board_fan_count, g_s.board_caps);
+            g_s.board_caps_known = 1;
+        }
+    }
+    ZeroBytes(&info, (DWORD)sizeof(info));
 }
 
 static void UpdateBatteryAlert(void) {
@@ -939,6 +1009,8 @@ static void PollSmc(void) {
         UpdateBatteryAlert();
         return;
     }
+
+    QueryBoardPolicy(h);
 
     for (t = 0u; t < SMC_RETRIES; t++) {
         ZeroBytes(raw, SMC_SIZE);
@@ -1212,7 +1284,8 @@ static UINT RunProbe(void) {
         if (any_range) {
             state_tok = "range_error"; res_tok = "RANGE_ERROR"; rc = EXIT_RANGE_ERR;
         } else if (power_live) {
-            if (g_s.ok_mask == SMC_VALID_MASK) {
+            WORD req_mask = ActiveRequiredMask();
+            if ((g_s.ok_mask & req_mask) == req_mask) {
                 state_tok = "live"; res_tok = "PASS";
             } else {
                 state_tok = "partial"; res_tok = "PASS_PARTIAL";
@@ -1280,6 +1353,7 @@ static UINT RunProbe(void) {
     BufStr(&sb, "power.seq_steps="); BufU32(&sb, g_s.seq_steps); BufCrlf(&sb);
     BufStr(&sb, "power.valid_mask="); BufHex16(&sb, g_s.valid_raw); BufCrlf(&sb);
     BufStr(&sb, "power.ok_mask="); BufHex16(&sb, g_s.ok_mask); BufCrlf(&sb);
+    BufStr(&sb, "power.required_mask="); BufHex16(&sb, ActiveRequiredMask()); BufCrlf(&sb);
     BufStr(&sb, "power.bad_mask="); BufHex16(&sb, g_s.bad_mask); BufCrlf(&sb);
     BufKV(&sb, "power.stale", (g_s.status == ST_OK) ? ((any_stale || !power_live) ? "yes" : "no") : "na");
 
@@ -1429,7 +1503,7 @@ static void FormatWatchLine(StrBuf *sb, DWORD poll_idx) {
     if (g_s.bad_mask != 0u)                BufStr(sb, "range_error");
     else if (g_s.stale)                    BufStr(sb, "stale");
     else if (!g_s.seen_advance)            BufStr(sb, "waiting");
-    else if (g_s.ok_mask != SMC_VALID_MASK) BufStr(sb, "partial");
+    else if ((g_s.ok_mask & ActiveRequiredMask()) != ActiveRequiredMask()) BufStr(sb, "partial");
     else                                   BufStr(sb, "live");
 
     BufStr(sb, " seq="); BufU32(sb, g_s.seq);
@@ -1775,7 +1849,7 @@ static void PaintWindow(HWND hwnd) {
     } else if (tg_med) {
         bg = RGB(255, 255, 0); fg = RGB(0, 0, 0);
         BufStr(&sb, g_s.fans_zero_hot ? "HIGH TEMP + 0 RPM FANS" : "HIGH TEMPERATURE");
-    } else if (g_s.ok_mask != SMC_VALID_MASK) {
+    } else if ((g_s.ok_mask & ActiveRequiredMask()) != ActiveRequiredMask()) {
         bg = RGB(255, 255, 0); fg = RGB(0, 0, 0);
         BufStr(&sb, "LIVE (PARTIAL)");
     } else {

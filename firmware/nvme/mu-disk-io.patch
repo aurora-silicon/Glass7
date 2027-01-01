@@ -1,0 +1,102 @@
+--- a/AuroraCsmStorage.c
++++ b/AuroraCsmStorage.c
+@@ -1842,4 +1842,5 @@
+   CSM_U8        *ChunkBuf;
+   CSM_U32       Buffered = 0;
++  CSM_U32       ReadLeft = 0;
+   CSM_U32       Entries;
+
+@@ -1866,5 +1867,5 @@
+     CSM_U32  ToCopy;
+
+-    CsmPhysRead (M, (CSM_U64)PrdtAddr + (CSM_U64)Entries * 8ULL, 8, Prd);
++    if (!CsmPhysRead (M, (CSM_U64)PrdtAddr + (CSM_U64)Entries * 8ULL, 8, Prd)) goto IoError;
+     BufAddr = CsmReadLe32 (Prd + 0);
+     ByteCnt = (CSM_U32)CsmReadLe16 (Prd + 4);
+@@ -1897,5 +1898,5 @@
+         if (Req->IsWrite) {
+           Step = CSM_MIN (Step, 65536u - (CSM_U32)(DiskOff & 65535u));
+-          CsmPhysRead (M, (CSM_U64)BufAddr + Off, Step, ChunkBuf + Buffered);
++          if (!CsmPhysRead (M, (CSM_U64)BufAddr + Off, Step, ChunkBuf + Buffered)) goto IoError;
+           Buffered += Step;
+           if (Buffered == ChunkCapacity || ((DiskOff + Step) & 65535u) == 0 ||
+@@ -1906,7 +1907,17 @@
+           }
+         } else {
+-          if (!StorageReadDiskPadded (M, Req->DriveId, DiskOff, Step, ChunkBuf))
++          // Scatter one contiguous read across fragmented guest buffers.
++          // Rem includes the whole current PRD. Never read past this request.
++          if (!ReadLeft) {
++            ReadLeft = CSM_MIN (Rem - Off, ChunkCapacity);
++            BufPos = 0;
++            if (!StorageReadDiskPadded (M, Req->DriveId, DiskOff, ReadLeft, ChunkBuf))
++              goto IoError;
++          }
++          Step = CSM_MIN (Left, ReadLeft);
++          if (!CsmPhysWrite (M, (CSM_U64)BufAddr + Off, Step, ChunkBuf + BufPos))
+             goto IoError;
+-          CsmPhysWrite (M, (CSM_U64)BufAddr + Off, Step, ChunkBuf);
++          BufPos += Step;
++          ReadLeft -= Step;
+         }
+         DiskOff += Step;
+@@ -1923,5 +1934,5 @@
+   }
+
+-  if (Rem || Buffered) goto IoError;
++  if (Rem || Buffered || ReadLeft) goto IoError;
+   Req->Pending  = CSM_FALSE;
+   C->BmCmd     &= ~0x01u;
+--- a/Glass7Disk.inc
++++ b/Glass7Disk.inc
+@@ -33,5 +33,5 @@
+ }
+
+-STATIC VOID PollLegacyPower (UEFI_CSM_HOST_CTX *H, UINT64 NowNs);
++STATIC VOID PollLegacyPower (UEFI_CSM_HOST_CTX *H, UINT64 NowNs, BOOLEAN AllowWait);
+
+ // Private extension. Only the paired offline monitor advertises BIT30.
+@@ -78,5 +78,9 @@
+       G7Clean[Index] = Block + 1;
+     }
+-    if (Write) {
++    // A matching clean line already reflects durable data, including
++    // earlier partial writes. A full-line cache miss must still commit.
++    if (Write && G7Clean[Index] == Block + 1 && CompareMem (Line + Pos, Bytes, Size) == 0) {
++      // Keep the common power sample and advance the request normally.
++    } else if (Write) {
+       G7Clean[Index] = 0;
+       CopyMem (Line + Pos, Bytes, Size);
+@@ -92,5 +96,5 @@
+     if (H->PowerSessionOpen && !H->PowerReleased &&
+         G7PowerNowNs (H) - H->PowerLastNs >= G7PowerIntervalNs (H)) {
+-      PollLegacyPower (H, UefiNowNs (H));
++      PollLegacyPower (H, UefiNowNs (H), FALSE);
+     }
+     Bytes += Size;
+--- a/AuroraCsmUefiHost.c
++++ b/AuroraCsmUefiHost.c
+@@ -2196,5 +2196,6 @@
+ PollLegacyPower (
+   IN OUT UEFI_CSM_HOST_CTX  *H,
+-  IN     UINT64             NowNs
++  IN     UINT64             NowNs,
++  IN     BOOLEAN            AllowWait
+   )
+ {
+@@ -2218,5 +2219,5 @@
+   // Delay the next slice of guest work while hot. Use a firmware timer that
+   // has already fired successfully on this boot. Never spin in the guest.
+-  if ((H->PowerDelay != 0ULL) && (H->PowerTimer != NULL) && GetInterruptState ()) {
++  if (AllowWait && (H->PowerDelay != 0ULL) && (H->PowerTimer != NULL) && GetInterruptState ()) {
+     if (!H->PowerTimerReady && !EFI_ERROR (gBS->CheckEvent (H->PowerTimer))) {
+       H->PowerTimerReady = TRUE;
+@@ -2399,5 +2400,7 @@
+   UINT64             NowNs = UefiNowNs (H);
+
+-  PollLegacyPower (H, NowNs);
++  // Only the regular input poll may sleep. A disk request can hold
++  // the device lock while a peer waits for the BSP to finish I/O.
++  PollLegacyPower (H, NowNs, TRUE);
+   if ((G7Stop || H->PowerReleased) && MaxEvents) {
+     Events[0].Kind = CSM_INPUT_EXIT_REQUEST;

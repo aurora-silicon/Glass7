@@ -4,21 +4,42 @@
  *
  * The firmware and UAT walker can retain pointers after errors. Use one
  * non-recycling reserved pool, run at most once per firmware session, and
- * always power the GPU cleanly off before x86/x86_64 guest execution.
+ * power the GPU off before guest execution in modes 1-3. Only the
+ * RAM-only desktop profile retains it until the presenter stops.
  *
  * Build modes (G7_AGX_MODE):
  *   1 = boot-only (RTKit boot + power-off, no GPU submission)
  *   2 = render    (2-pass 128x128 TA+FS triangle submission + 32,768-px readback)
  *   3 = depth     (3-pass 128x128 Z32F ZLS occlusion + 49,152 color + Z readback)
+ *   4 = desktop   (private compute surfaces, BSP-owned until teardown)
+ *   5 = paired RAM-only Windows draws on the BSP, CPU scanout
+ *   6 = combined  (paired RAM-only desktop compute + native triangle on one
+ *                  shared single-context G15C job with isolated 42/42 UAT VMs)
  */
 #include "g7_agx_platform.h"
+#include "g7_agx_socs.h"
 #include <string.h>
 
 #ifndef G7_AGX_MODE
-#error "G7_AGX_MODE must be defined (1=boot-only, 2=render, 3=depth)"
+#error "G7_AGX_MODE must be defined (1=boot-only, 2=render, 3=depth, 4=desktop, 5=triangle, 6=combined)"
 #endif
 
-#if G7_AGX_MODE == 2 || G7_AGX_MODE == 3
+#if G7_AGX_MODE == 6
+#include "g7_agx_shared_job.h"
+#endif
+
+#if G7_AGX_MODE == 4 || G7_AGX_MODE == 6
+#include "g7_present.h"
+#include "g7_present_submit.h"
+#ifdef G7_ACCEL2D
+#include "g7_2d_submit.h"
+#endif
+#ifdef G7_ZEROCOPY_SCANOUT
+#include "g7_zerocopy_present.h"
+#endif
+#endif
+
+#if G7_AGX_MODE == 2 || G7_AGX_MODE == 3 || G7_AGX_MODE == 5 || G7_AGX_MODE == 6
 #include "g7_render_submit.h"
 #include "g7_render_bundle.h"
 #endif
@@ -34,8 +55,31 @@ extern int g7_agx_overlap(void *, uint64_t, uint64_t);
 extern uint64_t g7_agx_reserve(uint64_t, uint64_t);
 
 #define PAGE_BYTES   UINT64_C(0x4000)
-#define RETAIN_BYTES (UINT64_C(1600) << 20)
+#if G7_AGX_MODE == 4 || G7_AGX_MODE == 6
+#define READBACK_BYTES G7P_READBACK_BYTES
+static int readback_allocated;
+#ifdef G7_ACCEL2D
+#define ACCEL2D_POOL_BYTES    G7_2D_POOL_SIZE
+#define ACCEL2D_SCRATCH_BYTES G7_2D_SCRATCH_SIZE
+#define ACCEL2D_CACHED_BYTES  (ACCEL2D_POOL_BYTES + ACCEL2D_SCRATCH_BYTES)
+static int accel2d_pool_allocated;
+static int accel2d_scratch_allocated;
+#else
+#define ACCEL2D_POOL_BYTES    UINT64_C(0)
+#define ACCEL2D_SCRATCH_BYTES UINT64_C(0)
+#define ACCEL2D_CACHED_BYTES  UINT64_C(0)
+#endif
+#else
+#define READBACK_BYTES        UINT64_C(0)
+#define ACCEL2D_POOL_BYTES    UINT64_C(0)
+#define ACCEL2D_SCRATCH_BYTES UINT64_C(0)
+#define ACCEL2D_CACHED_BYTES  UINT64_C(0)
+#endif
+#define RETAIN_BYTES ((UINT64_C(1600) << 20) - READBACK_BYTES)
 #define HOST_BYTES   (UINT64_C(32) << 20)
+#define CACHED_BYTES (READBACK_BYTES + ACCEL2D_CACHED_BYTES + HOST_BYTES)
+_Static_assert(RETAIN_BYTES + CACHED_BYTES <= (UINT64_C(1720) << 20),
+               "total AGX reservation must stay <= 1720 MiB (<= 2048 MiB limit)");
 
 #define PTR(pa) ((uint8_t *)(uintptr_t)(pa))
 
@@ -45,7 +89,11 @@ static struct agxw_g17_boot_ops bops;
 #if G7_AGX_MODE >= 2
 static struct agxw_g17_job_ops jops;
 #endif
+#if G7_AGX_MODE == 6
+static struct g7_agx_shared_job g_shared_job;
+#endif
 static struct g7_agx_j516c_resources res;
+static const struct g7_agx_soc_desc *g_soc;
 static struct {
     uint64_t base, used, cached_used, tables[1024], graph_pa[2048];
     unsigned ntables, npa;
@@ -87,6 +135,11 @@ static void delay(void *ctx, uint32_t us)
 
 static void clean(void *ctx, const void *p, size_t n)
 {
+    /* Coherent UAT SoCs (e.g., G17G/G18G) only need a memory barrier. */
+    if (g_soc != NULL && !g_soc->needs_uat_clean) {
+        barrier(ctx);
+        return;
+    }
     /* g7_agx_reserve verifies the entire DMA interval as Normal NC after
      * writing back and invalidating its prior mapping. External buffers and
      * the cached tail still receive full dc cvac maintenance. */
@@ -136,6 +189,22 @@ static uint64_t retain(uint64_t n)
     pool.used += (n + PAGE_BYTES - 1u) & ~(PAGE_BYTES - 1u);
     return pa;
 }
+
+#if G7_AGX_MODE == 4 || G7_AGX_MODE == 5 || G7_AGX_MODE == 6
+int g7_agx_idle(void)
+{
+    // Only called between synchronous presents/draws on the firmware BSP.
+    // Drain firmware messages even when the desktop is completely static.
+#if G7_AGX_MODE == 6
+    return !pool.active || !gpu.running || pool.fault || gpu.faulted ||
+           gpu.powered_off || g7_agx_shared_job_idle(&g_shared_job) != 0 ||
+           pool.fault;
+#else
+    return !pool.active || !gpu.running || pool.fault ||
+           agxw_g15_boot_poll(&gpu) || agxw_g15_boot_halted(&gpu) || pool.fault;
+#endif
+}
+#endif
 
 static int dma(void *ctx, uint32_t role, uint8_t ep, uint64_t bytes, uint64_t *pa)
 {
@@ -229,6 +298,29 @@ static int graph_sync(void *ctx, const struct agxw_g17_buffer *buf)
 }
 
 #if G7_AGX_MODE >= 2
+#if defined(G7_ACCEL2D) && (G7_AGX_MODE == 4 || G7_AGX_MODE == 6)
+int g7_agx_alloc_accel2d_pool(uint32_t purpose, uint64_t n, struct agxw_g17_job_memory *mem)
+{
+    uint64_t pa = 0u;
+    if (!pool.base || !mem || !n || (n & (PAGE_BYTES - 1u))) return -1;
+    if (purpose == G7_2D_MEM_POOL) {
+        if (accel2d_pool_allocated || n != ACCEL2D_POOL_BYTES) return -1;
+        pa = pool.base + RETAIN_BYTES + READBACK_BYTES;
+        accel2d_pool_allocated = 1;
+    } else if (purpose == G7_2D_MEM_SCRATCH) {
+        if (accel2d_scratch_allocated || n != ACCEL2D_SCRATCH_BYTES) return -1;
+        pa = pool.base + RETAIN_BYTES + READBACK_BYTES + ACCEL2D_POOL_BYTES;
+        accel2d_scratch_allocated = 1;
+    } else {
+        return -1;
+    }
+    mem->physical = pa;
+    mem->cpu = PTR(pa);
+    mem->bytes = n;
+    return 0;
+}
+#endif
+
 static int job_alloc(void *ctx, uint32_t purpose, uint64_t n, struct agxw_g17_job_memory *mem)
 {
     (void)ctx;
@@ -236,8 +328,18 @@ static int job_alloc(void *ctx, uint32_t purpose, uint64_t n, struct agxw_g17_jo
     uint64_t pa;
     if (purpose == AGXW_G17_JOB_MEM_HOST) {
         if (n > HOST_BYTES - pool.cached_used) return -1;
-        pa = pool.base + RETAIN_BYTES + pool.cached_used;
+        pa = pool.base + RETAIN_BYTES + READBACK_BYTES + ACCEL2D_CACHED_BYTES + pool.cached_used;
         pool.cached_used += n;
+#if G7_AGX_MODE == 4 || G7_AGX_MODE == 6
+    } else if (purpose == G7P_MEM_READBACK) {
+        if (readback_allocated || n != READBACK_BYTES) return -1;
+        pa = pool.base + RETAIN_BYTES;
+        readback_allocated = 1;
+#ifdef G7_ACCEL2D
+    } else if (purpose == G7_2D_MEM_POOL || purpose == G7_2D_MEM_SCRATCH) {
+        return g7_agx_alloc_accel2d_pool(purpose, n, mem);
+#endif
+#endif
     } else {
         pa = retain(n);
     }
@@ -250,18 +352,176 @@ static int job_alloc(void *ctx, uint32_t purpose, uint64_t n, struct agxw_g17_jo
 
 static int physical_read(void *ctx, uint64_t pa, void *out, uint32_t n)
 {
-    if (!out || !n || n > 48u || pa < pool.base || n > pool.used ||
-        pa - pool.base > pool.used - n || (pa & (PAGE_BYTES - 1u)) + n > PAGE_BYTES)
+    if (!out || !n || n > 64u || pa < pool.base ||
+        (pa & (PAGE_BYTES - 1u)) + n > PAGE_BYTES)
         return -1;
+    int allowed = n <= pool.used && pa - pool.base <= pool.used - n;
+#if G7_AGX_MODE == 4 || G7_AGX_MODE == 6
+    uint64_t rb = pool.base + RETAIN_BYTES;
+    allowed |= readback_allocated && pa >= rb && pa - rb <= READBACK_BYTES - n;
+#ifdef G7_ACCEL2D
+    uint64_t a2p = rb + READBACK_BYTES;
+    uint64_t a2s = a2p + ACCEL2D_POOL_BYTES;
+    allowed |= accel2d_pool_allocated && pa >= a2p && pa - a2p <= ACCEL2D_POOL_BYTES - n;
+    allowed |= accel2d_scratch_allocated && pa >= a2s && pa - a2s <= ACCEL2D_SCRATCH_BYTES - n;
+#endif
+#endif
+    if (!allowed) return -1;
     barrier(ctx);
     memcpy(out, PTR(pa), n);
     return 0;
 }
+
+#if defined(G7_ACCEL2D) && (G7_AGX_MODE == 4 || G7_AGX_MODE == 6)
+uint32_t g7_agx_2d_open(void *guest_ctx, g7_2d_guest_copy_fn copy_fn)
+{
+    if (!pool.active || pool.fault || !gpu.running || !copy_fn)
+        return G7_2D_ERR_STATE;
+    struct g7_2d_guest_ops gops = { guest_ctx, copy_fn };
+    return g7_2d_open_from_present(&jops, &gops);
+}
+
+uint32_t g7_agx_2d_submit_batch(const void *desc_page, uint32_t desc_bytes)
+{
+    if (!pool.active || pool.fault || !gpu.running)
+        return G7_2D_ERR_STATE;
+    return g7_2d_submit_batch(desc_page, desc_bytes);
+}
+
+uint32_t g7_agx_2d_sync(uint32_t sync_op, uint32_t sync_arg,
+                        const void *desc_page, uint32_t desc_bytes)
+{
+    if (!pool.active || pool.fault || !gpu.running)
+        return G7_2D_ERR_STATE;
+    return g7_2d_sync(sync_op, sync_arg, desc_page, desc_bytes);
+}
+
+uint32_t g7_agx_2d_is_faulted(void)
+{
+    struct g7_2d_submit_status st;
+    g7_2d_submit_get_status(&st);
+    return (st.faulted || pool.fault) ? 1u : 0u;
+}
+
+void g7_agx_2d_get_telemetry(uint32_t *batches, uint32_t *ops,
+                             uint32_t *blt, uint32_t *quad, uint32_t *blur,
+                             uint32_t *sync_ops, uint32_t *faults,
+                             uint64_t *gpu_us, uint32_t *verified_pages)
+{
+    struct g7_2d_submit_status st;
+    g7_2d_submit_get_status(&st);
+    if (batches) *batches = st.batches;
+    if (ops) *ops = st.ops;
+    if (blt) *blt = st.blt_ops;
+    if (quad) *quad = st.quad_ops;
+    if (blur) *blur = st.blur_ops;
+    if (sync_ops) *sync_ops = st.sync_ops;
+    if (faults) *faults = st.faults;
+    if (gpu_us) *gpu_us = st.total_elapsed_us;
+    if (verified_pages) *verified_pages = st.verified_pages;
+}
+
+void g7_agx_2d_set_zc_hooks(void *ctx,
+                            int (*can_evict_slot)(void *ctx, uint32_t surf_id),
+                            void (*on_vram_resident)(void *ctx,
+                                                     uint32_t surf_id,
+                                                     uint32_t slot_index,
+                                                     uint32_t vram_byte_offset,
+                                                     uint32_t width,
+                                                     uint32_t height,
+                                                     uint32_t pitch_bytes,
+                                                     uint32_t format,
+                                                     uint64_t gpu_va,
+                                                     uint64_t pool_pa,
+                                                     void *pool_cpu_ptr,
+                                                     uint32_t pool_page_start,
+                                                     uint32_t pool_page_count),
+                            void (*on_vram_evicted)(void *ctx, uint32_t surf_id))
+{
+    struct g7_2d_zc_hooks hooks;
+    hooks.context = ctx;
+    hooks.can_evict_slot = can_evict_slot;
+    hooks.on_vram_resident = on_vram_resident;
+    hooks.on_vram_evicted = on_vram_evicted;
+    g7_2d_set_zc_hooks(&hooks);
+}
+
+int g7_agx_2d_pin_slot(uint32_t surf_id, uint32_t pin)
+{
+    if (!pool.active || pool.fault || !gpu.running)
+        return -1;
+    return g7_2d_pin_slot(surf_id, pin);
+}
+
+int g7_agx_2d_wait_fence(uint64_t required_fence_seq, uint64_t *observed_out)
+{
+    if (!pool.active || pool.fault || !gpu.running) {
+        if (observed_out != NULL)
+            *observed_out = 0u;
+        return -1;
+    }
+    return g7_2d_wait_fence(required_fence_seq, observed_out);
+}
+
+int g7_agx_2d_is_healthy(void)
+{
+    if (!pool.active || pool.fault || !gpu.running)
+        return 0;
+    return g7_2d_is_healthy();
+}
+
+uint32_t g7_agx_2d_get_last_vram_dsts(uint32_t *surf_ids_out,
+                                      uint32_t max_out,
+                                      uint64_t *fence_seq_out)
+{
+    if (!pool.active || pool.fault || !gpu.running) {
+        if (fence_seq_out != NULL)
+            *fence_seq_out = 0u;
+        return 0u;
+    }
+    return g7_2d_get_last_vram_dsts(surf_ids_out, max_out, fence_seq_out);
+}
+#endif
+#if defined(G7_ZEROCOPY_SCANOUT) && (G7_AGX_MODE == 4 || G7_AGX_MODE == 6)
+int g7_agx_present_submit_zc(const struct g7_zc_present_uniform *u,
+                             const uint32_t *cpu_source,
+                             uint32_t **result_out)
+{
+    if (result_out != NULL)
+        *result_out = NULL;
+    if (u == NULL || !pool.active || pool.fault || !gpu.running)
+        return G7P_SUBMIT_ERR_STATE;
+    return g7_present_submit_zc(&u->base, u->src_gpu_va, u->dst_gpu_va,
+                                u->flags, u->source_epoch,
+                                cpu_source, result_out);
+}
+#endif
+#endif
+
+#if G7_AGX_MODE == 5 || G7_AGX_MODE == 6
+#include "g7_triangle.inc"
 #endif
 
 void g7_agx_stop(void)
 {
     if (!pool.active) return;
+#if G7_AGX_MODE == 4
+#ifdef G7_ACCEL2D
+    g7_2d_close();
+#endif
+    g7_present_close();
+#elif G7_AGX_MODE == 5
+    triangle_out = NULL;
+    g7_render_submit_close();
+#elif G7_AGX_MODE == 6
+    triangle_out = NULL;
+#ifdef G7_ACCEL2D
+    g7_2d_close();
+#endif
+    g7_present_close();
+    g7_render_submit_close();
+    g7_agx_shared_job_close(&g_shared_job);
+#endif
     struct agxw_g17_gpu_off_result result = {0};
     pool.active = 0;
     int rc = agxw_g15_boot_gpu_off(&gpu, &result);
@@ -283,8 +543,15 @@ static int known_image(const uint8_t *text, uint64_t minor)
 
 int g7_agx_start(const uint64_t *r)
 {
-    if (pool.started || !r || r[0] != 0x6031u || r[1] != 0x46u) return -1;
+    if (pool.started || !r) return -1;
+    const struct g7_agx_soc_desc *soc = g7_agx_soc_lookup((uint32_t)r[0], (uint32_t)r[1]);
+    if (!soc || soc->qualification != G7_AGX_QUAL_QUALIFIED ||
+        soc->backend_kind != G7_AGX_BACKEND_G15) {
+        g7_agx_log("soc-refused", r[0], r[1], soc ? soc->qualification : 0u);
+        return -1;
+    }
     pool.started = 1;
+    g_soc = soc;
     res.chip_id = (uint32_t)r[0];
     res.board_id = (uint32_t)r[1];
     res.sgx_mmio = (struct g7_agx_phys_range){r[2], r[3]};
@@ -297,7 +564,7 @@ int g7_agx_start(const uint64_t *r)
         uint64_t pa = r[6u + i * 2u];
         *regions[i] = (struct agxw_g17_memory_region){pa, r[7u + i * 2u], i < 5u ? PTR(pa) : NULL};
     }
-    int rc = g7_agx_j516c_validate_resources(&res, g7_agx_overlap, NULL);
+    int rc = g7_agx_soc_validate_resources(soc, &res, g7_agx_overlap, NULL);
     if (rc) {
         g7_agx_log("resources", (uint32_t)rc, r[3], r[5]);
         return -1;
@@ -310,14 +577,16 @@ int g7_agx_start(const uint64_t *r)
     }
     for (unsigned i = 0; i < 4u; i++)
         if (g7_agx_map(regions[i]->physical, regions[i]->size, 2u)) return -1;
-    pool.base = g7_agx_reserve(RETAIN_BYTES + HOST_BYTES, HOST_BYTES);
-    if (!pool.base) {
-        g7_agx_log("reserve-failed", RETAIN_BYTES, 0, 0);
+    pool.base = g7_agx_reserve(RETAIN_BYTES + CACHED_BYTES, CACHED_BYTES);
+    if (!pool.base || pool.base < soc->dram_base ||
+        (RETAIN_BYTES + CACHED_BYTES) > soc->phys_limit ||
+        pool.base > soc->phys_limit - (RETAIN_BYTES + CACHED_BYTES)) {
+        g7_agx_log("reserve-failed", RETAIN_BYTES, pool.base, soc->dram_base);
         return -1;
     }
     for (unsigned i = 0; i < 7u; i++) {
         uint64_t p = regions[i]->physical;
-        if (p < pool.base + RETAIN_BYTES + HOST_BYTES && p + regions[i]->size > pool.base)
+        if (p < pool.base + RETAIN_BYTES + CACHED_BYTES && p + regions[i]->size > pool.base)
             return -1;
     }
     bops = (struct agxw_g17_boot_ops){
@@ -367,7 +636,40 @@ int g7_agx_run_selftest(void)
 #if G7_AGX_MODE == 1
     g7_agx_log("boot-only-pass", gpu.trace.id_version, gpu.trace.total_cores, pool.used);
     return 0;
-#elif G7_AGX_MODE == 2 || G7_AGX_MODE == 3
+#elif G7_AGX_MODE == 4
+    int rc = g7_present_open(&gpu, &jops);
+    if (rc || pool.fault) {
+        g7_agx_log("compute-open-failed", (uint32_t)rc, pool.used, pool.fault);
+        return -1;
+    }
+    // Nonuniform pixels, padded rows, a non-integral scale and partial
+    // workgroups exercise the same code that will produce the desktop.
+    static const uint32_t src[] = {
+        0xaaff0000, 0x5500ff00, 0x000000ff, 0xbad,
+        0xffffffff, 0x7f234567, 0x00000000, 0xbad,
+    };
+    const struct g7_present p = {3, 2, 4, 19, 11, 24, 2, 1, 0, 11};
+    uint32_t *out = NULL;
+    rc = g7_present_submit(&p, src, &out);
+    if (rc || !out || pool.fault) {
+        g7_agx_log("compute-failed", (uint32_t)rc, pool.used, pool.fault);
+        return -2;
+    }
+    for (unsigned y = 0; y < 11; y++) {
+        for (unsigned x = 0; x < 19; x++) {
+            uint32_t rgb = src[y * 2 / 11 * 4 + x * 3 / 19];
+            uint32_t want = 0xc0000000u | (((rgb >> 16) & 255) << 22) |
+                            (((rgb >> 8) & 255) << 12) | ((rgb & 255) << 2);
+            uint32_t got = out[(1 + y) * 24 + 2 + x];
+            if (got != want) {
+                g7_agx_log("compute-pixel", y * 19 + x, got, want);
+                return -3;
+            }
+        }
+    }
+    g7_agx_log("compute-pass", 19 * 11, pool.used, pool.cached_used);
+    return 0;
+#elif G7_AGX_MODE == 2 || G7_AGX_MODE == 3 || G7_AGX_MODE == 5
     struct g7_render_buffers b;
     struct g7_render_submit_status st;
 #define REGION(name, size) do {                                         \
@@ -479,9 +781,190 @@ int g7_agx_run_selftest(void)
         g7_agx_log("render-pixels", wrong, out[64 * 128 + 64], out[0]);
         if (wrong) return -6;
     }
+#if G7_AGX_MODE == 5
+    triangle_out = out;
+#endif
     g7_agx_log("render-pass", st.retirements, 128u * 128u * 2u, st.verified_pages);
     return 0;
 #endif
+#elif G7_AGX_MODE == 6
+    /* Combined RAM-only preflight:
+     *   1. Open VM_present on the shared single-context G15C job + Compute Pass 1 (209 px).
+     *   2. Attach isolated VM_render via agxw_g15_job_rebind_ex() + Peterson TTBAT
+     *      replace + ASID TLBI, then retire Render Pass 1 & 2 (32,768 px).
+     *   3. Round-trip back to VM_present via agxw_g15_job_handoff_fast() + TTBAT
+     *      replace + ASID TLBI with inverted RGB pixels (209 px) AND re-verify
+     *      all 16,384 pixels of render's color buffer to prove zero cross-VM
+     *      aliasing across overlapping 0x60_0000_0000 before Windows runs. */
+    static const uint32_t src1[] = {
+        0xaaff0000u, 0x5500ff00u, 0x000000ffu, 0xbadu,
+        0xffffffffu, 0x7f234567u, 0x00000000u, 0xbadu,
+    };
+    static const uint32_t src2[] = {
+        0xaa00ffffu, 0x55ff00ffu, 0x00ffff00u, 0xbadu,
+        0xff000000u, 0x7fdcba98u, 0x00ffffffu, 0xbadu,
+    };
+    const struct g7_present p = {3, 2, 4, 19, 11, 24, 2, 1, 0, 11};
+    uint32_t *pout = NULL;
+    struct g7_render_buffers b;
+    struct g7_render_submit_status st;
+    struct g7_agx_shared_job_status sst;
+
+    g7_agx_shared_job_init(&g_shared_job);
+    int rc = g7_present_open_shared(&gpu, &jops, &g_shared_job);
+    if (rc || pool.fault) {
+        g7_agx_log("compute-open-failed", (uint32_t)rc, pool.used, pool.fault);
+        return -1;
+    }
+
+    rc = g7_present_submit(&p, src1, &pout);
+    if (rc || !pout || pool.fault) {
+        g7_agx_log("compute-failed", (uint32_t)rc, pool.used, pool.fault);
+        return -2;
+    }
+    for (unsigned y = 0; y < 11u; y++) {
+        for (unsigned x = 0; x < 19u; x++) {
+            uint32_t rgb = src1[y * 2u / 11u * 4u + x * 3u / 19u];
+            uint32_t want = 0xc0000000u | (((rgb >> 16) & 255u) << 22) |
+                            (((rgb >> 8) & 255u) << 12) | ((rgb & 255u) << 2);
+            uint32_t got = pout[(1u + y) * 24u + 2u + x];
+            if (got != want) {
+                g7_agx_log("compute-pixel", y * 19u + x, got, want);
+                return -3;
+            }
+        }
+    }
+
+#define REGION6(name, size) do {                                        \
+        b.name##_pa = retain(size);                                     \
+        if (!b.name##_pa) {                                             \
+            g7_agx_log("render-alloc-failed", size, pool.used, 0);      \
+            return -4;                                                  \
+        }                                                               \
+        b.name##_cpu = PTR(b.name##_pa);                                \
+        memset(b.name##_cpu, 0, size);                                  \
+    } while (0)
+    REGION6(vdm, G7R_VDM_SIZE);
+    REGION6(data, G7R_DATA_SIZE);
+    REGION6(color, G7R_COLOR_SIZE);
+    REGION6(usc_helper, G7R_USC_HELPER_SIZE);
+    REGION6(usc_code, G7R_USC_CODE_SIZE);
+#undef REGION6
+
+    const uint32_t one = UINT32_C(0x3f800000), half = UINT32_C(0x3f000000);
+    const uint32_t lo = UINT32_C(0xbf400000), hi = UINT32_C(0x3f400000);
+    struct g7_render_vertex v[3] = {
+        {{lo, lo, half, one}, {one, 0, 0, one}},
+        {{hi, lo, half, one}, {one, 0, 0, one}},
+        {{0,  hi, half, one}, {one, 0, 0, one}},
+    };
+    const struct g7_render_draw d = {
+        .primitive = G7R_PRIM_TRIANGLES, .vertex_count = 3u, .instance_count = 1u,
+    };
+    struct g7_render_frame f = {
+        .width = 128u, .height = 128u, .stride_B = 512u,
+        .pixel_format = G7R_FMT_BGRA8_UNORM, .clear_rgba_bits = {0, 0, one, one},
+        .vertices = v, .vertex_count = 3u, .draws = &d, .draw_count = 1u,
+        .no_vertex_clustering = 1u,
+    };
+
+    g7_agx_log("render-open", pool.used, pool.ntables, 0);
+    rc = g7_render_submit_init_shared(&gpu, &jops, &b, &g7_render_compiled_bundle,
+                                      G7R_OPEN_LIVE_TRIAL, &g_shared_job);
+    g7_render_submit_get_status(&st);
+    g7_agx_log("render-init", (uint32_t)rc, st.verified_pages, (uint32_t)st.last_upstream_status);
+    if (rc || pool.fault || st.verified_pages != G7R_TOTAL_USER_PAGES) return -5;
+
+#ifdef G7_PINNED_SM2
+    triangle_data = b.data_cpu;
+    triangle_uniforms(0, 0);
+    for (unsigned i = 0; i < 3u; i++) v[i].pos_bits[1] ^= 0x80000000u;
+    g7_agx_log("sm2-ready", 0x45a7c745u, 0x82959365u, 0x47845f2eu);
+#endif
+    volatile const uint32_t *out = b.color_cpu;
+    for (unsigned pass = 0; pass < 2u; pass++) {
+        uint32_t fg = pass ? UINT32_C(0xff0000ff) : UINT32_C(0xffff0000);
+        uint32_t bg = pass ? UINT32_C(0xffff0000) : UINT32_C(0xff0000ff);
+        if (pass) {
+            for (unsigned i = 0; i < 3u; i++) {
+                v[i].color_bits[0] = 0u;
+                v[i].color_bits[2] = one;
+            }
+            f.clear_rgba_bits[0] = one;
+            f.clear_rgba_bits[2] = 0u;
+        }
+        rc = g7_render_submit_frame(&f, pass + 1u);
+        g7_render_submit_get_status(&st);
+        g7_agx_log("render-retire", (uint32_t)rc, st.retirements, st.last_elapsed_us);
+        if (rc || st.faulted || pool.fault || st.retirements != pass + 1u) {
+            g7_agx_log("render-failed", (uint32_t)st.last_upstream_status, st.last_polls, pool.fault);
+            return -6;
+        }
+        barrier(NULL);
+        unsigned wrong = 0u;
+        for (int y = 0; y < 128; y++) {
+            for (int x = 0; x < 128; x++) {
+                int dx = 2 * x + 1 - 128;
+                if (dx < 0) dx = -dx;
+                int inside = y >= 16 && 2 * dx < 224 - (2 * y + 1);
+                wrong += out[y * 128 + x] != (inside ? fg : bg);
+            }
+        }
+        g7_agx_log("render-pixels", wrong, out[64 * 128 + 64], out[0]);
+        if (wrong) return -7;
+    }
+    g7_agx_log("render-pass", st.retirements, 128u * 128u * 2u, st.verified_pages);
+
+    pout = NULL;
+    rc = g7_present_submit(&p, src2, &pout);
+    if (rc || !pout || pool.fault) {
+        g7_agx_log("combined-compute-failed", (uint32_t)rc, pool.used, pool.fault);
+        return -8;
+    }
+    for (unsigned y = 0; y < 11u; y++) {
+        for (unsigned x = 0; x < 19u; x++) {
+            uint32_t rgb = src2[y * 2u / 11u * 4u + x * 3u / 19u];
+            uint32_t want = 0xc0000000u | (((rgb >> 16) & 255u) << 22) |
+                            (((rgb >> 8) & 255u) << 12) | ((rgb & 255u) << 2);
+            uint32_t got = pout[(1u + y) * 24u + 2u + x];
+            if (got != want) {
+                g7_agx_log("combined-compute-pixel", y * 19u + x, got, want);
+                return -9;
+            }
+        }
+    }
+
+    barrier(NULL);
+    {
+        unsigned iso_wrong = 0u;
+        for (int y = 0; y < 128; y++) {
+            for (int x = 0; x < 128; x++) {
+                int dx = 2 * x + 1 - 128;
+                if (dx < 0) dx = -dx;
+                int inside = y >= 16 && 2 * dx < 224 - (2 * y + 1);
+                iso_wrong += out[y * 128 + x] !=
+                             (inside ? UINT32_C(0xff0000ff) : UINT32_C(0xffff0000));
+            }
+        }
+        if (iso_wrong) {
+            g7_agx_log("combined-isolation", iso_wrong, out[64 * 128 + 64], out[0]);
+            return -10;
+        }
+    }
+
+    g7_agx_shared_job_get_status(&g_shared_job, &sst);
+    if (!sst.opened || sst.faulted || sst.closed || !sst.present_bound ||
+        !sst.render_bound || sst.rebind_count != 1u ||
+        sst.fast_handoff_count < 1u || sst.switches < 2u) {
+        g7_agx_log("combined-state-failed", sst.switches, sst.rebind_count,
+                   sst.fast_handoff_count);
+        return -11;
+    }
+
+    triangle_out = out;
+    g7_agx_log("compute-pass", 19u * 11u, pool.used, pool.cached_used);
+    g7_agx_log("combined-pass", sst.switches, sst.rebind_count, sst.fast_handoff_count);
+    return 0;
 #else
 #error "unsupported G7_AGX_MODE"
 #endif

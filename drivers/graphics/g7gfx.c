@@ -9,8 +9,8 @@
  * - Zero Ring-3 port I/O, zero direct physical/BIOS memory reads, zero inbox
  *   display driver modifications, zero raw desktop captures.
  * - Guest display functions operate through standard Win32 Display/GDI APIs
- *   on top of each edition's intact inbox/PnP display stack (XDDM vgapnp/vga/
- *   framebuf on Vista/7; WDDM 1.2 basicdisplay/basicrender on Windows 8.1).
+ *   on the active PnP display stack (inbox or Glass7 XDDM on Vista/7,
+ *   inbox WDDM on Windows 8.1).
  * - AGX acceleration status and firmware-owned DCP panel telemetry are probed
  *   strictly read-only through \\.\Glass7 (GXP_IOCTL_INFO, GXP_IOCTL_PANEL_STATUS)
  *   and kept explicitly separated from guest display functions. GPU identity is
@@ -158,6 +158,7 @@ typedef enum {
     CMD_MODES,
     CMD_TEST,
     CMD_EXERCISE,
+    CMD_SURFACE,
     CMD_AGX,
     CMD_VERSION,
     CMD_HELP
@@ -788,7 +789,8 @@ ParseCommandLine(AppConfig *cfg)
             }
             if (posCount == 0u &&
                 (StrEqIgnoreCaseA(arg, "status") || StrEqIgnoreCaseA(arg, "modes") ||
-                 StrEqIgnoreCaseA(arg, "exercise") || StrEqIgnoreCaseA(arg, "agx"))) {
+                 StrEqIgnoreCaseA(arg, "exercise") || StrEqIgnoreCaseA(arg, "surface") ||
+                 StrEqIgnoreCaseA(arg, "agx"))) {
                 CopyStrSafe(pos[posCount++], (DWORD)sizeof(pos[0]), arg);
                 continue;
             }
@@ -845,6 +847,13 @@ ParseCommandLine(AppConfig *cfg)
             cfg->bad_args = 1;
         } else {
             cfg->cmd = CMD_AGX;
+        }
+    } else if (StrEqIgnoreCaseA(pos[0], "surface")) {
+        if (posCount != 1u || cfg->dryrun || cfg->probe || cfg->persist || cfg->require_accel ||
+            cfg->allow_safemode || set_timeout || set_max_w || set_max_h) {
+            cfg->bad_args = 1;
+        } else {
+            cfg->cmd = CMD_SURFACE;
         }
     } else if (StrEqIgnoreCaseA(pos[0], "exercise")) {
         if (posCount != 1u || cfg->dryrun || cfg->probe || cfg->persist ||
@@ -968,6 +977,9 @@ ClassifyInstalledDrivers(const char *s)
     if (StrContainsIgnoreCaseA(s, "basicdisplay")) {
         return "BASICDISPLAY";
     }
+    if (StrEqIgnoreCaseA(s, "g7disp")) {
+        return "G7DISP";
+    }
     if (StrContainsIgnoreCaseA(s, "framebuf")) {
         return "FRAMEBUF";
     }
@@ -985,6 +997,9 @@ ClassifyServiceName(const char *s)
     }
     if (StrEqIgnoreCaseA(s, "basicdisplay")) {
         return "BASICDISPLAY";
+    }
+    if (StrEqIgnoreCaseA(s, "g7vbe")) {
+        return "G7VBE";
     }
     if (StrEqIgnoreCaseA(s, "vgapnp")) {
         return "VGAPNP";
@@ -1132,7 +1147,10 @@ ProbeActiveDeviceKey(DisplayState *st)
         RegCloseKey(dk);
     }
 
-    if (StrEqIgnoreCaseA(st->pci_1234_service, "BASICDISPLAY") ||
+    if (StrEqIgnoreCaseA(st->pci_1234_service, "G7VBE") &&
+        StrEqIgnoreCaseA(st->installed_drivers_class, "G7DISP")) {
+        st->display_driver_class = "GLASS7_VBE_XDDM";
+    } else if (StrEqIgnoreCaseA(st->pci_1234_service, "BASICDISPLAY") ||
         StrContainsIgnoreCaseA(st->primary_dev_key_hklm, "BasicDisplay") ||
         StrEqIgnoreCaseA(st->installed_drivers_class, "BASICDISPLAY")) {
         st->display_driver_class = "INBOX_BASICDISPLAY_WDDM";
@@ -1594,7 +1612,7 @@ G7ProbeWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
  * (strictly no raw captures).
  */
 static DWORD
-RunProbeWindowReadback(int w, int h, int bpp, DWORD *pointsPassed)
+RunProbeWindowReadback(int w, int h, int bpp, DWORD *pointsPassed, DWORD presentMs)
 {
     static const COLORREF probes[5] = {
         RGB(255u,   0u,   0u),
@@ -1666,6 +1684,45 @@ RunProbeWindowReadback(int w, int h, int bpp, DWORD *pointsPassed)
         goto cleanup;
     }
 
+    coords[0][0] = 1;     coords[0][1] = 1;
+    coords[1][0] = w - 2; coords[1][1] = 1;
+    coords[2][0] = 1;     coords[2][1] = h - 2;
+    coords[3][0] = w - 2; coords[3][1] = h - 2;
+    coords[4][0] = w / 2; coords[4][1] = h / 2;
+
+#ifdef _WIN32
+    /* Explorer can raise its taskbar between ShowWindow and the first
+     * paint. Check clipping, never the contents of another window. */
+    if (presentMs != 0u) {
+        ULONGLONG start = GetTickCount64();
+        unsigned stable = 0;
+        /* At login the DC may still report an unobstructed clip region
+         * just as Explorer raises a tray. Require all five points to be
+         * ours across message pumps before the one paint and readback. */
+        for (;;) {
+            for (i = 0; i < 5; ++i) {
+                POINT pt = { coords[i][0], coords[i][1] };
+                if (!PtVisible(hdc, pt.x, pt.y) || !ClientToScreen(hwnd, &pt) ||
+                    WindowFromPoint(pt) != hwnd)
+                    break;
+            }
+            stable = i == 5 ? stable + 1 : 0;
+            if (stable == 4)
+                break;
+            if (GetTickCount64() - start >= 5000u ||
+                (!stable && !SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                                          SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE))) {
+                errCode = G7GFX_EX_PROBE_WND_FAIL;
+                goto cleanup;
+            }
+            Sleep(100u);
+            for (i = 0; i < 16 && PeekMessageA(&msg, hwnd, 0u, 0u, PM_REMOVE); ++i) {
+                (void)TranslateMessage(&msg);
+                (void)DispatchMessageA(&msg);
+            }
+        }
+    }
+#endif
     bgBrush = CreateSolidBrush(PROBE_BG_COLOR);
     if (!bgBrush) {
         errCode = G7GFX_EX_PROBE_WND_FAIL;
@@ -1676,12 +1733,6 @@ RunProbeWindowReadback(int w, int h, int bpp, DWORD *pointsPassed)
         goto cleanup;
     }
     (void)GdiFlush();
-
-    coords[0][0] = 1;     coords[0][1] = 1;
-    coords[1][0] = w - 2; coords[1][1] = 1;
-    coords[2][0] = 1;     coords[2][1] = h - 2;
-    coords[3][0] = w - 2; coords[3][1] = h - 2;
-    coords[4][0] = w / 2; coords[4][1] = h / 2;
 
     for (i = 0; i < 5; i++) {
         int x = coords[i][0];
@@ -1708,6 +1759,33 @@ RunProbeWindowReadback(int w, int h, int bpp, DWORD *pointsPassed)
             goto cleanup;
         }
         okCount++;
+    }
+    /* Let the host independently check these pixels in the scanout before
+     * destroying the window. GetPixel alone could read a shadow surface. */
+    if (presentMs != 0u) {
+#ifdef _WIN32
+        /* Move the cyan center pixel right, down, left and up. Each blit
+         * overlaps its source. A forward-only copy smears the marker. */
+        static const int step[4][2] = { {1,0}, {0,1}, {-1,0}, {0,-1} };
+        int x = w / 2, y = h / 2;
+        for (i = 0; i < 4; i++) {
+            int dx = step[i][0], dy = step[i][1];
+            if (!BitBlt(hdc, x - 16 + dx, y - 16 + dy, 32, 32,
+                        hdc, x - 16, y - 16, SRCCOPY) || !GdiFlush() ||
+                GetPixel(hdc, x + dx, y + dy) != probes[4] ||
+                GetPixel(hdc, x, y) != PROBE_BG_COLOR ||
+                GetPixel(hdc, x + 2 * dx, y + 2 * dy) != PROBE_BG_COLOR) {
+                errCode = G7GFX_EX_PROBE_PIXEL_MISMATCH;
+                goto cleanup;
+            }
+            x += dx;
+            y += dy;
+        }
+        Sleep(presentMs);
+#else
+        /* The simulated Win32 harness cannot qualify a kernel display DLL. */
+        errCode = G7GFX_EX_PROBE_WRITE_FAIL;
+#endif
     }
 
 cleanup:
@@ -2210,7 +2288,7 @@ RunTestModeCommand(const AppConfig *cfg)
     BufPutKVI32(&sb, "LIVE_BPP", liveBpp);
 
     if (cfg->probe) {
-        DWORD prc = RunProbeWindowReadback(liveW, liveH, liveBpp, &probePts);
+        DWORD prc = RunProbeWindowReadback(liveW, liveH, liveBpp, &probePts, 0u);
         const char *curStr = RunCursorBoundsProbe(liveW, liveH, &cursorPass);
         BufPutKVU32(&sb, "READBACK_POINTS_PASSED", probePts);
         BufPutKVU32(&sb, "READBACK_POINTS_TOTAL", 5u);
@@ -2351,6 +2429,7 @@ RunExerciseCommand(const AppConfig *cfg)
     int holdW = 0, holdH = 0, holdBpp = 0, holdCx = 0, holdCy = 0;
     int postW = 0, postH = 0, postBpp = 0, postCx = 0, postCy = 0;
     DWORD pixelsPassed = 0u;
+    DWORD presentMs = 0u;
     ULONGLONG holdElapsed = 0ULL;
     DWORD exitCode = G7GFX_EXIT_PASS;
     LONG rc;
@@ -2551,7 +2630,13 @@ RunExerciseCommand(const AppConfig *cfg)
         goto revert_on_error;
     }
 
-    exitCode = RunProbeWindowReadback(liveW, liveH, liveBpp, &pixelsPassed);
+    if (StrEqIgnoreCaseA(st->display_driver_class, "GLASS7_VBE_XDDM") && cfg->hold_ms >= 250u) {
+        presentMs = 250u;
+    }
+    exitCode = RunProbeWindowReadback(liveW, liveH, liveBpp, &pixelsPassed, presentMs);
+    if (presentMs && exitCode == G7GFX_EXIT_PASS) {
+        BufPutKVU32(&sb, "READBACK_OVERLAP_MOVES", 4u);
+    }
     BufPutKVU32(&sb, "READBACK_POINTS_PASSED", pixelsPassed);
     BufPutKVU32(&sb, "READBACK_POINTS_TOTAL", 5u);
     if (exitCode != G7GFX_EXIT_PASS) {
@@ -2695,6 +2780,72 @@ RunVersionCommand(const AppConfig *cfg)
     return (int)G7GFX_EXIT_PASS;
 }
 
+#ifdef _WIN32
+/* Explorer can start behind Winlogon. Wait for this thread's desktop to
+ * become visible. A busy tray window is independent of display readiness. */
+static int
+LocalDesktopReady(void)
+{
+    char active[128], current[128];
+    DWORD needed;
+    HDESK input;
+    int ready;
+    input = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
+    if (!input)
+        return 0;
+    ready = GetUserObjectInformationA(input, UOI_NAME, active, sizeof(active), &needed) &&
+            GetUserObjectInformationA(GetThreadDesktop(GetCurrentThreadId()), UOI_NAME,
+                                      current, sizeof(current), &needed) &&
+            StrEqIgnoreCaseA(active, current);
+    CloseDesktop(input);
+    return ready;
+}
+#endif
+
+/* Fixed-mode adapters can draw even when ChangeDisplaySettings rejects a mode test. */
+static int
+RunSurfaceCommand(const AppConfig *cfg)
+{
+    StrBuf sb;
+    int w = 0, h = 0, bpp = 0, cx = 0, cy = 0;
+    DWORD points = 0;
+    DWORD rc;
+    if (GetSystemMetrics(SM_CLEANBOOT))
+        return (int)G7GFX_EXIT_UNSUPPORTED_OS;
+#ifdef _WIN32
+    if (GetSystemMetrics(SM_REMOTESESSION))
+        return (int)G7GFX_EXIT_UNSUPPORTED_OS;
+    ULONGLONG start = GetTickCount64();
+    while (!LocalDesktopReady()) {
+        if (GetTickCount64() - start >= 30000u)
+            break;
+        Sleep(250u);
+    }
+#endif
+    if (!ReadLiveGdiGeometry(&w, &h, &bpp, &cx, &cy))
+        rc = G7GFX_EX_LIVE_GDI_QUERY;
+    else if (w != cx || h != cy || w < 64 || h < 64 || (DWORD)w > G7GFX_MAX_WIDTH ||
+             (DWORD)h > G7GFX_MAX_HEIGHT || !g7gfx_bpp_rank((DWORD)bpp))
+        rc = G7GFX_EX_LIVE_GDI_MISMATCH;
+#ifdef _WIN32
+    else if (!LocalDesktopReady())
+        rc = G7GFX_EX_PROBE_WND_FAIL;
+#endif
+    else
+        rc = RunProbeWindowReadback(w, h, bpp, &points, cfg->hold_ms);
+    BufInit(&sb, g_report_buf, (DWORD)sizeof(g_report_buf));
+    BufPutKVU32(&sb, "LIVE_W", (DWORD)w);
+    BufPutKVU32(&sb, "LIVE_H", (DWORD)h);
+    BufPutKVU32(&sb, "LIVE_BPP", (DWORD)bpp);
+    BufPutKVU32(&sb, "READBACK_POINTS_PASSED", points);
+    BufPutKVU32(&sb, "READBACK_POINTS_TOTAL", 5u);
+    BufPutKVU32(&sb, "READBACK_EXIT", rc);
+    BufPutKVStr(&sb, "RESULT", rc == G7GFX_EXIT_PASS ? "PASS" : "FAIL");
+    if (!EmitBuffer(&sb, cfg->out_path))
+        return (int)G7GFX_EXIT_USAGE_OR_IO;
+    return (int)rc;
+}
+
 static int
 RunHelpCommand(const AppConfig *cfg)
 {
@@ -2706,6 +2857,7 @@ RunHelpCommand(const AppConfig *cfg)
     BufPutStr(&sb, "  G7GFX.EXE modes [/out:PATH]\r\n");
     BufPutStr(&sb, "  G7GFX.EXE test <W> <H> <BPP> [HZ] [/dryrun | /probe /persist /timeout:3..60] [/allow-safemode] [/out:PATH]\r\n");
     BufPutStr(&sb, "  G7GFX.EXE exercise [/hold:0..10000] [/max-w:640..4096] [/max-h:480..2400] [/allow-safemode] [/out:PATH]\r\n");
+    BufPutStr(&sb, "  G7GFX.EXE surface [/hold:MS] [/out:PATH]\r\n");
     BufPutStr(&sb, "  G7GFX.EXE agx [/require-accel] [/out:PATH]\r\n");
     BufPutStr(&sb, "  G7GFX.EXE version [/out:PATH]\r\n");
     BufPutStr(&sb, "  G7GFX.EXE help\r\n");
@@ -2728,6 +2880,7 @@ RunApp(void)
     case CMD_STATUS:   return RunStatusCommand(&g_app_cfg);
     case CMD_MODES:    return RunModesCommand(&g_app_cfg);
     case CMD_TEST:     return RunTestModeCommand(&g_app_cfg);
+    case CMD_SURFACE:  return RunSurfaceCommand(&g_app_cfg);
     case CMD_EXERCISE: return RunExerciseCommand(&g_app_cfg);
     case CMD_AGX:      return RunAgxCommand(&g_app_cfg);
     case CMD_VERSION:  return RunVersionCommand(&g_app_cfg);

@@ -1,0 +1,322 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_scalar_block_layout : require
+
+/* SPDX-License-Identifier: MIT
+ * Native G15C (T6031 / AGX3B / HAL200) affine 2D triangle / quad compute shader.
+ *
+ * Matches Glass7 WDDM umd_raster.inc bit-for-bit:
+ *   - D3D9 pixel centers at integer (px, py) with canonical top-left edge rule
+ *     (zero diagonal seam gaps or double-draws on shared edges)
+ *   - Axis-aligned quad fast path (G7_2D_QUAD_IS_RECT)
+ *   - Modes: SOLID, TEX, TEX_MUL (8.8 fixed-point channel multiply)
+ *   - Point & bilinear (u*tw - 0.5, +0.5*256 fixed weight, packed umd_bilinear_argb)
+ *   - CLAMP & WRAP address modes (matching umd_sample_2d_fast_argb)
+ *   - OPAQUE, PREMUL, STRAIGHT alpha blend using exact umd_div255_2x8 + umd_add_sat_2x8
+ *   - src_is_xrgb, dst_is_xrgb, force_a (-1 or 0..255)
+ *
+ * All descriptor fields are loaded unconditionally before the bounds check so
+ * Mesa AGX3 never emits speculative 0x100000000 zero-page loads.
+ */
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(push_constant, scalar) uniform Push {
+    uint64_t desc_va;
+} pc;
+
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer QuadDesc {
+    uint64_t self_va; /* +0x00 */
+    uint64_t src_va;  /* +0x08 */
+    uint64_t dst_va;  /* +0x10 */
+    uvec2    s0a;     /* +0x18: src_w, src_h */
+    uvec4    s0b;     /* +0x20: src_pitch_px, dst_w, dst_h, dst_pitch_px */
+    uvec4    s1;      /* +0x30: clip_x0, clip_y0, disp_w, disp_h */
+    uvec4    v0;      /* +0x40: x0, y0, u0, v0 bits */
+    uvec4    v1;      /* +0x50: x1, y1, u1, v1 bits */
+    uvec4    v2;      /* +0x60: x2, y2, u2, v2 bits */
+    uvec4    q0;      /* +0x70: const_argb, border_argb, flags, mode_pack */
+    uvec4    q1;      /* +0x80: mr, mg, mb, ma */
+    uvec2    q2;      /* +0x90: force_a, blend */
+};
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer PixelReadBuffer {
+    uint pixels[];
+};
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer PixelRWBuffer {
+    uint pixels[];
+};
+
+const uint FLAG_IS_RECT  = 1u << 0u;
+const uint FLAG_SRC_XRGB = 1u << 1u;
+const uint FLAG_DST_XRGB = 1u << 2u;
+
+const uint MODE_SOLID   = 0u;
+const uint MODE_TEX     = 1u;
+const uint MODE_TEX_MUL = 2u;
+
+const uint BLEND_OPAQUE   = 0u;
+const uint BLEND_PREMUL   = 1u;
+const uint BLEND_STRAIGHT = 2u;
+
+uint div255_2x8(uint rb) {
+    rb += 0x00800080u;
+    return ((rb + ((rb >> 8u) & 0x00FF00FFu)) >> 8u) & 0x00FF00FFu;
+}
+
+uint add_sat_2x8(uint a, uint b) {
+    uint sum = a + b;
+    uint ov = sum & 0x01000100u;
+    return (sum | (ov - (ov >> 8u))) & 0x00FF00FFu;
+}
+
+uint bilinear_argb(uint p00, uint p10, uint p01, uint p11, uint ix, uint iy) {
+    uint omx = 256u - ix;
+    uint omy = 256u - iy;
+    uint top_rb = (((p00 & 0x00FF00FFu) * omx + (p10 & 0x00FF00FFu) * ix + 0x00800080u) >> 8u) & 0x00FF00FFu;
+    uint bot_rb = (((p01 & 0x00FF00FFu) * omx + (p11 & 0x00FF00FFu) * ix + 0x00800080u) >> 8u) & 0x00FF00FFu;
+    uint res_rb = ((top_rb * omy + bot_rb * iy + 0x00800080u) >> 8u) & 0x00FF00FFu;
+    uint top_ag = ((((p00 >> 8u) & 0x00FF00FFu) * omx + ((p10 >> 8u) & 0x00FF00FFu) * ix + 0x00800080u) >> 8u) & 0x00FF00FFu;
+    uint bot_ag = ((((p01 >> 8u) & 0x00FF00FFu) * omx + ((p11 >> 8u) & 0x00FF00FFu) * ix + 0x00800080u) >> 8u) & 0x00FF00FFu;
+    uint res_ag = ((top_ag * omy + bot_ag * iy + 0x00800080u) >> 8u) & 0x00FF00FFu;
+    return res_rb | (res_ag << 8u);
+}
+
+/* Canonical edge function: guarantees e(B, A) == -e(A, B) bit-for-bit on shared diagonals. */
+float edge_canon(vec2 a, vec2 b, vec2 p) {
+    bool swap_ab = (b.y < a.y) || (b.y == a.y && b.x < a.x);
+    vec2 lo = swap_ab ? b : a;
+    vec2 hi = swap_ab ? a : b;
+    float raw = (hi.x - lo.x) * (p.y - lo.y) - (hi.y - lo.y) * (p.x - lo.x);
+    return swap_ab ? -raw : raw;
+}
+
+bool edge_is_top_left(vec2 a, vec2 b) {
+    return (b.y < a.y) || (b.y == a.y && b.x > a.x);
+}
+
+bool wrap_or_clamp_coord(inout float c, uint addr_mode) {
+    if (!(c >= 0.0 && c <= 1.0)) {
+        if (isnan(c) || isinf(c)) {
+            return false;
+        }
+        if (addr_mode == 0u) {
+            c = (c < 0.0) ? 0.0 : 1.0;
+        } else if (c >= 16777216.0 || c <= -16777216.0) {
+            c = 0.0;
+        } else {
+            c = c - floor(c);
+            if (c < 0.0 || c >= 1.0) {
+                c = 0.0;
+            }
+        }
+    } else if (c == 1.0 && addr_mode != 0u) {
+        c = 0.0;
+    }
+    return true;
+}
+
+void main() {
+    QuadDesc d = QuadDesc(pc.desc_va);
+    uint64_t src_va = d.src_va;
+    uint64_t dst_va = d.dst_va;
+    uvec2 s0a = d.s0a;
+    uvec4 s0b = d.s0b;
+    uvec4 s1 = d.s1;
+    uvec4 rv0 = d.v0;
+    uvec4 rv1 = d.v1;
+    uvec4 rv2 = d.v2;
+    uvec4 q0 = d.q0;
+    uvec4 q1 = d.q1;
+    uvec2 q2 = d.q2;
+
+    uint src_w        = s0a.x;
+    uint src_h        = s0a.y;
+    uint src_pitch_px = s0b.x;
+    uint dst_pitch_px = s0b.w;
+    int  clip_x0      = int(s1.x);
+    int  clip_y0      = int(s1.y);
+    uint disp_w       = s1.z;
+    uint disp_h       = s1.w;
+
+    vec4 v0 = vec4(uintBitsToFloat(rv0.x), uintBitsToFloat(rv0.y),
+                   uintBitsToFloat(rv0.z), uintBitsToFloat(rv0.w));
+    vec4 v1 = vec4(uintBitsToFloat(rv1.x), uintBitsToFloat(rv1.y),
+                   uintBitsToFloat(rv1.z), uintBitsToFloat(rv1.w));
+    vec4 v2 = vec4(uintBitsToFloat(rv2.x), uintBitsToFloat(rv2.y),
+                   uintBitsToFloat(rv2.z), uintBitsToFloat(rv2.w));
+
+    uint const_argb  = q0.x;
+    uint border_argb = q0.y;
+    uint flags       = q0.z;
+    uint mode_pack   = q0.w;
+    uint mr          = q1.x;
+    uint mg          = q1.y;
+    uint mb          = q1.z;
+    uint ma          = q1.w;
+    int  force_a     = int(q2.x);
+    uint blend       = q2.y;
+
+    uint mode   = mode_pack & 0xFFu;
+    uint filter_m = (mode_pack >> 8u) & 0xFFu;
+    uint addr_u = (mode_pack >> 16u) & 0xFFu;
+    uint addr_v = (mode_pack >> 24u) & 0xFFu;
+
+    bool is_rect     = (flags & FLAG_IS_RECT) != 0u;
+    bool src_is_xrgb = (flags & FLAG_SRC_XRGB) != 0u;
+    bool dst_is_xrgb = (flags & FLAG_DST_XRGB) != 0u;
+
+    uint gx = gl_GlobalInvocationID.x;
+    uint gy = gl_GlobalInvocationID.y;
+    if (gx >= disp_w || gy >= disp_h) {
+        return;
+    }
+
+    int px = clip_x0 + int(gx);
+    int py = clip_y0 + int(gy);
+    vec2 p = vec2(float(px), float(py));
+
+    float u = 0.0;
+    float v = 0.0;
+
+    if (is_rect) {
+        float rx0 = v0.x;
+        float ry0 = v0.y;
+        float rx1 = v1.x;
+        float ry1 = v2.y;
+        if (rx1 <= rx0 || ry1 <= ry0 ||
+            p.x < rx0 || p.x >= rx1 || p.y < ry0 || p.y >= ry1) {
+            return;
+        }
+        float s = (p.x - rx0) / (rx1 - rx0);
+        float t = (p.y - ry0) / (ry1 - ry0);
+        u = v0.z + (v1.z - v0.z) * s + (v2.z - v0.z) * t;
+        v = v0.w + (v1.w - v0.w) * s + (v2.w - v0.w) * t;
+    } else {
+        float area2 = (v1.x - v0.x) * (v2.y - v0.y) - (v1.y - v0.y) * (v2.x - v0.x);
+        if (area2 == 0.0) {
+            return;
+        }
+        if (area2 < 0.0) {
+            vec4 tmp = v1;
+            v1 = v2;
+            v2 = tmp;
+            area2 = -area2;
+        }
+        bool tl0 = edge_is_top_left(v1.xy, v2.xy);
+        bool tl1 = edge_is_top_left(v2.xy, v0.xy);
+        bool tl2 = edge_is_top_left(v0.xy, v1.xy);
+
+        float e0 = edge_canon(v1.xy, v2.xy, p);
+        float e1 = edge_canon(v2.xy, v0.xy, p);
+        float e2 = edge_canon(v0.xy, v1.xy, p);
+
+        if ((e0 < 0.0 || (e0 == 0.0 && !tl0)) ||
+            (e1 < 0.0 || (e1 == 0.0 && !tl1)) ||
+            (e2 < 0.0 || (e2 == 0.0 && !tl2))) {
+            return;
+        }
+
+        float inv_area = 1.0 / area2;
+        float w1 = e1 * inv_area;
+        float w2 = e2 * inv_area;
+        u = v0.z + (v1.z - v0.z) * w1 + (v2.z - v0.z) * w2;
+        v = v0.w + (v1.w - v0.w) * w1 + (v2.w - v0.w) * w2;
+    }
+
+    uint src_px = const_argb;
+    if (mode != MODE_SOLID) {
+        if (src_w == 0u || src_h == 0u) {
+            return;
+        }
+        if (!wrap_or_clamp_coord(u, addr_u) || !wrap_or_clamp_coord(v, addr_v)) {
+            src_px = border_argb;
+        } else {
+            PixelReadBuffer src = PixelReadBuffer(src_va);
+            if (filter_m == 0u) {
+                int tx = int(u * float(src_w));
+                int ty = int(v * float(src_h));
+                tx = clamp(tx, 0, int(src_w) - 1);
+                ty = clamp(ty, 0, int(src_h) - 1);
+                src_px = src.pixels[uint(ty) * src_pitch_px + uint(tx)];
+            } else {
+                float fx = u * float(src_w) - 0.5;
+                float fy = v * float(src_h) - 0.5;
+                int x0 = int(floor(fx));
+                int y0 = int(floor(fy));
+                float wx = clamp(fx - float(x0), 0.0, 1.0);
+                float wy = clamp(fy - float(y0), 0.0, 1.0);
+                int x1;
+                int y1;
+                if (addr_u == 0u) {
+                    x1 = clamp(x0 + 1, 0, int(src_w) - 1);
+                    x0 = clamp(x0, 0, int(src_w) - 1);
+                } else {
+                    if (x0 < 0) x0 = int(src_w) - 1;
+                    else if (x0 >= int(src_w)) x0 = 0;
+                    x1 = (x0 + 1 < int(src_w)) ? (x0 + 1) : 0;
+                }
+                if (addr_v == 0u) {
+                    y1 = clamp(y0 + 1, 0, int(src_h) - 1);
+                    y0 = clamp(y0, 0, int(src_h) - 1);
+                } else {
+                    if (y0 < 0) y0 = int(src_h) - 1;
+                    else if (y0 >= int(src_h)) y0 = 0;
+                    y1 = (y0 + 1 < int(src_h)) ? (y0 + 1) : 0;
+                }
+                uint row0 = uint(y0) * src_pitch_px;
+                uint row1 = uint(y1) * src_pitch_px;
+                uint p00 = src.pixels[row0 + uint(x0)];
+                uint p10 = src.pixels[row0 + uint(x1)];
+                uint p01 = src.pixels[row1 + uint(x0)];
+                uint p11 = src.pixels[row1 + uint(x1)];
+                uint ix = uint(wx * 256.0 + 0.5);
+                uint iy = uint(wy * 256.0 + 0.5);
+                src_px = bilinear_argb(p00, p10, p01, p11, ix, iy);
+            }
+            if (src_is_xrgb) {
+                src_px |= 0xFF000000u;
+            }
+        }
+    }
+
+    uint eff_mr = (mode == MODE_TEX_MUL) ? mr : 256u;
+    uint eff_mg = (mode == MODE_TEX_MUL) ? mg : 256u;
+    uint eff_mb = (mode == MODE_TEX_MUL) ? mb : 256u;
+    uint eff_ma = (mode == MODE_TEX_MUL) ? ma : 256u;
+    {
+        uint r = (((src_px >> 16u) & 0xFFu) * eff_mr + 128u) >> 8u;
+        uint g = (((src_px >>  8u) & 0xFFu) * eff_mg + 128u) >> 8u;
+        uint b = (( src_px         & 0xFFu) * eff_mb + 128u) >> 8u;
+        uint a = (((src_px >> 24u) & 0xFFu) * eff_ma + 128u) >> 8u;
+        src_px = (a << 24u) | (r << 16u) | (g << 8u) | b;
+    }
+
+    if (force_a >= 0) {
+        src_px = (src_px & 0x00FFFFFFu) | (uint(force_a) << 24u);
+    }
+
+    PixelRWBuffer dst = PixelRWBuffer(dst_va);
+    uint dst_idx = uint(py) * dst_pitch_px + uint(px);
+    uint dp = dst.pixels[dst_idx];
+    uint sa = src_px >> 24u;
+    uint inv_sa = (blend == BLEND_OPAQUE) ? 0u : (255u - sa);
+    uint s_rb = src_px & 0x00FF00FFu;
+    uint s_ag = (src_px >> 8u) & 0x00FF00FFu;
+    if (blend == BLEND_STRAIGHT) {
+        s_rb = div255_2x8(s_rb * sa);
+        s_ag = div255_2x8(s_ag * sa);
+    }
+    uint d_rb = div255_2x8((dp & 0x00FF00FFu) * inv_sa);
+    uint d_ag = div255_2x8(((dp >> 8u) & 0x00FF00FFu) * inv_sa);
+    uint out_rb = add_sat_2x8(s_rb, d_rb);
+    uint out_ag = add_sat_2x8(s_ag, d_ag);
+    uint out_px = out_rb | (out_ag << 8u);
+    if (dst_is_xrgb) {
+        out_px |= 0xFF000000u;
+    }
+
+    dst.pixels[dst_idx] = out_px;
+}

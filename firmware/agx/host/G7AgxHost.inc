@@ -1,14 +1,107 @@
 /* SPDX-License-Identifier: MIT
  * Included once in the opt-in offline J516c Glass7 AuroraCsm host.
- * Runs a single-shot bounded AGX G15C hardware self-test on the BSP before
- * x86/x86_64 guest startup, then unconditionally powers the GPU off before
- * the guest executes or the Stage-1 MMIO guard activates.
+ * Modes 1-3 power off before guest startup. Mode 4 (paired RAM console or
+ * paired installed --live-status desktop) starts after MMIO guarding and
+ * retains the device only for BSP presents, failing closed to CPU fallback.
  *
- * No guest pointer, shader, command, or capability bit crosses to Windows.
+ * The separate triangle profile uses a bounded mailbox and no guest pointers.
  */
 static EFI_CPU_ARCH_PROTOCOL *G7AgxCpu;
 static BOOLEAN G7AgxRan;
 static BOOLEAN G7AgxAdmitted;
+static UINT64 G7AgxDramBase  = (1ULL << 40);
+static UINT64 G7AgxPhysLimit = (1ULL << 42);
+
+typedef struct {
+  UINT32        ChipId;
+  UINT32        BoardId;
+  UINT64        DramBase;
+  UINT64        PhysLimit;
+  UINT64        SgxMaxSize;
+  UINT64        AscSize;
+  CONST CHAR8  *GfxNubPath;
+  UINT32        MaxFbW;
+  UINT32        MaxFbH;
+  UINT32        ExpectedVcpus;
+  UINT8         Qualified;
+} G7_AGX_HOST_SOC_DESC;
+
+/* Mirrors firmware/agx/host/g7_agx_soc_contract.c without adding extra host
+ * imports or overlay header files (preserving EDK2 ABI & session.py digests). */
+static CONST G7_AGX_HOST_SOC_DESC G7AgxHostSocs[] = {
+  { 0x8103u, 0x26u, 0x800000000ULL,   (1ULL << 36), 0x2000000ULL, 0x6c000ULL, "/arm-io/gfx-asc/iop-gfx-nub",  8192u, 4608u,  8u, 0u },
+  { 0x6000u, 0x0au, 0x10000000000ULL, (1ULL << 42), 0x0100000ULL, 0x6c000ULL, "/arm-io/gfx-asc/iop-gfx-nub0", 8192u, 4608u, 10u, 0u },
+  { 0x6001u, 0x00u, 0x10000000000ULL, (1ULL << 42), 0x0100000ULL, 0x6c000ULL, "/arm-io/gfx-asc/iop-gfx-nub0", 8192u, 4608u, 10u, 0u },
+  { 0x8112u, 0x28u, 0x800000000ULL,   (1ULL << 36), 0x2000000ULL, 0x6c000ULL, "/arm-io/gfx-asc/iop-gfx-nub",  8192u, 4608u,  8u, 0u },
+  { 0x6020u, 0x04u, 0x10000000000ULL, (1ULL << 42), 0x0100000ULL, 0x6c000ULL, "/arm-io/gfx-asc/iop-gfx-nub0", 8192u, 4608u, 10u, 0u },
+  { 0x6021u, 0x00u, 0x10000000000ULL, (1ULL << 42), 0x0100000ULL, 0x6c000ULL, "/arm-io/gfx-asc/iop-gfx-nub0", 8192u, 4608u, 12u, 0u },
+  { 0x8122u, 0x00u, 0x10000000000ULL, (1ULL << 42), 0x2000000ULL, 0x6c000ULL, "/arm-io/gfx-asc/iop-gfx-nub",  8192u, 4608u,  8u, 0u },
+  { 0x6030u, 0x04u, 0x10000000000ULL, (1ULL << 42), 0x2000000ULL, 0x6c000ULL, "/arm-io/gfx-asc/iop-gfx-nub",  8192u, 4608u, 11u, 0u },
+  { 0x6031u, 0x46u, 0x10000000000ULL, (1ULL << 42), 0x2000000ULL, 0x6c000ULL, "/arm-io/gfx-asc/iop-gfx-nub0", 8192u, 4608u, 16u, 1u },
+  { 0x8132u, 0x00u, 0x10000000000ULL, (1ULL << 42), 0x2000000ULL, 0x88000ULL, "/arm-io/gfx-asc/iop-gfx-nub",  8192u, 4608u, 10u, 0u },
+  { 0x6040u, 0x04u, 0x10000000000ULL, (1ULL << 42), 0x2000000ULL, 0x88000ULL, "/arm-io/gfx-asc/iop-gfx-nub0", 8192u, 4608u, 14u, 0u },
+  { 0x6041u, 0x06u, 0x10000000000ULL, (1ULL << 42), 0x2000000ULL, 0x88000ULL, "/arm-io/gfx-asc/iop-gfx-nub0", 8192u, 4608u, 14u, 0u },
+  { 0x8142u, 0x24u, 0x10000000000ULL, (1ULL << 42), 0x1000000ULL, 0x88000ULL, "/arm-io/gfx-asc/iop-gfx-nub",  8192u, 4608u, 10u, 0u },
+  { 0x6050u, 0x0eu, 0x10000000000ULL, (1ULL << 42), 0x2000000ULL, 0x88000ULL, "/arm-io/gfx-asc/iop-gfx-nub",  8192u, 4608u, 18u, 0u },
+  { 0x8152u, 0x22u, 0x10000000000ULL, (1ULL << 42), 0x1000000ULL, 0x74000ULL, "/arm-io/gfx-asc/iop-gfx-nub",  8192u, 4608u, 12u, 0u }
+};
+
+static CONST G7_AGX_HOST_SOC_DESC *G7AgxHostSocLookup (UINT32 ChipId, UINT32 BoardId) {
+  CONST G7_AGX_HOST_SOC_DESC *Wildcard = NULL;
+  if (ChipId == 0u) return NULL;
+  for (UINTN i = 0; i < ARRAY_SIZE (G7AgxHostSocs); ++i) {
+    if (G7AgxHostSocs[i].ChipId != ChipId) continue;
+    if (BoardId == 0u || G7AgxHostSocs[i].BoardId == BoardId) return &G7AgxHostSocs[i];
+    if (G7AgxHostSocs[i].BoardId == 0u && Wildcard == NULL) Wildcard = &G7AgxHostSocs[i];
+  }
+  return Wildcard;
+}
+#if G7_AGX_MODE_ID == 4
+static UEFI_CSM_HOST_CTX *G7PresentHost;
+static BOOLEAN G7AgxAborting;
+extern int g7_agx_idle (void);
+#ifdef G7_ACCEL2D
+static BOOLEAN G7Accel2dReported;
+static BOOLEAN G7Accel2dFaulted;
+void g7_agx_log (const char *phase, UINT64 a, UINT64 b, UINT64 c);
+STATIC BOOLEAN G7PresentActive (VOID);
+STATIC BOOLEAN G7PresentReady (VOID);
+STATIC VOID G7PresentAbort (VOID);
+#ifdef G7_ZEROCOPY_SCANOUT
+#ifndef G7_2D_NO_FLOAT
+#define G7_2D_NO_FLOAT 1
+#endif
+#include "accel2d_abi.h"
+#include "g7_zerocopy_present.h"
+static struct g7_zc_state gG7ZcState;
+static uint32_t gG7ZcSeenVbeEpoch;
+static uint32_t gG7ZcSeenBar0Epoch;
+static CSM_BOOL G7ZeroCopyInit (CSM_MACHINE *M);
+static void G7ZeroCopyOnGuestBar0Write (CSM_MACHINE *M, uint64_t Gpa, uint64_t Bytes);
+static void G7ZeroCopyOnVbeModeOrPanChange (CSM_MACHINE *M);
+static int G7ZeroCopyOnAccel2dPrimaryBind (const struct g7_zc_primary_bind_desc *Desc);
+static int G7ZeroCopyOnAccel2dBatchRetired (CSM_MACHINE *M, uint32_t PrimarySurfId, uint64_t FenceSeq, uint64_t BatchStartCpuEpoch);
+static void G7ZeroCopyOnAccel2dSyncOp (uint32_t SyncOp, uint32_t SyncArg);
+static CSM_BOOL G7ZeroCopyCanEvictSlot (uint32_t SurfId);
+static int G7ZeroCopyOnSlotEvicted (uint32_t SurfId);
+static void G7ZeroCopyAbort (CSM_MACHINE *M);
+static void G7ZeroCopySyncMmioEpochs (CSM_MACHINE *M) {
+  if (!M) return;
+  uint32_t CurVbe  = __atomic_load_n (&M->Vga.G7Accel2d.ZcVbeEpoch, __ATOMIC_ACQUIRE);
+  uint32_t CurBar0 = __atomic_load_n (&M->Vga.G7Accel2d.ZcBar0Epoch, __ATOMIC_ACQUIRE);
+  if (CurVbe != gG7ZcSeenVbeEpoch) {
+    gG7ZcSeenVbeEpoch = CurVbe;
+    G7ZeroCopyOnVbeModeOrPanChange (M);
+  }
+  if (CurBar0 != gG7ZcSeenBar0Epoch) {
+    gG7ZcSeenBar0Epoch = CurBar0;
+    G7ZeroCopyOnGuestBar0Write (M, CSM_GPA_LFB_BASE, CSM_GPA_LFB_SIZE);
+  }
+}
+#endif
+#include "G7Accel2dService.inc"
+#endif
+#endif
 
 extern int g7_agx_start (const UINT64 *ranges);
 extern void g7_agx_stop (void);
@@ -101,9 +194,10 @@ UINT64 g7_agx_reserve (UINT64 bytes, UINT64 cached) {
   VOID *pool = AllocateAlignedReservedPages (EFI_SIZE_TO_PAGES (bytes), 0x4000);
   if (pool == NULL) return 0;
   UINT64 pa = (UINTN)pool;
-  if ((pa & 0x3fffULL) || pa < (1ULL << 40) || pa > (1ULL << 42) - bytes) return 0;
+  if ((pa & 0x3fffULL) || pa < G7AgxDramBase || bytes > G7AgxPhysLimit || pa > G7AgxPhysLimit - bytes) return 0;
   ZeroMem (pool, bytes);
-  /* Keep CPU-only host state in the cached tail, outside the Normal-NC DMA arena. */
+  /* The cached tail holds CPU state and, in mode 4, a dedicated surface
+   * cleaned before GPU ownership and invalidated after each retirement. */
   bytes -= cached;
   WriteBackInvalidateDataCacheRange (pool, bytes);
   if (g7_agx_map (pa, bytes, 3)) return 0;
@@ -116,14 +210,42 @@ static VOID G7AgxSelfTest (UEFI_CSM_HOST_CTX *H) {
   UINTN len = 0;
   const VOID *segments;
   dt_node_t *sgx, *asc;
+#if G7_AGX_MODE_ID != 4
   BOOLEAN hasDisposableHdd;
   BOOLEAN hasDisposableIso;
+#endif
 
   if (G7AgxRan) return;
   G7AgxRan = TRUE;
 
   g7_agx_log ("mode", (UINT64)G7_AGX_MODE_ID, 0, 0);
 
+#if G7_AGX_MODE_ID == 4
+  /* Both paired RAM trials and paired installed --live-status desktops
+   * require EL2 to advertise bit 29 (AGX regions validated and mapped)
+   * alongside bit 30 (paired standalone controller). Ordinary persistent
+   * builds omit bit 29 and fail closed to CPU presentation. */
+  if (!H || CsmGetVcpuId () != 0u || !H->Machine ||
+      !H->Machine->HwMmuEnabled || !H->Machine->Cpu.HwMmu ||
+      H->NumVcpus == 0u || H->NumVcpus > 64u || H->UsbHddBlk || !H->RamDiskHdd ||
+      H->CsmNicEnable || H->HostSnpReady || H->Iso.SizeBytes ||
+      !H->AuraXferBase || G7Source.XferBase != H->AuraXferBase ||
+      (MmioRead32 ((UINTN)H->AuraXferBase + AURORA_XFER_REG_FEATURES) &
+          (BIT29 | BIT30)) != (BIT29 | BIT30) ||
+      !H->Gop || !H->Gop->Mode || !H->FbBase || !H->FbIs30Bit || !H->FullHeightScale ||
+      !H->GopW || !H->GopH || H->GopW > H->FbStride ||
+      H->FbStride > 8192u || H->GopH > 4608u ||
+      (UINTN)H->FbStride * H->GopH * 4u > H->Gop->Mode->FrameBufferSize ||
+      G7Stop || !H->PowerSessionOpen || H->PowerReleased || H->PowerInvalidStreak ||
+#ifdef G7_COMBINED_PRESENT_TRIANGLE
+      H->Machine->Vga.G7TriangleState != 0u ||
+#endif
+      EFI_ERROR (gBS->LocateProtocol (&gEfiCpuArchProtocolGuid, NULL, (VOID **)&G7AgxCpu)) ||
+      !G7AgxCpu) {
+    g7_agx_log ("desktop-refused", H ? H->GopW : 0, H ? H->GopH : 0, H ? H->FbStride : 0);
+    return;
+  }
+#else
   /* Strict disposable single-CPU offline NT6 boot gate:
    * accept ONLY 1 vCPU, no USB/physical disk, offline (no NIC/SNP), active
    * Aura HvXfer, and either Glass7's volatile RAM-backed glass7.hdd or
@@ -142,23 +264,40 @@ static VOID G7AgxSelfTest (UEFI_CSM_HOST_CTX *H) {
     return;
   }
 
+#endif
   sgx = dt_get ("/arm-io/sgx");
   asc = dt_get ("/arm-io/gfx-asc");
   if (!sgx || !asc || !G7AgxProp ("/chosen", "chip-id", r, 4) ||
-      !G7AgxProp ("/chosen", "board-id", r + 1, 4) ||
-      r[0] != 0x6031ULL || r[1] != 0x46ULL ||
-      dt_node_reg (sgx, 0, r + 2, r + 3) ||
-      dt_node_reg (asc, 0, r + 4, r + 5)) {
+      !G7AgxProp ("/chosen", "board-id", r + 1, 4)) {
     g7_agx_log ("identity-refused", r[0], r[1], 0);
     return;
   }
+
+  CONST G7_AGX_HOST_SOC_DESC *Soc = G7AgxHostSocLookup ((UINT32)r[0], (UINT32)r[1]);
+  if (!Soc || !Soc->Qualified ||
+      dt_node_reg (sgx, 0, r + 2, r + 3) ||
+      dt_node_reg (asc, 0, r + 4, r + 5)) {
+    g7_agx_log ("identity-refused", r[0], r[1], Soc ? (UINT64)Soc->Qualified : 0ULL);
+    return;
+  }
+#if G7_AGX_MODE_ID == 4
+  if (H->NumVcpus != Soc->ExpectedVcpus ||
+      H->FbStride > Soc->MaxFbW || H->GopH > Soc->MaxFbH) {
+    g7_agx_log ("desktop-refused", H->GopW, H->GopH, H->FbStride);
+    return;
+  }
+#endif
+  G7AgxDramBase  = Soc->DramBase;
+  G7AgxPhysLimit = Soc->PhysLimit;
 
   /* Pinned T6031 G15C RTKit firmware identities (v27.2 / 26B123 and v27.3 / 26C60). */
   static CONST CHAR8 Uuids[][37] = {
     "87E2E970-B383-304E-BE0A-9D6888A8379B", "72FEEEBD-EBEE-3556-99FE-9CF5922235F2",
     "8F3FAA9A-E9D9-3C62-A89C-017299736C0E", "EB1A4C78-9AB9-36E9-93E7-E43A4A324BC1"
   };
-  const VOID *uuid = dt_get_prop ("/arm-io/gfx-asc/iop-gfx-nub0", "uuid", &len);
+  const VOID *uuid = dt_get_prop (Soc->GfxNubPath, "uuid", &len);
+  if (!uuid) uuid = dt_get_prop ("/arm-io/gfx-asc/iop-gfx-nub0", "uuid", &len);
+  if (!uuid) uuid = dt_get_prop ("/arm-io/gfx-asc/iop-gfx-nub", "uuid", &len);
   if (uuid && len == sizeof (Uuids[0])) {
     for (UINTN i = 0; i < ARRAY_SIZE (Uuids); ++i)
       if (CompareMem (uuid, Uuids[i], len) == 0) r[20] = i < 2 ? 41ULL : 60ULL;
@@ -168,8 +307,8 @@ static VOID G7AgxSelfTest (UEFI_CSM_HOST_CTX *H) {
     return;
   }
 
-  if (r[3] > 0x2000000ULL) r[3] = 0x2000000ULL;
-  if (r[5] > 0ULL && r[5] <= 0x6c000ULL) r[5] = (r[5] + 0x3fffULL) & ~0x3fffULL;
+  if (r[3] > Soc->SgxMaxSize) r[3] = Soc->SgxMaxSize;
+  if (r[5] > 0ULL && r[5] <= Soc->AscSize) r[5] = (r[5] + 0x3fffULL) & ~0x3fffULL;
   g7_agx_log ("windows", r[2], r[4], r[5]);
 
 #define G7_AGX_REGION(i, prefix) do { \
@@ -198,7 +337,138 @@ static VOID G7AgxSelfTest (UEFI_CSM_HOST_CTX *H) {
   g7_agx_log ("admitted", G7AgxAdmitted ? 1ULL : 0ULL, r[20], 0);
   if (G7AgxAdmitted) {
     int rc = g7_agx_run_selftest ();
+#if G7_AGX_MODE_ID == 4
+    if (rc == 0) {
+#ifdef G7_ACCEL2D
+      UINT32 Rc2d = G7Accel2dUefiInit (H->Machine);
+      if (Rc2d != G7_2D_OK) {
+        g7_agx_log ("accel2d-open-failed", Rc2d, 0, 0);
+        G7AgxAdmitted = FALSE;
+        g7_agx_stop ();
+        g7_agx_log ("selftest-done", (UINT64)G7_AGX_MODE_ID, 0ULL, (UINT64)Rc2d);
+        return;
+      }
+      UINT32 Verified2d = 0u;
+      g7_agx_2d_get_telemetry (NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, &Verified2d);
+#endif
+      G7PresentHost = H;
+#ifdef G7_COMBINED_PRESENT_TRIANGLE
+      g7_agx_log ("desktop-ready", H->GopW, H->GopH, H->FbStride);
+      H->Machine->Vga.G7TriangleState = G7_TRI_IDLE;
+      g7_agx_log ("triangle-ready", 128, 128, G7_TRI_MAX_DRAWS);
+#elif defined(G7_NATIVE_TRIANGLES)
+      H->Machine->Vga.G7TriangleState = G7_TRI_IDLE;
+      g7_agx_log ("triangle-ready", 128, 128, G7_TRI_MAX_DRAWS);
+#else
+      g7_agx_log ("desktop-ready", H->GopW, H->GopH, H->FbStride);
+#endif
+#ifdef G7_ACCEL2D
+      g7_agx_log ("accel2d-ready", G7_2D_POOL_MB, Verified2d, 0);
+#endif
+      return;
+    }
+    G7AgxAdmitted = FALSE;
+#endif
     g7_agx_stop ();
     g7_agx_log ("selftest-done", (UINT64)G7_AGX_MODE_ID, rc == 0 ? 1ULL : 0ULL, (UINT64)(UINT32)rc);
   }
 }
+
+#if G7_AGX_MODE_ID == 4
+STATIC VOID G7PresentAbort (VOID) {
+  if (CsmGetVcpuId () != 0u || G7AgxAborting) return;
+  G7AgxAborting = TRUE;
+  UEFI_CSM_HOST_CTX *Host = G7PresentHost;
+  G7PresentHost = NULL;
+  G7AgxAdmitted = FALSE;
+#ifdef G7_ACCEL2D
+  if (Host && !G7Accel2dReported) {
+    UINT32  Batches = 0u, Ops = 0u, Blt = 0u, Quad = 0u, Blur = 0u, SyncOps = 0u, Faults = 0u;
+    UINT64  GpuUs = 0ULL;
+    G7Accel2dReported = TRUE;
+    g7_agx_2d_get_telemetry (&Batches, &Ops, &Blt, &Quad, &Blur, &SyncOps, &Faults, &GpuUs, NULL);
+    DEBUG ((DEBUG_ERROR,
+            "[G72D] batches=%u ops=%u blt=%u quad=%u blur=%u sync=%u faults=%u gpu_us=%llu\r\n",
+            Batches, Ops, Blt, Quad, Blur, SyncOps, Faults, GpuUs));
+  }
+#endif
+  if (Host) {
+#if defined(G7_NATIVE_TRIANGLES) || defined(G7_ACCEL2D)
+    if (Host->Machine) {
+#ifdef G7_ACCEL2D
+      if (__atomic_load_n (&Host->Machine->Vga.G7Accel2d.Status, __ATOMIC_ACQUIRE) != G7_2D_STATUS_DISABLED) {
+        if (__atomic_load_n (&Host->Machine->Vga.G7Accel2d.LastErr, __ATOMIC_ACQUIRE) == G7_2D_OK) {
+          __atomic_store_n (&Host->Machine->Vga.G7Accel2d.LastErr, G7_2D_ERR_GPU_FAULT, __ATOMIC_RELEASE);
+        }
+        __atomic_store_n (&Host->Machine->Vga.G7Accel2d.Status, G7_2D_STATUS_FAULT, __ATOMIC_RELEASE);
+      }
+#endif
+      CsmDevLock (Host->Machine);
+#ifdef G7_NATIVE_TRIANGLES
+      Host->Machine->Vga.G7TriangleState = G7_TRI_FAULT;
+#endif
+#ifdef G7_ACCEL2D
+      if (__atomic_load_n (&Host->Machine->Vga.G7Accel2d.Status, __ATOMIC_RELAXED) != G7_2D_STATUS_DISABLED) {
+        if (__atomic_load_n (&Host->Machine->Vga.G7Accel2d.LastErr, __ATOMIC_RELAXED) == G7_2D_OK) {
+          __atomic_store_n (&Host->Machine->Vga.G7Accel2d.LastErr, G7_2D_ERR_GPU_FAULT, __ATOMIC_RELEASE);
+        }
+        __atomic_store_n (&Host->Machine->Vga.G7Accel2d.Status, G7_2D_STATUS_FAULT, __ATOMIC_RELEASE);
+      }
+#endif
+      CsmDevUnlock (Host->Machine);
+    }
+#endif
+    Host->LastFrameValid = FALSE;
+    Host->LastPresentW = 0;
+    Host->LastPresentH = 0;
+  }
+#ifdef G7_ZEROCOPY_SCANOUT
+  G7ZeroCopyAbort (Host ? Host->Machine : NULL);
+#endif
+  g7_agx_stop ();
+  G7AgxAborting = FALSE;
+}
+
+/* Side-effect-free readiness query for telemetry (e.g. PollLegacyPower HVC). */
+STATIC BOOLEAN G7PresentActive (VOID) {
+  return G7PresentHost != NULL && G7AgxAdmitted && CsmGetVcpuId () == 0u &&
+         !G7Stop && G7PresentHost->PowerSessionOpen &&
+         !G7PresentHost->PowerReleased && !G7PresentHost->PowerInvalidStreak
+#ifdef G7_ACCEL2D
+         && !G7Accel2dFaulted
+#endif
+         ;
+}
+
+STATIC BOOLEAN G7PresentReady (VOID) {
+  if (!G7PresentHost || CsmGetVcpuId () != 0u) return FALSE;
+  if (G7PresentActive ()) return TRUE;
+  G7PresentAbort ();
+  return FALSE;
+}
+
+#ifdef G7_NATIVE_TRIANGLES
+#include "G7TriangleService.inc"
+#endif
+STATIC VOID G7PresentService (VOID) {
+  STATIC UINT64 Last;
+  if (!G7PresentReady ()) return;
+#ifdef G7_NATIVE_TRIANGLES
+  G7TriangleService (G7PresentHost->Machine);
+  if (!G7PresentHost) return;
+#endif
+#ifdef G7_ACCEL2D
+  if (G7PresentHost && G7PresentHost->Machine) {
+    G7Accel2dService (G7PresentHost->Machine);
+    if (!G7PresentHost) return;
+  }
+#endif
+  UINT64 Now = G7PowerNowNs (G7PresentHost);
+  if (Now >= Last && Now - Last < 50000000ULL) return;
+  Last = Now;
+  if (g7_agx_idle ()) {
+    g7_agx_log ("idle-fault", 0, 0, 0);
+    G7PresentAbort ();
+  }
+}
+#endif

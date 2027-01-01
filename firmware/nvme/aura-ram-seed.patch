@@ -1,0 +1,25 @@
+--- a/src/hv/windows/hv_xfer.h
++++ b/src/hv/windows/hv_xfer.h
+@@ -120,3 +120,4 @@
+ bool hv_g7_prepare(void);
++bool hv_g7_stage_seed(const char *spec);
+ void hv_g7_dvfs_sample(void);
+ bool hv_g7_present_mapped(void);
+--- a/src/payload.c
++++ b/src/payload.c
+@@ -20,3 +20,4 @@
+ #include "hv/windows/hv_sep_j804.h"
+ #include "hv/windows/hv_trial.h"
++#include "hv/windows/hv_xfer.h"
+ #endif
+@@ -955,5 +956,10 @@
+         hv_s2r_extoff_boot();
++        if (!hv_g7_stage_seed(winmu_spec)) {
++            rust_free_image(mu_img, mu_alloc_size);
++            nvme_shutdown();
++            return -1;
++        }
+         /* From here the PMU note says how far the start got. */
+         pmu_set_win_note(PMU_WIN_START_STORAGE);
+         if (!nvme_shutdown()) {
+             rust_free_image(mu_img, mu_alloc_size);

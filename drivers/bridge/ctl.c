@@ -264,7 +264,10 @@ static void inspect_service_readonly(void) {
 
 static int inspect(void) {
     GXP_INFO info;
-    DWORD n = 0;
+    GXP_BOARD_CAPS caps;
+    DWORD n = 0, cn = 0;
+    int caps_ok = 0;
+    const GXP_BOARD_DESC *bd;
     HANDLE h = CreateFileA(GXP_PATH, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
                            NULL, OPEN_EXISTING, 0, NULL);
     if (h == INVALID_HANDLE_VALUE) {
@@ -273,14 +276,33 @@ static int inspect(void) {
         emit_error_hint(err);
         return 1;
     }
-    int ok = DeviceIoControl(h, GXP_IOCTL_INFO, NULL, 0, &info, sizeof info, &n, NULL) &&
-             n == sizeof info && info.size == n && info.version == GXP_VERSION &&
-             GxpBridgeBoard(info.chip, info.board) &&
-             !(info.capabilities & ~G7_SERVED_CAPS_MASK);
+    int info_ok = DeviceIoControl(h, GXP_IOCTL_INFO, NULL, 0, &info, sizeof info, &n, NULL) &&
+                  n == sizeof info && info.size == n && info.version == GXP_VERSION &&
+                  !(info.capabilities & ~G7_SERVED_CAPS_MASK);
+    if (info_ok) {
+        caps_ok = DeviceIoControl(h, GXP_IOCTL_BOARD_CAPS, NULL, 0, &caps, sizeof caps, &cn, NULL) &&
+                  cn == sizeof caps && caps.size == cn && caps.version == GXP_VERSION;
+    }
     CloseHandle(h);
-    if (!ok) { line("bridge=invalid"); return 1; }
+    if (!info_ok || !GxpBridgeBoardEx(info.chip, info.board, caps_ok ? caps.flags : 0u)) {
+        line("bridge=invalid");
+        return 1;
+    }
     numbers("bridge=ready abi=%lu chip=%04lx board=%02lx offered=%02lx",
             info.version, info.chip, info.board, info.capabilities);
+    bd = GxpLookupBoard(info.chip, info.board);
+    {
+        const char *slug = bd ? bd->slug : "unknown";
+        ULONG qual = caps_ok ? caps.qual : (ULONG)(bd ? bd->qual : (unsigned long)GXP_QUAL_UNVERIFIED);
+        ULONG fans = caps_ok ? caps.fan_count : (ULONG)(bd ? bd->fan_count : 0u);
+        ULONG gpu_gen = caps_ok ? caps.gpu_gen : (ULONG)(bd ? bd->gpu_gen : 0u);
+        ULONG gpu_var = caps_ok ? caps.gpu_variant : (ULONG)(bd ? bd->gpu_variant : 0u);
+        ULONG bcaps = caps_ok ? caps.board_caps : (ULONG)(bd ? bd->board_caps : 0u);
+        ULONG bflags = caps_ok ? caps.flags : 0u;
+        int gch = (gpu_var >= (ULONG)'A' && gpu_var <= (ULONG)'Z') ? (int)gpu_var : (int)'?';
+        numbers("board=%s qual=%s fans=%lu gpu=G%lu%c caps=%02lx flags=%02lx",
+                slug, GxpQualName(qual), fans, gpu_gen, gch, bcaps, bflags);
+    }
     return 0;
 }
 

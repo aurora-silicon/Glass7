@@ -1,0 +1,418 @@
+--- a/AuroraCsmHwMmu.c
++++ b/AuroraCsmHwMmu.c
+@@ -317,9 +317,14 @@
+ // Clear all local/user/non-global shadow mappings & advance rolling 16-bit ASID.
+ // Keeps GlobalPool (PTE.G == 1 kernel mappings with nG=0) 100% intact & hot in HW TLB!
+ static void HwMmuResetLocal(CSM_HWMMU_STATE *S) {
+-  // 1. Clear any non-global leaves (e.g. win32k session space) inside KernL0[0..255]
++  // 1. Clear only still-valid non-global (nG=1) leaves/blocks inside KernL0[0..255].
++  //    Never zero a slot that INVLPG or a 2 MiB split has since replaced with an nG=0
++  //    global descriptor or an L2->L3 table descriptor (bit 11 == 0 on both).
+   for (CSM_U32 i = 0; i < S->NonGlobalKernCount; i++) {
+-    *S->NonGlobalKernPtes[i] = 0ULL;
++    CSM_U64 *Slot = S->NonGlobalKernPtes[i];
++    if ((*Slot & ((1ULL << 11) | 1ULL)) == ((1ULL << 11) | 1ULL)) {
++      *Slot = 0ULL;
++    }
+   }
+   S->NonGlobalKernCount = 0u;
+
+@@ -357,10 +362,11 @@
+   }
+
+   // 5. Advance rolling ASID pair (zero TLBI until 16-bit ASID wraps every ~32K CR3 switches!)
++  //    Preserve S->HasGlobalMapped: KernL0[0..255] still holds live nG=0 global PTEs that
++  //    the hardware walker refills without faulting, so future HwMmuResetAll() must still TLBI.
+   if (S->KernAsid + 2u >= S->AsidMax) {
+     S->KernAsid        = 1u;
+     S->UserAsid        = 2u;
+-    S->HasGlobalMapped = CSM_FALSE;
+     HwTlbiVmalle1();
+     S->LoadedTtbr1     = 0ULL;
+   } else {
+@@ -503,7 +509,8 @@
+   if (IsGlobalKern) {
+     S->HasGlobalMapped = CSM_TRUE;
+   }
+-  if (UseGlobalPool && !IsGlobalKern && OldD2 == 0ULL) {
++  if (UseGlobalPool && !IsGlobalKern &&
++      (OldD2 & ((1ULL << 11) | 1ULL)) != ((1ULL << 11) | 1ULL)) {
+     S->NonGlobalKernPtes[S->NonGlobalKernCount++] = &L2[I2];
+   }
+   if (Writable) {
+@@ -511,12 +518,13 @@
+     else               { MarkBloom2M(S->LocalWrittenBloom, Phys2M);  S->LocalWrittenAny  = CSM_TRUE; }
+   }
+
+-  L2[I2] = NewBlk;
+   if ((OldD2 & 1ULL) != 0ULL) {
+-    HwTlbiVaae1(Shadow2M);
+-  } else {
+-    __asm__ volatile ("dsb ishst" : : : "memory");
++    // ARMv8 Break-Before-Make: invalidate 2 MiB block (and any sub-block TLB entries) before install
++    L2[I2] = 0ULL;
++    HwTlbiVmalle1();
+   }
++  L2[I2] = NewBlk;
++  __asm__ volatile ("dsb ishst" : : : "memory");
+   S->StatSuperFills++;
+   return CSM_TRUE;
+ }
+@@ -574,9 +582,9 @@
+     L3 = UseGlobalPool ? AllocGlobalPtPage(S) : AllocLocalPtPage(S);
+     if (!L3) return CSM_FALSE;
+     if (WasBlk) {
+-      // ARMv8 Break-Before-Make: replace 2 MiB block with L3 table cleanly
++      // ARMv8 Break-Before-Make: flush 2 MiB block (and any sub-block TLB entries) before L3 table
+       L2[I2] = 0ULL;
+-      HwTlbiVaae1(ShadowVa & ~0x1FFFFFULL);
++      HwTlbiVmalle1();
+     }
+     L2[I2] = ((CSM_U64)(CSM_SIZE)L3 & 0x0000FFFFFFFFF000ULL) | 0x3ULL;
+   }
+@@ -604,7 +612,8 @@
+   if (IsGlobalKern) {
+     S->HasGlobalMapped = CSM_TRUE;
+   }
+-  if (UseGlobalPool && !IsGlobalKern && OldPte == 0ULL) {
++  if (UseGlobalPool && !IsGlobalKern &&
++      (OldPte & ((1ULL << 11) | 1ULL)) != ((1ULL << 11) | 1ULL)) {
+     S->NonGlobalKernPtes[S->NonGlobalKernCount++] = &L3[I3];
+   }
+   if (Writable && GuestPhysPage != ~0ULL) {
+@@ -617,17 +626,16 @@
+     }
+   }
+
++  if ((OldPte & 1ULL) != 0ULL) {
++    // ARMv8 Break-Before-Make: clear valid entry & shoot down local TLB line before installing NewPte
++    L3[I3] = 0ULL;
++    HwTlbiVaae1(ShadowVa);
++  }
+   L3[I3] = NewPte;
+   if (L3Out) {
+     *L3Out = L3;
+   }
+-  if ((OldPte & 1ULL) != 0ULL) {
+-    // Upgrading existing valid RO entry -> RW (Dirty bit promotion): shoot down local TLB line
+-    HwTlbiVaae1(ShadowVa);
+-  } else {
+-    // Invalid -> valid translation fault: ARMv8 guarantees invalid PTEs are never cached in TLB!
+-    __asm__ volatile ("dsb ishst" : : : "memory");
+-  }
++  __asm__ volatile ("dsb ishst" : : : "memory");
+   return CSM_TRUE;
+ }
+
+@@ -972,7 +980,7 @@
+         if (k == I3 || L3[k] != 0ULL) continue;
+         CSM_U64 SibShadow = Shadow2M | ((CSM_U64)k << 12);
+         if (SibShadow == 0xFFFFFFFFFFFFF000ULL || SibShadow == 0xFFFF7FFFFFFFF000ULL) continue;
+-        CSM_U64 SibGuestPte = __atomic_load_n(&PrefillPt64[k], __ATOMIC_RELAXED);
++        CSM_U64 SibGuestPte = __atomic_load_n(&PrefillPt64[k], __ATOMIC_ACQUIRE);
+         // Require Present (bit 0) AND Accessed (bit 5) ALREADY set in guest PT!
+         if ((SibGuestPte & 0x21ULL) != 0x21ULL) continue;
+         if (Cpl3 && (!PrefillUpperUser || (SibGuestPte & 4ULL) == 0ULL)) continue;
+@@ -1491,7 +1499,7 @@
+       *NeedResetAllOut = CSM_TRUE; // Originated from 1 GiB huge page
+     } else {
+       L2[I2] = 0ULL;
+-      HwTlbiVaae1(ShadowVa & ~0x1FFFFFULL);
++      HwTlbiVmalle1();
+     }
+     return;
+   }
+--- a/AuroraCsmJitA64.c
++++ b/AuroraCsmJitA64.c
+@@ -3680,7 +3680,7 @@
+         EmitLoadGpr(E, A64_X17, M.Reg, Size, HasRex);
+         if (HasLock) {
+           EmitBailIfUnaligned(E, A64_X5, Size);
+-          if (!E->TsoActive) EmitDmbIsh(E);
++          EmitDmbIsh(E);
+           CSM_U32 LoopTop = E->Pos;
+           EmitLdaxr(E, SzCode, A64_X0, A64_X5);
+           EmitCmpReg(E, Is64Op, A64_X1, A64_X0);
+@@ -3699,7 +3699,7 @@
+             EmitClrex(E);
+           }
+           PatchBranchTo(E, BrMatched, FIX_B, E->Pos);
+-          if (!E->TsoActive) EmitDmbIsh(E);
++          EmitDmbIsh(E);
+           EmitAluOp(E, 7u, Size, A64_X3, A64_X1, A64_X0);
+           EmitCmpReg(E, Is64Op, A64_X1, A64_X0);
+           CSM_U32 BrEq = E->Pos;
+@@ -3740,7 +3740,7 @@
+       EmitTlbLookup(E, 16u, CSM_TRUE);
+       EmitBailIfUnaligned(E, A64_X5, 16u); // #GP(0) if not 16-byte aligned
+       EmitEnsureFlagsClean(E);
+-      if (!E->TsoActive) EmitDmbIsh(E);
++      if (HasLock || !E->TsoActive) EmitDmbIsh(E);
+
+       CSM_U32 LoopTop = E->Pos;
+       EmitLdaxp64(E, A64_X0, A64_X1, A64_X5); // X0=mem.lo, X1=mem.hi
+@@ -3751,7 +3751,7 @@
+       EmitCbzRel(E, CSM_TRUE, CSM_TRUE, A64_X2, 0); // CBNZ -> mismatch
+       EmitStlxp64(E, A64_X4, A64_X27, A64_X25, A64_X5); // store RBX(lo), RCX(hi)
+       EmitCbzRel(E, CSM_FALSE, CSM_TRUE, A64_X4, (CSM_S32)LoopTop - (CSM_S32)E->Pos);
+-      if (!E->TsoActive) EmitDmbIsh(E);
++      if (HasLock || !E->TsoActive) EmitDmbIsh(E);
+       // Equal: ZF = 1
+       EmitMovz(E, CSM_FALSE, A64_X2, 1u, 0);
+       EmitBfi(E, CSM_TRUE, A64_X23, A64_X2, 6u, 1u);
+@@ -3766,7 +3766,7 @@
+       } else {
+         EmitClrex(E);
+       }
+-      if (!E->TsoActive) EmitDmbIsh(E);
++      if (HasLock || !E->TsoActive) EmitDmbIsh(E);
+       EmitMovReg(E, CSM_TRUE, A64_X24, A64_X0); // RAX = mem.lo
+       EmitMovReg(E, CSM_TRUE, A64_X26, A64_X1); // RDX = mem.hi
+       EmitBfi(E, CSM_TRUE, A64_X23, A64_XZR, 6u, 1u); // ZF = 0
+@@ -3801,13 +3801,13 @@
+         EmitLoadGpr(E, A64_X1, M.Reg, Size, HasRex);
+         if (HasLock) {
+           EmitBailIfUnaligned(E, A64_X5, Size);
+-          if (!E->TsoActive) EmitDmbIsh(E);
++          EmitDmbIsh(E);
+           CSM_U32 LoopTop = E->Pos;
+           EmitLdaxr(E, SzCode, A64_X0, A64_X5);
+           EmitAddReg(E, Is64Op, CSM_FALSE, A64_X3, A64_X0, A64_X1, A64_SH_LSL, 0);
+           EmitStlxr(E, SzCode, A64_X4, A64_X3, A64_X5);
+           EmitCbzRel(E, CSM_FALSE, CSM_TRUE, A64_X4, (CSM_S32)LoopTop - (CSM_S32)E->Pos);
+-          if (!E->TsoActive) EmitDmbIsh(E);
++          EmitDmbIsh(E);
+           EmitAluOp(E, 0u, Size, A64_X3, A64_X0, A64_X1);
+         } else {
+           EmitHostLoad(E, A64_X0, Size);
+@@ -3906,7 +3906,7 @@
+         EmitTlbLookup(E, 1u, Kind != 0u);
+         if (HasLock) {
+           // Byte-granularity LDAXRB/STLXRB is always aligned and 100% SMP-atomic!
+-          if (!E->TsoActive) EmitDmbIsh(E);
++          EmitDmbIsh(E);
+           CSM_U32 LoopTop = E->Pos;
+           EmitLdaxr(E, 0u, A64_X0, A64_X5);
+           if (Kind == 1u) EmitOrrReg(E, CSM_FALSE, A64_X1, A64_X0, A64_X3);
+@@ -3914,7 +3914,7 @@
+           else EmitEorReg(E, CSM_FALSE, A64_X1, A64_X0, A64_X3, A64_SH_LSL, 0);
+           EmitStlxr(E, 0u, A64_X4, A64_X1, A64_X5);
+           EmitCbzRel(E, CSM_FALSE, CSM_TRUE, A64_X4, (CSM_S32)LoopTop - (CSM_S32)E->Pos);
+-          if (!E->TsoActive) EmitDmbIsh(E);
++          EmitDmbIsh(E);
+         } else {
+           EmitHostLoad(E, A64_X0, 1u);
+           if (Kind != 0u) {
+@@ -4704,12 +4704,12 @@
+       EmitTlbLookup(E, Size, CSM_TRUE);
+       EmitBailIfUnaligned(E, A64_X5, Size);
+       EmitLoadGpr(E, A64_X1, M.Reg, Size, HasRex);
+-      if (!E->TsoActive) EmitDmbIsh(E);
++      EmitDmbIsh(E);
+       CSM_U32 LoopTop = E->Pos;
+       EmitLdaxr(E, SzCode, A64_X0, A64_X5);
+       EmitStlxr(E, SzCode, A64_X4, A64_X1, A64_X5);
+       EmitCbzRel(E, CSM_FALSE, CSM_TRUE, A64_X4, (CSM_S32)LoopTop - (CSM_S32)E->Pos);
+-      if (!E->TsoActive) EmitDmbIsh(E);
++      EmitDmbIsh(E);
+       EmitStoreGpr(E, A64_X0, M.Reg, Size, HasRex);
+     }
+     *InsnLenOut = Pos;
+@@ -5497,7 +5497,7 @@
+           CSM_U32  SzCode = Is64Op ? 3u : 2u;
+           EmitBailIfUnaligned(E, A64_X5, Size);
+           if (AluOp == 2u || AluOp == 3u) EmitEnsureFlagsClean(E);
+-          if (!E->TsoActive) EmitDmbIsh(E);
++          EmitDmbIsh(E);
+           CSM_U32 LoopTop = E->Pos;
+           EmitLdaxr(E, SzCode, A64_X0, A64_X5);
+           if (AluOp == 0u)      EmitAddReg(E, Is64Op, CSM_FALSE, A64_X3, A64_X0, A64_X1, A64_SH_LSL, 0);
+@@ -5509,7 +5509,7 @@
+           else                  EmitEorReg(E, Is64Op, A64_X3, A64_X0, A64_X1, A64_SH_LSL, 0);
+           EmitStlxr(E, SzCode, A64_X4, A64_X3, A64_X5);
+           EmitCbzRel(E, CSM_FALSE, CSM_TRUE, A64_X4, (CSM_S32)LoopTop - (CSM_S32)E->Pos);
+-          if (!E->TsoActive) EmitDmbIsh(E);
++          EmitDmbIsh(E);
+           EmitAluOp(E, AluOp, Size, A64_X3, A64_X0, A64_X1);
+         } else {
+           EmitHostLoad(E, A64_X0, Size);
+@@ -5574,7 +5574,7 @@
+         CSM_U32  SzCode = Is64Op ? 3u : 2u;
+         EmitBailIfUnaligned(E, A64_X5, Size);
+         if (AluOp == 2u || AluOp == 3u) EmitEnsureFlagsClean(E);
+-        if (!E->TsoActive) EmitDmbIsh(E);
++        EmitDmbIsh(E);
+         CSM_U32 LoopTop = E->Pos;
+         EmitLdaxr(E, SzCode, A64_X0, A64_X5);
+         if (AluOp == 0u)      EmitAddReg(E, Is64Op, CSM_FALSE, A64_X3, A64_X0, A64_X1, A64_SH_LSL, 0);
+@@ -5586,7 +5586,7 @@
+         else                  EmitEorReg(E, Is64Op, A64_X3, A64_X0, A64_X1, A64_SH_LSL, 0);
+         EmitStlxr(E, SzCode, A64_X4, A64_X3, A64_X5);
+         EmitCbzRel(E, CSM_FALSE, CSM_TRUE, A64_X4, (CSM_S32)LoopTop - (CSM_S32)E->Pos);
+-        if (!E->TsoActive) EmitDmbIsh(E);
++        EmitDmbIsh(E);
+         EmitAluOp(E, AluOp, Size, A64_X3, A64_X0, A64_X1);
+       } else {
+         EmitHostLoad(E, A64_X0, Size);
+@@ -6200,14 +6200,14 @@
+         EmitCalcEa(E, &M, AddrSize, NextRip, SegPrefix, CSM_TRUE);
+         EmitTlbLookup(E, Size, CSM_TRUE);
+         EmitBailIfUnaligned(E, A64_X5, Size);
+-        if (!E->TsoActive) EmitDmbIsh(E);
++        EmitDmbIsh(E);
+         CSM_U32 LoopTop = E->Pos;
+         EmitLdaxr(E, SzCode, A64_X0, A64_X5);
+         if (IsDec) EmitSubImm12(E, Is64Op, CSM_FALSE, A64_X3, A64_X0, 1u, CSM_FALSE);
+         else       EmitAddImm12(E, Is64Op, CSM_FALSE, A64_X3, A64_X0, 1u, CSM_FALSE);
+         EmitStlxr(E, SzCode, A64_X4, A64_X3, A64_X5);
+         EmitCbzRel(E, CSM_FALSE, CSM_TRUE, A64_X4, (CSM_S32)LoopTop - (CSM_S32)E->Pos);
+-        if (!E->TsoActive) EmitDmbIsh(E);
++        EmitDmbIsh(E);
+         if ((E->LiveFlags & X86_FLAGS_OSZAP) != 0u) {
+           CSM_BOOL DummyPrevCf = CSM_FALSE;
+           JitPreserveCfForIncDec(E, CSM_FALSE, &DummyPrevCf);
+--- a/AuroraCsmCpu.c
++++ b/AuroraCsmCpu.c
+@@ -735,6 +735,14 @@
+   return CSM_FALSE;
+ }
+
++static inline void AtomicFullFence(void) {
++#if defined(__aarch64__) || defined(_M_ARM64)
++  __asm__ volatile ("dmb ish" ::: "memory");
++#else
++  __atomic_thread_fence(__ATOMIC_SEQ_CST);
++#endif
++}
++
+ static inline CSM_U64 AtomicLoadVal(const CSM_U8 *Ptr, CSM_U32 Size) {
+   switch (Size) {
+     case 1u: return (CSM_U64)__atomic_load_n((const volatile CSM_U8 *)Ptr, __ATOMIC_ACQUIRE);
+@@ -745,36 +753,40 @@
+ }
+
+ static inline CSM_BOOL AtomicCasVal(CSM_U8 *Ptr, CSM_U32 Size, CSM_U64 *Expected, CSM_U64 Desired) {
++  CSM_BOOL Ok;
++  AtomicFullFence();
+   switch (Size) {
+     case 1u: {
+       CSM_U8 E = (CSM_U8)*Expected;
+-      CSM_BOOL Ok = __atomic_compare_exchange_n((volatile CSM_U8 *)Ptr, &E, (CSM_U8)Desired,
+-                                                CSM_FALSE, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
++      Ok = __atomic_compare_exchange_n((volatile CSM_U8 *)Ptr, &E, (CSM_U8)Desired,
++                                       CSM_FALSE, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+       *Expected = (CSM_U64)E;
+-      return Ok;
++      break;
+     }
+     case 2u: {
+       CSM_U16 E = (CSM_U16)*Expected;
+-      CSM_BOOL Ok = __atomic_compare_exchange_n((volatile CSM_U16 *)Ptr, &E, (CSM_U16)Desired,
+-                                                CSM_FALSE, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
++      Ok = __atomic_compare_exchange_n((volatile CSM_U16 *)Ptr, &E, (CSM_U16)Desired,
++                                       CSM_FALSE, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+       *Expected = (CSM_U64)E;
+-      return Ok;
++      break;
+     }
+     case 4u: {
+       CSM_U32 E = (CSM_U32)*Expected;
+-      CSM_BOOL Ok = __atomic_compare_exchange_n((volatile CSM_U32 *)Ptr, &E, (CSM_U32)Desired,
+-                                                CSM_FALSE, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
++      Ok = __atomic_compare_exchange_n((volatile CSM_U32 *)Ptr, &E, (CSM_U32)Desired,
++                                       CSM_FALSE, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+       *Expected = (CSM_U64)E;
+-      return Ok;
++      break;
+     }
+     default: {
+       CSM_U64 E = *Expected;
+-      CSM_BOOL Ok = __atomic_compare_exchange_n((volatile CSM_U64 *)Ptr, &E, Desired,
+-                                                CSM_FALSE, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
++      Ok = __atomic_compare_exchange_n((volatile CSM_U64 *)Ptr, &E, Desired,
++                                       CSM_FALSE, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+       *Expected = E;
+-      return Ok;
++      break;
+     }
+   }
++  AtomicFullFence();
++  return Ok;
+ }
+
+ // ---------------------------------------------------------------------------
+@@ -1810,9 +1822,11 @@
+         if (Lock && BtKind != 0u && AtomicResolveRam(M, Mrm.Seg, Addr, 1u, &Hp, &Phys, &Faulted)) {
+           CSM_U8 Mask = (CSM_U8)(1u << BitInByte);
+           CSM_U8 Old;
++          AtomicFullFence();
+           if (BtKind == 1u)      Old = __atomic_fetch_or((volatile CSM_U8 *)Hp, Mask, __ATOMIC_ACQ_REL);
+           else if (BtKind == 2u) Old = __atomic_fetch_and((volatile CSM_U8 *)Hp, (CSM_U8)~Mask, __ATOMIC_ACQ_REL);
+           else                   Old = __atomic_fetch_xor((volatile CSM_U8 *)Hp, Mask, __ATOMIC_ACQ_REL);
++          AtomicFullFence();
+           CsmSmcNotifyWrite(M, Phys, 1u);
+           CSM_U64 Bit = ((CSM_U64)Old >> BitInByte) & 1ULL;
+           Cpu->Rflags = (Cpu->Rflags & ~X86_FLAG_CF) | (Bit ? X86_FLAG_CF : 0ULL);
+@@ -1910,6 +1924,9 @@
+           }
+         }
+         if (Mrm.RawReg >= 5u) {  // LFENCE / MFENCE / SFENCE
++          if (M->NumVcpus > 1u && (Mrm.RawReg == 6u || !Cpu->TsoActive)) {
++            AtomicFullFence();
++          }
+           return CSM_TRUE;
+         }
+         CsmRaiseException(M, X86_EXC_UD, CSM_FALSE, 0);
+@@ -2193,8 +2210,11 @@
+           if (AtomicResolveRam(M, Mrm.Seg, Ea, 16u, &Hp, &Phys, &Faulted)) {
+             unsigned __int128 Exp = ((unsigned __int128)Cpu->Regs[X86_RDX] << 64) | Cpu->Regs[X86_RAX];
+             unsigned __int128 Rep128 = ((unsigned __int128)Cpu->Regs[X86_RCX] << 64) | Cpu->Regs[X86_RBX];
+-            if (__atomic_compare_exchange_n((volatile unsigned __int128 *)Hp, &Exp, Rep128,
+-                                            CSM_FALSE, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
++            AtomicFullFence();
++            CSM_BOOL Swapped = __atomic_compare_exchange_n((volatile unsigned __int128 *)Hp, &Exp, Rep128,
++                                                           CSM_FALSE, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
++            AtomicFullFence();
++            if (Swapped) {
+               CsmSmcNotifyWrite(M, Phys, 16u);
+               Cpu->Rflags |= X86_FLAG_ZF;
+             } else {
+@@ -3491,12 +3511,38 @@
+           break;
+         }
+         case 2: {  // NOT (no flags!)
++          if (Lock && Mrm.IsMem) {
++            CSM_U8 *Hp = NULL; CSM_U64 Phys = 0ULL; CSM_BOOL Faulted = CSM_FALSE;
++            if (AtomicResolveRam(M, Mrm.Seg, ResolveEa(&Mrm, CurRip, AddrSize), Sz, &Hp, &Phys, &Faulted)) {
++              CSM_U64 Old = AtomicLoadVal(Hp, Sz);
++              for (;;) {
++                if (AtomicCasVal(Hp, Sz, &Old, (~Old) & SizeMask(Sz))) break;
++              }
++              CsmSmcNotifyWrite(M, Phys, Sz);
++              break;
++            }
++            if (Faulted) break;
++          }
+           CSM_U64 Val;
+           if (!ReadRm(M, &Mrm, CurRip, AddrSize, Sz, HasRex, &Val)) break;
+           WriteRm(M, &Mrm, CurRip, AddrSize, Sz, HasRex, (~Val) & SizeMask(Sz));
+           break;
+         }
+         case 3: {  // NEG
++          if (Lock && Mrm.IsMem) {
++            CSM_U8 *Hp = NULL; CSM_U64 Phys = 0ULL; CSM_BOOL Faulted = CSM_FALSE;
++            if (AtomicResolveRam(M, Mrm.Seg, ResolveEa(&Mrm, CurRip, AddrSize), Sz, &Hp, &Phys, &Faulted)) {
++              CSM_U64 Old = AtomicLoadVal(Hp, Sz);
++              for (;;) {
++                CSM_U64 Res = (0ULL - Old) & SizeMask(Sz);
++                if (AtomicCasVal(Hp, Sz, &Old, Res)) break;
++              }
++              CsmSmcNotifyWrite(M, Phys, Sz);
++              DoAlu(Cpu, 5u, 0ULL, Old, Sz);
++              break;
++            }
++            if (Faulted) break;
++          }
+           CSM_U64 Val;
+           if (!ReadRm(M, &Mrm, CurRip, AddrSize, Sz, HasRex, &Val)) break;
+           CSM_U64 Res = DoAlu(Cpu, 5u, 0ULL, Val, Sz);
