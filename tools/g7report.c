@@ -33,13 +33,24 @@ static int query(HANDLE h, DWORD ioctl, void *data, DWORD size) {
     return DeviceIoControl(h, ioctl, NULL, 0, data, size, &got, NULL) && got == size;
 }
 
-static DWORD sample(HANDLE h) {
+static DWORD required_smc_mask(DWORD fan_count, DWORD board_caps) {
+    /* B_SOC (0x10) always; B_BATT (0x01) iff battery; B_F0 (0x40) iff >=1 fan; B_F1 (0x80) iff >=2 fans.
+     * On J516c (2 fans + battery), this produces 0xD1 identically. */
+    DWORD mask = 0x10u;
+    if (board_caps & GXP_BOARD_CAP_BATTERY) mask |= 0x01u;
+    if (fan_count >= 1u) mask |= 0x40u;
+    if (fan_count >= 2u) mask |= 0x80u;
+    return mask;
+}
+
+static DWORD sample(HANDLE h, DWORD req_mask) {
     DWORD words[8];
     if (!query(h, GXP_IOCTL_SMC, words, sizeof(words)) || words[0] != 0x4d533947 ||
         (words[1] & 0xffff) != 0x2001 || !words[2] || (words[2] & 1))
         return 0;
-    /* Require valid charge, temperature and both fan tachometers on this board. */
-    if ((HIWORD(words[1]) & 0xd1) != 0xd1 || LOBYTE(words[3]) > 100)
+    if ((HIWORD(words[1]) & req_mask) != req_mask)
+        return 0;
+    if ((HIWORD(words[1]) & 0x01u) && LOBYTE(words[3]) > 100)
         return 0;
     return words[2];
 }
@@ -49,8 +60,9 @@ void entry(void) {
     OSVERSIONINFOW os = {0};
     SYSTEM_INFO sys;
     GXP_INFO info;
-    DWORD touch[4], seq = 0;
-    int identity = 0, smc = 0, trackpad = 0, shell;
+    GXP_BOARD_CAPS bcaps;
+    DWORD touch[4], seq = 0, req_mask = 0xd1u;
+    int identity = 0, smc = 0, trackpad = 0, trackpad_required = 1, shell;
     HANDLE h;
     HKEY mini;
     LONG mini_status;
@@ -88,15 +100,31 @@ void entry(void) {
         wsprintfA(line, "[G7LAB] bridge_error=%lu\r\n", GetLastError());
         emit(line);
     } else {
-        identity = query(h, GXP_IOCTL_INFO, &info, sizeof(info)) &&
-                   info.version == GXP_VERSION && info.size == sizeof(info) &&
-                   GxpBridgeBoard(info.chip, info.board);
+        int caps_ok = 0;
+        const GXP_BOARD_DESC *bd = NULL;
+        DWORD fan_count = 2u, board_caps = GXP_BOARD_CAP_LAPTOP;
+        if (query(h, GXP_IOCTL_INFO, &info, sizeof(info)) &&
+            info.version == GXP_VERSION && info.size == sizeof(info)) {
+            caps_ok = query(h, GXP_IOCTL_BOARD_CAPS, &bcaps, sizeof(bcaps)) &&
+                      bcaps.version == GXP_VERSION && bcaps.size == sizeof(bcaps);
+            identity = GxpBridgeBoardEx(info.chip, info.board, caps_ok ? bcaps.flags : 0u);
+            bd = GxpLookupBoard(info.chip, info.board);
+            if (caps_ok) {
+                fan_count = bcaps.fan_count;
+                board_caps = bcaps.board_caps;
+            } else if (bd) {
+                fan_count = (DWORD)bd->fan_count;
+                board_caps = (DWORD)bd->board_caps;
+            }
+            req_mask = required_smc_mask(fan_count, board_caps);
+            trackpad_required = ((board_caps & GXP_BOARD_CAP_TRACKPAD) != 0u) ? 1 : 0;
+        }
         if (identity && (info.capabilities & GXP_CAP_SMC)) {
-            seq = sample(h);
+            seq = sample(h, req_mask);
             for (int i = 0; i < 12 && !smc; ++i) {
                 DWORD next;
                 Sleep(500);
-                next = sample(h);
+                next = sample(h, req_mask);
                 if (seq && next && next != seq) smc = 1;
                 if (next) seq = next;
             }
@@ -113,5 +141,6 @@ void entry(void) {
     if (trackpad) marker(0x4f473754u, os.dwBuildNumber);
     emit("[G7LAB] END\r\n");
     if (port != INVALID_HANDLE_VALUE) CloseHandle(port);
-    ExitProcess((shell || mini_status == ERROR_SUCCESS) && identity && smc && trackpad ? 0 : 1);
+    ExitProcess((shell || mini_status == ERROR_SUCCESS) && identity && smc &&
+                (!trackpad_required || trackpad) ? 0 : 1);
 }

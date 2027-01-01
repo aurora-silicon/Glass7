@@ -42,7 +42,7 @@ build/x64/G7WORK.EXE build/x64/G7INPUT.EXE:
 	mkdir -p build/x64
 	$(CC64) $(FLAGS) -Wl,--entry,entry -o $@ $< -lntdll -luser32 -lgdi32 -lkernel32
 
-build/x64/G7REPORT.EXE: tools/g7report.c include/gxp.h include/gxp_boards.h
+build/x64/G7REPORT.EXE: tools/g7report.c include/gxp.h include/gxp_boards.h include/gxp_boards_gen.inc
 	mkdir -p build/x64
 	$(CC64) $(FLAGS) -Iinclude -Wl,--entry,entry -o $@ $< -lntdll -luser32 -ladvapi32 -lkernel32
 
@@ -81,6 +81,39 @@ wddm-x64: graphics-x64 aero-x64 build/x64/D3DCHECK.EXE
 build/x64/D3DCHECK.EXE: drivers/graphics/wddm/d3dcheck.c drivers/graphics/wddm/draw_verify.inc
 	mkdir -p build/x64
 	$(CC64) $(FLAGS) -std=c99 -Wpedantic -Wshadow -fno-builtin -fno-stack-protector \
-	  -fno-tree-loop-distribute-patterns -DWINVER=0x0601 -D_WIN32_WINNT=0x0601 \
-	  -DWIN32_LEAN_AND_MEAN -Wl,--entry,entry,--dynamicbase,--nxcompat -s \
-	  -o $@ $< -lkernel32 -luser32 -lgdi32
+	  -fno-ident -fno-tree-loop-distribute-patterns -DWINVER=0x0600 -D_WIN32_WINNT=0x0600 \
+	  -DWIN32_LEAN_AND_MEAN \
+	  -Wl,--entry,entry,--subsystem,console:6.0,--major-os-version,6,--minor-os-version,0,--major-subsystem-version,6,--minor-subsystem-version,0,--dynamicbase,--nxcompat,--disable-high-entropy-va,--enable-reloc-section \
+	  -s -o $@ $< -lkernel32 -luser32 -lgdi32
+
+# Opt-in bring-up, audio, networking, and WDK D3D10/OpenGL targets.
+.PHONY: bringup-x64 audio-x64 netcheck-x64 d3d10-x64 opengl-x64 oglcheck-x64
+bringup-x64:
+	$(MAKE) -C tools/bringup CC="$(CC64)" all
+
+audio-x64:
+	$(MAKE) -C tools/audio CC="$(CC64)" OUT="$(abspath build/x64)/G7AUDIO.EXE" all
+
+netcheck-x64: build/x64/G7NETCHECK.EXE
+
+build/x64/G7NETCHECK.EXE: tools/netpackage/g7netcheck.c
+	mkdir -p build/x64
+	$(CC64) -std=c11 -Os -Wall -Wextra -Werror -ffreestanding -fno-stack-protector \
+	  -mno-red-zone -mgeneral-regs-only -fno-builtin -fno-ident \
+	  -fno-tree-loop-distribute-patterns -D__INTRINSIC_DEFINED___faststorefence=1 \
+	  -DWINVER=0x0600 -D_WIN32_WINNT=0x0600 -DWIN32_LEAN_AND_MEAN \
+	  -nostdlib -s -Wl,--subsystem,console:6.0,--entry,entry \
+	  -Wl,--major-os-version,6,--minor-os-version,0 \
+	  -Wl,--major-subsystem-version,6,--minor-subsystem-version,0 \
+	  -Wl,--no-insert-timestamp,--dynamicbase,--nxcompat,--disable-high-entropy-va,--enable-reloc-section \
+	  -o "$@.tmp" $< -lws2_32 -liphlpapi -lkernel32
+	mv -f "$@.tmp" "$@"
+
+d3d10-x64:
+	$(MAKE) -C drivers/graphics/d3d10 all
+
+opengl-x64:
+	$(MAKE) -C drivers/graphics/opengl all
+
+oglcheck-x64:
+	$(MAKE) -C tools/opengl CC="$(CC64)" OUT="$(abspath build/x64)/G7OGLCHECK.EXE" all

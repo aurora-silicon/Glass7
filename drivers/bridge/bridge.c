@@ -48,6 +48,7 @@ typedef char g7_chk_iosl_file[(__builtin_offsetof(IO_STACK_LOCATION, FileObject)
 typedef struct {
     volatile UCHAR *rom;
     GXP_INFO info;
+    GXP_BOARD_CAPS caps;
     KMUTEX lock;
     PFILE_OBJECT wifi, panel;
 } BRIDGE;
@@ -92,8 +93,9 @@ static BOOLEAN supported_nt6_version(const RTL_OSVERSIONINFOEXW *ver) {
     return FALSE;
 }
 
-static BOOLEAN identify(volatile UCHAR *rom, GXP_INFO *info) {
+static BOOLEAN identify(volatile UCHAR *rom, GXP_INFO *info, GXP_BOARD_CAPS *caps) {
     static const char banner[] = "Aurora CSM Legacy BIOS v1.0";
+    const GXP_BOARD_DESC *bd;
     ULONG fields[8], sum = 0;
     for (ULONG i = 0; i < sizeof banner; ++i)
         if (rom[GXP_BANNER + i] != (UCHAR)banner[i]) return FALSE;
@@ -102,14 +104,26 @@ static BOOLEAN identify(volatile UCHAR *rom, GXP_INFO *info) {
         sum += fields[i];
     }
     if (sum || fields[0] != 0x31505847u || fields[1] != GXP_VERSION ||
-        fields[2] != sizeof fields || !GxpBridgeBoard(fields[3], fields[4]) ||
-        !fields[5] || (fields[5] & ~GXP_KNOWN_CAPS) || fields[6]) return FALSE;
+        fields[2] != sizeof fields ||
+        (fields[6] & ~GXP_FLAG_BRINGUP_OPTIN) != 0u ||
+        !GxpBridgeBoardEx(fields[3], fields[4], fields[6]) ||
+        !fields[5] || (fields[5] & ~GXP_KNOWN_CAPS)) return FALSE;
+    bd = GxpLookupBoard(fields[3], fields[4]);
+    if (!bd) return FALSE;
     info->version = fields[1];
     info->size = (ULONG)sizeof *info;
     info->chip = fields[3];
     info->board = fields[4];
     /* Mask off GXP_CAP_GPU: Glass7 bridge deliberately omits graphics paths. */
     info->capabilities = fields[5] & GXP_SERVED_CAPS;
+    caps->version = GXP_VERSION;
+    caps->size = (ULONG)sizeof *caps;
+    caps->qual = (ULONG)bd->qual;
+    caps->fan_count = (ULONG)bd->fan_count;
+    caps->gpu_gen = (ULONG)bd->gpu_gen;
+    caps->gpu_variant = (ULONG)bd->gpu_variant;
+    caps->board_caps = (ULONG)bd->board_caps;
+    caps->flags = fields[6];
     return TRUE;
 }
 
@@ -167,7 +181,7 @@ static NTSTATUS control(BRIDGE *b, PIO_STACK_LOCATION s, PVOID buf, PULONG done)
     }
     if (code == GXP_IOCTL_PANEL_STEP) {
         NTSTATUS status;
-        if (!GxpPanelBoard(b->info.chip, b->info.board))
+        if (!GxpPanelBoardEx(b->info.chip, b->info.board, b->caps.flags))
             status = STATUS_NOT_SUPPORTED;
         else if (b->panel && b->panel != file)
             status = STATUS_SHARING_VIOLATION;
@@ -190,8 +204,14 @@ static NTSTATUS control(BRIDGE *b, PIO_STACK_LOCATION s, PVOID buf, PULONG done)
         *done = out;
         return STATUS_SUCCESS;
     }
+    if (code == GXP_IOCTL_BOARD_CAPS) {
+        if (out != (ULONG)sizeof b->caps) return STATUS_INFO_LENGTH_MISMATCH;
+        g7_copy_bytes(buf, &b->caps, out);
+        *done = out;
+        return STATUS_SUCCESS;
+    }
     if (code == GXP_IOCTL_PANEL_STATUS) {
-        if (!GxpPanelBoard(b->info.chip, b->info.board))
+        if (!GxpPanelBoardEx(b->info.chip, b->info.board, b->caps.flags))
             return STATUS_NOT_SUPPORTED;
         return GxpPanelStatus(buf, out, done);
     }
@@ -285,6 +305,7 @@ NTSTATUS NTAPI DriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING registry) {
     RTL_OSVERSIONINFOEXW ver;
     PHYSICAL_ADDRESS address;
     GXP_INFO info;
+    GXP_BOARD_CAPS caps;
     PDEVICE_OBJECT dev = NULL;
     BRIDGE *b;
     NTSTATUS status;
@@ -299,7 +320,7 @@ NTSTATUS NTAPI DriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING registry) {
     address.QuadPart = GXP_BIOS_START;
     volatile UCHAR *rom = (volatile UCHAR *)MmMapIoSpace(address, GXP_BIOS_SIZE, MmNonCached);
     if (!rom) return STATUS_INSUFFICIENT_RESOURCES;
-    if (!identify(rom, &info)) {
+    if (!identify(rom, &info, &caps)) {
         MmUnmapIoSpace((PVOID)rom, GXP_BIOS_SIZE);
         return STATUS_NO_SUCH_DEVICE;
     }
@@ -314,6 +335,7 @@ NTSTATUS NTAPI DriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING registry) {
     g7_secure_zero(b, (ULONG)sizeof(*b));
     b->rom = rom;
     b->info = info;
+    b->caps = caps;
     KeInitializeMutex(&b->lock, 0);
     driver->MajorFunction[IRP_MJ_CREATE] = dispatch;
     driver->MajorFunction[IRP_MJ_CLEANUP] = dispatch;

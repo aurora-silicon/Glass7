@@ -18,6 +18,46 @@
 #define NDIS_SUPPORT_NDIS6 1
 #endif
 
+#ifdef G7NET_USE_WDK
+#ifndef NDIS_MINIPORT_DRIVER
+#define NDIS_MINIPORT_DRIVER 1
+#endif
+#ifndef NDIS60_MINIPORT
+#define NDIS60_MINIPORT 1
+#endif
+#include <ndis.h>
+#ifndef PCI_WHICHSPACE_CONFIG
+#define PCI_WHICHSPACE_CONFIG 0u
+#endif
+#if defined(__clang__) && defined(_AMD64_)
+static __inline__ UCHAR g7_inb(USHORT port) {
+    UCHAR v;
+    __asm__ __volatile__("inb %w1, %b0" : "=a"(v) : "Nd"(port));
+    return v;
+}
+static __inline__ USHORT g7_inw(USHORT port) {
+    USHORT v;
+    __asm__ __volatile__("inw %w1, %w0" : "=a"(v) : "Nd"(port));
+    return v;
+}
+static __inline__ ULONG g7_inl(USHORT port) {
+    ULONG v;
+    __asm__ __volatile__("inl %w1, %k0" : "=a"(v) : "Nd"(port));
+    return v;
+}
+static __inline__ VOID g7_outl(USHORT port, ULONG v) {
+    __asm__ __volatile__("outl %k0, %w1" :: "a"(v), "Nd"(port));
+}
+#undef READ_PORT_UCHAR
+#undef READ_PORT_USHORT
+#undef READ_PORT_ULONG
+#undef WRITE_PORT_ULONG
+#define READ_PORT_UCHAR(p)     g7_inb((USHORT)(ULONG_PTR)(p))
+#define READ_PORT_USHORT(p)    g7_inw((USHORT)(ULONG_PTR)(p))
+#define READ_PORT_ULONG(p)     g7_inl((USHORT)(ULONG_PTR)(p))
+#define WRITE_PORT_ULONG(p, v) g7_outl((USHORT)(ULONG_PTR)(p), (ULONG)(v))
+#endif
+#else
 #include <ddk/ntddk.h>
 #include <ntddndis.h>
 
@@ -794,5 +834,7 @@ NDISAPI VOID NTAPI NdisAcquireSpinLock(IN PNDIS_SPIN_LOCK SpinLock);
 NDISAPI VOID NTAPI NdisReleaseSpinLock(IN PNDIS_SPIN_LOCK SpinLock);
 NDISAPI VOID NTAPI NdisDprAcquireSpinLock(IN PNDIS_SPIN_LOCK SpinLock);
 NDISAPI VOID NTAPI NdisDprReleaseSpinLock(IN PNDIS_SPIN_LOCK SpinLock);
+
+#endif /* G7NET_USE_WDK */
 
 #endif /* GLASS7_NDIS6_ABI_H */

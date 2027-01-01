@@ -106,7 +106,8 @@ static uint32_t rd32_u8(const uint8_t *p) {
            ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 
-static void rom_populate_valid_j516c(uint32_t caps, int with_wifi_bios) {
+static void rom_populate_board(uint32_t chip, uint32_t board, uint32_t caps,
+                               uint32_t fw_flags, int with_wifi_bios) {
     static const char banner[] = "Aurora CSM Legacy BIOS v1.0";
     memset(g_kern.rom, 0, sizeof(g_kern.rom));
     memcpy(g_kern.rom + 0x1000, banner, sizeof(banner));
@@ -116,10 +117,10 @@ static void rom_populate_valid_j516c(uint32_t caps, int with_wifi_bios) {
         0x31505847u, /* "GXP1" */
         GXP_VERSION,
         32u,
-        0x6031u,     /* M3 Max */
-        0x0046u,     /* J516c */
+        chip,
+        board,
         caps,
-        0u,
+        fw_flags,
         0u
     };
     uint32_t sum = 0;
@@ -145,6 +146,10 @@ static void rom_populate_valid_j516c(uint32_t caps, int with_wifi_bios) {
     wr32(g_kern.rom + 0x0044, 0x00011001u); /* ver=1, size=16, bit 16 set */
     wr32(g_kern.rom + 0x0048, 7u);          /* counter */
     wr32(g_kern.rom + 0x004c, 0u);          /* reserved == 0 */
+}
+
+static void rom_populate_valid_j516c(uint32_t caps, int with_wifi_bios) {
+    rom_populate_board(0x6031u, 0x0046u, caps, 0u, with_wifi_bios);
 }
 
 static void kern_reset_defaults(void) {
@@ -1887,6 +1892,164 @@ static void test_scenario_8_real_built_pe_admission(void) {
     }
 }
 
+static void test_scenario_9_multiboard_catalog_and_caps(void) {
+    ++g_scenarios;
+    FILE_OBJECT f;
+    GXP_BOARD_CAPS bcaps;
+    GXP_PANEL_STATUS pst;
+    GXP_PANEL_STEP_REQ preq;
+    ULONG done = 0;
+
+    /* 1. Backward-compatible GxpBridgeBoard/GxpPanelBoard admit ONLY J516c (QUALIFIED). */
+    CHECK("B-MB01", GxpBridgeBoard(0x6031u, 0x46u) == 1 && GxpPanelBoard(0x6031u, 0x46u) == 1,
+          "J516c admitted as qualified bridge and panel board");
+    const struct { uint32_t chip, board, fans, ggen, gvar, caps; const char *slug; } exp_boards[] = {
+        { 0x8103u, 0x26u, 0u, 13u, 'G', GXP_BOARD_CAP_LAPTOP, "j313"  },
+        { 0x6000u, 0x0au, 2u, 13u, 'S', GXP_BOARD_CAP_LAPTOP, "j316s" },
+        { 0x8112u, 0x28u, 0u, 14u, 'G', GXP_BOARD_CAP_LAPTOP, "j413"  },
+        { 0x6020u, 0x04u, 2u, 14u, 'S', GXP_BOARD_CAP_LAPTOP, "j414s" },
+        { 0x6030u, 0x04u, 2u, 15u, 'S', GXP_BOARD_CAP_LAPTOP, "j514s" },
+        { 0x8122u, 0x32u, 0u, 15u, 'G', GXP_BOARD_CAP_LAPTOP, "j615"  },
+        { 0x6040u, 0x04u, 2u, 16u, 'S', GXP_BOARD_CAP_LAPTOP, "j614s" },
+        { 0x6041u, 0x06u, 2u, 16u, 'C', GXP_BOARD_CAP_LAPTOP, "j616c" },
+        { 0x8132u, 0x2cu, 0u, 16u, 'G', GXP_BOARD_CAP_LAPTOP, "j713"  },
+        { 0x8132u, 0x2au, 1u, 16u, 'G', 0u,                   "j773g" },
+        { 0x8142u, 0x24u, 0u, 17u, 'G', GXP_BOARD_CAP_LAPTOP, "j813"  },
+        { 0x6050u, 0x08u, 2u, 17u, 'S', GXP_BOARD_CAP_LAPTOP, "j714s" },
+        { 0x6050u, 0x0eu, 2u, 17u, 'C', GXP_BOARD_CAP_LAPTOP, "j716c" },
+        { 0x8152u, 0x22u, 0u, 18u, 'G', GXP_BOARD_CAP_LAPTOP, "j804"  },
+    };
+    for (size_t i = 0; i < sizeof(exp_boards) / sizeof(exp_boards[0]); ++i) {
+        const GXP_BOARD_DESC *d = GxpLookupBoard(exp_boards[i].chip, exp_boards[i].board);
+        CHECK("B-MB01", d != NULL && strcmp(d->slug, exp_boards[i].slug) == 0 &&
+                        d->qual == (unsigned long)GXP_QUAL_EXPERIMENTAL &&
+                        d->fan_count == exp_boards[i].fans &&
+                        d->gpu_gen == exp_boards[i].ggen &&
+                        d->gpu_variant == exp_boards[i].gvar &&
+                        d->board_caps == exp_boards[i].caps,
+              "catalog entry matches verified live ADT tuple");
+        CHECK("B-MB02", GxpBridgeBoard(exp_boards[i].chip, exp_boards[i].board) == 0 &&
+                        GxpPanelBoard(exp_boards[i].chip, exp_boards[i].board) == 0,
+              "backward-compat GxpBridgeBoard/GxpPanelBoard reject experimental boards without opt-in");
+    }
+
+    /* 2. J516c qualified admission & GXP_IOCTL_BOARD_CAPS + length/input validation */
+    kern_reset_defaults();
+    panel_hw_reset_live(150u);
+    CHECK("B-MB03", load_bridge() == STATUS_SUCCESS, "J516c loads with fw_flags=0");
+    memset(&f, 0, sizeof(f));
+    CHECK("B-MB03", irp_create(&f) == STATUS_SUCCESS, "open handle on J516c");
+    memset(&bcaps, 0, sizeof(bcaps));
+    CHECK("B-MB03", irp_ioctl_ex(&f, GXP_IOCTL_BOARD_CAPS, NULL, 0, &bcaps, sizeof(bcaps), &done, NULL, 0) == STATUS_SUCCESS &&
+                    done == 32u && bcaps.version == GXP_VERSION && bcaps.size == 32u &&
+                    bcaps.qual == (ULONG)GXP_QUAL_QUALIFIED && bcaps.fan_count == 2u &&
+                    bcaps.gpu_gen == 15u && bcaps.gpu_variant == (ULONG)'C' &&
+                    bcaps.board_caps == GXP_BOARD_CAP_LAPTOP && bcaps.flags == 0u,
+          "GXP_IOCTL_BOARD_CAPS returns exact 32-byte J516c capabilities");
+    CHECK("B-MB03", irp_ioctl_ex(&f, GXP_IOCTL_BOARD_CAPS, NULL, 0, &bcaps, 16u, &done, NULL, 0) == STATUS_INFO_LENGTH_MISMATCH,
+          "GXP_IOCTL_BOARD_CAPS rejects wrong output size");
+    uint8_t dummy_in[16], sys_after[16];
+    memset(dummy_in, 0xCC, sizeof(dummy_in));
+    CHECK("B-MB03", irp_ioctl_ex(&f, GXP_IOCTL_BOARD_CAPS, dummy_in, sizeof(dummy_in),
+                                 &bcaps, sizeof(bcaps), &done, sys_after, sizeof(sys_after)) == STATUS_INVALID_PARAMETER &&
+                    mem_all_zero(sys_after, sizeof(sys_after)),
+          "GXP_IOCTL_BOARD_CAPS rejects non-zero input and scrubs buffer");
+    (void)irp_cleanup_close(&f);
+    unload_bridge();
+
+    /* G7CTL probe reports board=j516c qual=qualified fans=2 gpu=G15C */
+    kern_reset_defaults();
+    w32_reset(6u, 1u, 7601u, 1u, VER_NT_WORKSTATION);
+    CHECK("B-MB03", run_ctl(L"probe") == 0 &&
+                    strstr(g_w32.out_buf, "board=j516c qual=qualified fans=2 gpu=G15C caps=0f flags=00") != NULL,
+          "G7CTL displays J516c board slug, qual, fans, and GPU");
+
+    /* 3. Experimental board REFUSED WITHOUT GXP_FLAG_BRINGUP_OPTIN */
+    kern_reset_defaults();
+    rom_populate_board(0x8132u, 0x2cu, GXP_CAP_SMC | GXP_CAP_TRACKPAD, 0u, 0); /* j713 M4 MBA */
+    CHECK("B-MB04", load_bridge() == STATUS_NO_SUCH_DEVICE && g_kern.mm_mapped == 0,
+          "experimental j713 refused without GXP_FLAG_BRINGUP_OPTIN and ROM unmapped");
+
+    kern_reset_defaults();
+    rom_populate_board(0x8152u, 0x22u, GXP_CAP_SMC | GXP_CAP_TRACKPAD, 0u, 0); /* j804 M6 MBA */
+    CHECK("B-MB04", load_bridge() == STATUS_NO_SUCH_DEVICE && g_kern.mm_mapped == 0,
+          "experimental j804 refused without GXP_FLAG_BRINGUP_OPTIN");
+
+    /* 4. Experimental laptop ADMITTED WITH GXP_FLAG_BRINGUP_OPTIN */
+    kern_reset_defaults();
+    panel_hw_reset_live(200u);
+    rom_populate_board(0x8132u, 0x2cu, GXP_CAP_SMC | GXP_CAP_TRACKPAD, GXP_FLAG_BRINGUP_OPTIN, 0);
+    CHECK("B-MB05", load_bridge() == STATUS_SUCCESS, "experimental j713 admitted with GXP_FLAG_BRINGUP_OPTIN");
+    memset(&f, 0, sizeof(f));
+    (void)irp_create(&f);
+    memset(&bcaps, 0, sizeof(bcaps));
+    CHECK("B-MB05", irp_ioctl_ex(&f, GXP_IOCTL_BOARD_CAPS, NULL, 0, &bcaps, sizeof(bcaps), &done, NULL, 0) == STATUS_SUCCESS &&
+                    done == 32u && bcaps.qual == (ULONG)GXP_QUAL_EXPERIMENTAL &&
+                    bcaps.fan_count == 0u && bcaps.gpu_gen == 16u && bcaps.gpu_variant == (ULONG)'G' &&
+                    bcaps.board_caps == GXP_BOARD_CAP_LAPTOP && bcaps.flags == GXP_FLAG_BRINGUP_OPTIN,
+          "j713 GXP_IOCTL_BOARD_CAPS reports experimental fanless M4 laptop");
+    CHECK("B-MB05", irp_ioctl_ex(&f, GXP_IOCTL_PANEL_STATUS, NULL, 0, &pst, sizeof(pst), &done, NULL, 0) == STATUS_SUCCESS &&
+                    (pst.flags & GXP_PANEL_FLAG_LIVE) != 0u,
+          "experimental laptop with panel cap serves GXP_IOCTL_PANEL_STATUS");
+    (void)irp_cleanup_close(&f);
+    unload_bridge();
+
+    /* G7CTL probe succeeds on experimental j713 with opt-in */
+    kern_reset_defaults();
+    rom_populate_board(0x8132u, 0x2cu, GXP_CAP_SMC | GXP_CAP_TRACKPAD, GXP_FLAG_BRINGUP_OPTIN, 0);
+    w32_reset(6u, 3u, 9600u, 0u, VER_NT_WORKSTATION);
+    CHECK("B-MB05", run_ctl(L"probe") == 0 &&
+                    strstr(g_w32.out_buf, "board=j713 qual=experimental fans=0 gpu=G16G caps=0f flags=01") != NULL,
+          "G7CTL probe admits experimental j713 with opt-in and prints metadata");
+
+    /* 5. Desktop board (j773g Mac mini M4, no panel cap) refuses panel IOCTLs */
+    kern_reset_defaults();
+    panel_hw_reset_live(150u);
+    rom_populate_board(0x8132u, 0x2au, GXP_CAP_SMC, 0u, 0);
+    CHECK("B-MB06", load_bridge() == STATUS_NO_SUCH_DEVICE && g_kern.mm_mapped == 0,
+          "desktop j773g refused without opt-in");
+    kern_reset_defaults();
+    panel_hw_reset_live(150u);
+    rom_populate_board(0x8132u, 0x2au, GXP_CAP_SMC, GXP_FLAG_BRINGUP_OPTIN, 0);
+    CHECK("B-MB06", load_bridge() == STATUS_SUCCESS, "desktop j773g admitted with opt-in");
+    memset(&f, 0, sizeof(f));
+    (void)irp_create(&f);
+    memset(&bcaps, 0, sizeof(bcaps));
+    CHECK("B-MB06", irp_ioctl_ex(&f, GXP_IOCTL_BOARD_CAPS, NULL, 0, &bcaps, sizeof(bcaps), &done, NULL, 0) == STATUS_SUCCESS &&
+                    bcaps.qual == (ULONG)GXP_QUAL_EXPERIMENTAL && bcaps.fan_count == 1u &&
+                    bcaps.gpu_gen == 16u && bcaps.gpu_variant == (ULONG)'G' &&
+                    bcaps.board_caps == 0u && bcaps.flags == GXP_FLAG_BRINGUP_OPTIN,
+          "desktop j773g reports 1 fan and zero laptop caps");
+    CHECK("B-MB06", irp_ioctl_ex(&f, GXP_IOCTL_PANEL_STATUS, NULL, 0, &pst, sizeof(pst), &done, NULL, 0) == STATUS_NOT_SUPPORTED,
+          "desktop board without panel cap refuses GXP_IOCTL_PANEL_STATUS");
+    panel_init_req(&preq, GXP_PANEL_STEP_UP);
+    CHECK("B-MB06", irp_ioctl_ex(&f, GXP_IOCTL_PANEL_STEP, &preq, sizeof(preq), &pst, sizeof(pst), &done, NULL, 0) == STATUS_NOT_SUPPORTED &&
+                    g_panel_hw.writes_50dc == 0,
+          "desktop board without panel cap refuses GXP_IOCTL_PANEL_STEP with zero port writes");
+    (void)irp_cleanup_close(&f);
+    unload_bridge();
+
+    /* 6. Unknown board REFUSED EVEN WITH GXP_FLAG_BRINGUP_OPTIN */
+    kern_reset_defaults();
+    rom_populate_board(0x6031u, 0x99u, GXP_CAP_SMC, GXP_FLAG_BRINGUP_OPTIN, 0);
+    CHECK("B-MB07", load_bridge() == STATUS_NO_SUCH_DEVICE && g_kern.mm_mapped == 0,
+          "unknown board on known chip refused even with GXP_FLAG_BRINGUP_OPTIN");
+    kern_reset_defaults();
+    rom_populate_board(0x9999u, 0x01u, GXP_CAP_SMC, GXP_FLAG_BRINGUP_OPTIN, 0);
+    CHECK("B-MB07", load_bridge() == STATUS_NO_SUCH_DEVICE && g_kern.mm_mapped == 0,
+          "completely unknown chip/board refused even with GXP_FLAG_BRINGUP_OPTIN");
+
+    /* 7. Unknown fields[6] flag bits always rejected */
+    kern_reset_defaults();
+    rom_populate_board(0x6031u, 0x46u, GXP_CAP_SMC, 0x02u, 0);
+    CHECK("B-MB08", load_bridge() == STATUS_NO_SUCH_DEVICE && g_kern.mm_mapped == 0,
+          "unknown fields[6] bit rejected on J516c");
+    kern_reset_defaults();
+    rom_populate_board(0x8132u, 0x2cu, GXP_CAP_SMC, GXP_FLAG_BRINGUP_OPTIN | 0x02u, 0);
+    CHECK("B-MB08", load_bridge() == STATUS_NO_SUCH_DEVICE && g_kern.mm_mapped == 0,
+          "unknown fields[6] bit rejected on experimental board");
+}
+
 int main(int argc, char **argv) {
     const char *report_path = NULL;
     for (int i = 1; i + 1 < argc; ++i) {
@@ -1903,6 +2066,7 @@ int main(int argc, char **argv) {
     test_scenario_6_panel_and_cross_service_isolation();
     test_scenario_7_ctl_e2e_and_diagnostics();
     test_scenario_8_real_built_pe_admission();
+    test_scenario_9_multiboard_catalog_and_caps();
 
     if (report_path) {
         FILE *fp = fopen(report_path, "wb");
@@ -1921,6 +2085,7 @@ int main(int argc, char **argv) {
                 "    \"drivers/bridge/ctl.c\",\n"
                 "    \"include/gxp.h\",\n"
                 "    \"include/gxp_boards.h\",\n"
+                "    \"include/gxp_boards_gen.inc\",\n"
                 "    \"include/gxp_os.h\"\n"
                 "  ],\n"
                 "  \"scenarios\": %d,\n"
