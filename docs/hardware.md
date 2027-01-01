@@ -1479,3 +1479,86 @@ Guest serial    8e3069168243ea1ba4089f4188d0e3692fdb30702a08e100695a20d9705b442f
 Firmware record be50dbda61b266602d2468cb32ccf9a591f0dc25c72168d5bb5cf40f29a920ab
 Trial JSON      653833bd47304f2b1161f11e1d31516b8ec361e44784138a06098bf31ad7f1b1
 ~~~
+
+## Qualification campaign, 1 January 2027
+
+The 1 January 2027 campaign separates bare-metal J516c hardware results from
+host-emulated **QEMU TCG** and **16-vCPU Aurora Metal CSM** verification and
+offline host audits.
+
+### J516c bare-metal Track A+B (`board70`)
+
+Windows 7 SP1 x64 (build 7601) ran on all 16 M3 Max cores of the J516c
+(`t6031`, board `0x46`) from a disposable RAM overlay with the NEON
+SSE/SSE2/SSE3 JIT, G15C Accel2D Blt/Quad/Blur8 offload and combined SM2
+TA+FS pipeline enabled:
+
+- **DWM throughput**: `12,301.40 MB/s` (`winsat dwm`).
+- **G15C Accel2D**: `4,798` batches, `37,375` ops, `0` faults.
+- **Combined SM2 TA+FS**: `137/137` G15C draws.
+- **Desktop presentation**: `720` desktop frames.
+- **Exit & storage integrity**: clean guest exit, workers parked and zero
+  storage drift against pre-boot base, GPT, overlay map and live blocks.
+
+**Pending bare-metal `board71`**: The follow-up Zero-Copy G15C scanout,
+SSE4.1/4.2/POPCNT JIT and multi-SoC AGX firmware plus sparse RAM seed are
+built and offline-qualified; live J516c execution awaits a local Arch SSH
+session and is not counted as a bare-metal pass here.
+
+### Unified NT 6.0–6.3 cross-OS matrix (QEMU TCG and 16-vCPU Aurora Metal CSM)
+
+These runs executed in host emulation (QEMU TCG and 16-vCPU Aurora Metal
+CSM) rather than on bare-metal J516c hardware, qualifying the shared
+`g7w11.sys` + `g7umd.dll` WDDM 1.1 stack and opt-in subsystems across all
+three supported NT 6 editions:
+
+| Edition (x64) | Environment | Status | Key verified observations |
+| --- | --- | --- | --- |
+| Vista SP2 (6002) | QEMU TCG (`--ps20 --aero`, `--with-d3d10-ogl`) | Pass | `G7GLASS verified=1` (`red_delta=176/186`, `blue_delta=176/193`), `0` DWM crashes |
+| Vista SP2 (6002) | 16-vCPU Aurora Metal CSM | Pass (with caveat below) | `4/4` boots after `JitShouldBreakForIrq` AP IRQ fix; `D3DCHECK glass ok=1` (`dr=185`, `db=185`), `G7D3D` `2/2` branches + `9/9` depth, `1,567` Metal `G73D` batches (`0` faults), `G7DIAG` `wddm=1000` |
+| Windows 7 SP1 (7601) | 16-vCPU Aurora Metal CSM (`csm-full-sse4`) | Pass | `receipt.py` `10/10` flags, `5,857.73 MB/s` `winsat dwm`, `G7GLASS verified=1`, `[G73D] batches=214 draws=77 faults=0`, `[G72D] batches=5567 blur=448 faults=0` |
+| Windows 7 SP1 (7601) | 16-vCPU Aurora Metal CSM (`csm-base`) | Pass | `13/13` receipt flags, `5,212.02 MB/s` `winsat dwm`, `137/137` draws |
+| Windows 8.1 Update (9600) | QEMU TCG & 16-vCPU Aurora Metal CSM (`csm-full`) | Pass | `1280×1024×32@60` (3-primary Segment 1 VRAM budget), `wddm_ver=1105`, `dwm_exe_loaded_g7umd=true`, `dwm_exe_loaded_warp=false`, `d3d10_1`/`d3d11` FL `9_1` (`0x9100`), `G7GFX` `5/5` + Metal scanout, `G7D3D` `2/2` branches + `9/9` depth, `[G73D] batches=124 draws=23 faults=0`, `G7DIAG` `16/16` CPUs + `audio=ok` + `net=ok` + `dwm=on` + `rtl=1` |
+
+- **Windows Vista SP2 (6002) notes**: Initial 16-vCPU Aurora Metal CSM runs
+  exposed an AP IRQ-delivery race in `JitShouldBreakForIrq` causing guest
+  `STOP 0x0000000A`. With the fix in [jit-sse-neon.patch](../firmware/jit-sse-neon.patch),
+  four consecutive CSM boots passed with `D3DCHECK glass ok=1` (`dr=185`,
+  `db=185`), `G7D3D` `2/2` branches + `9/9` depth, `1,567` Metal `G73D`
+  batches (`0` faults) and `G7DIAG` `wddm=1000`. Note transparently that
+  `G7GLASS` on Vista Aurora Metal CSM under software flow-control routing
+  observed `red_delta=15`, `blue_delta=205`, whereas Vista QEMU TCG passed
+  with `G7GLASS verified=1` (`red_delta=176/186`, `blue_delta=176/193`).
+- **Windows 7 SP1 (7601) opt-in subsystems (16-vCPU Aurora Metal CSM)**:
+  - `G7D11 --hardware` (FL `10_1`, [g7umd10.dll](../drivers/graphics/d3d10/D3D10_11_FAILURE_MODES.md)):
+    native DXGI present passed (`present_path=dxgi`,
+    `frame_hash=0x8034A70563E2F3CD`).
+  - `G7OGLCHECK` (OpenGL 2.1 ICD, [g7ogl.dll](../drivers/graphics/opengl/OPENGL_ICD_FAILURE_MODES.md)):
+    live pass (`generic=0`, `bgra_mismatch=0`, exact RGBA and depth readback).
+  - Live guest checks for [G7DIAG](../tools/bringup/README.md),
+    [G7AUDIO](../tools/audio/g7audio.c) (48 kHz WASAPI/WaveOut),
+    [G7NETCHECK](../tools/netpackage/g7netcheck.c) (ARP/ICMP/DNS/HTTP/64 KiB
+    TCP echo) and [G7POWER_WMI](../drivers/smc/g7power_wmi.c) all passed.
+- **Windows 8.1 Update (9600) notes**: Adding the `NT >= 6.2` 3-primary
+  Segment 1 VRAM budget check in [modes.inc](../drivers/graphics/wddm/modes.inc)
+  resolved Segment 1 allocation failure on DWM triple-buffered primaries and
+  enabled `1280×1024×32@60` on both QEMU TCG and 16-vCPU Aurora Metal CSM
+  with `dwm.exe` loading `g7umd.dll` (and not WARP).
+
+### Cross-OS genuine WIM media import audit
+
+An offline host import audit resolved all `778` named static imports across
+all `22` Glass7 x64 binaries with `0` missing exports against genuine
+installation WIM images for Windows Vista SP2 (6002), Windows 7 SP1 (7601)
+and Windows 8.1 Update (9600).
+
+### Multi-M-series architecture and offline preflight
+
+Fifteen representative M1–M6 board profiles were extracted under
+[targets/boards/](../targets/boards/README.md) and offline-verified with
+[tools/boardgen/verify_boardgen.py](../tools/boardgen/verify_boardgen.py),
+passing `13/13` negative hardware-safety-gate checks. Twenty-two live-ADT
+M1–M6 boards are registered in [include/gxp_boards_gen.inc](../include/gxp_boards_gen.inc)
+under fail-closed admission: only J516c (`t6031`, board `0x46`) is
+`QUALIFIED`; all other boards remain `EXPERIMENTAL` until verified on real
+hardware (see [multi-mac-bringup.md](multi-mac-bringup.md)).

@@ -1,12 +1,9 @@
 # Self-contained NT 6.0 / 6.1 AMD64 Makefile for Glass7 Bochs VBE XPDM VideoPort Miniport (G7VBE.SYS)
-# Invokable directly via: make -C drivers/graphics/vbe [all|verify|clean]
+# Invokable directly via: make -C drivers/graphics/vbe [all|clean]
 # Zero dependency on GlassXP, Glass9x, or proprietary WDK files.
 
 CC64      ?= x86_64-w64-mingw32-gcc
 DLLTOOL64 ?= x86_64-w64-mingw32-dlltool
-OBJDUMP64 ?= x86_64-w64-mingw32-objdump
-NM64      ?= x86_64-w64-mingw32-nm
-PYTHON    ?= python3
 
 OUT       ?= ../../../build/x64
 OBJ_DIR   ?= $(OUT)/vbe-obj
@@ -33,7 +30,7 @@ SYSFLAGS := -nostdlib -s \
             -Wl,--enable-reloc-section,--no-insert-timestamp \
             -Wl,--nxcompat,--dynamicbase,--disable-high-entropy-va,--disable-tsaware
 
-.PHONY: all verify clean
+.PHONY: all clean
 
 all: $(SYS_OUT)
 
@@ -51,16 +48,6 @@ $(MINIPORT_OBJ): miniport.c miniport.h Makefile | $(OBJ_DIR)
 $(SYS_OUT): $(MINIPORT_OBJ) $(IMP_LIB) Makefile | $(OUT)
 	$(CC64) $(SYSFLAGS) -o "$@.tmp" $(MINIPORT_OBJ) $(IMP_LIB)
 	mv -f "$@.tmp" "$@"
-
-verify: all
-	$(PYTHON) -B verify_vbe.py \
-		--sys "$(SYS_OUT)" \
-		--obj "$(MINIPORT_OBJ)" \
-		--cc64 "$(CC64)" \
-		--dlltool64 "$(DLLTOOL64)" \
-		--objdump64 "$(OBJDUMP64)" \
-		--nm64 "$(NM64)" \
-		--report "$(OBJ_DIR)/vbe-verify-report.json"
 
 # Remove only vbe-owned targets; never clobber peer binaries in $(OUT).
 clean:

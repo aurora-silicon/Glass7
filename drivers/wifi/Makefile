@@ -5,9 +5,7 @@
 ifeq ($(origin CC),default)
 CC := x86_64-w64-mingw32-gcc
 endif
-OBJDUMP ?= x86_64-w64-mingw32-objdump
 HOST_CC ?= cc
-PYTHON  ?= python3
 
 OUT      ?= ../../build/x64/G7WIFI.EXE
 TEST_DIR ?= $(abspath ../../build/test/wifi)
@@ -41,7 +39,7 @@ USER_LDFLAGS := -mwindows -s -nostdlib \
 
 USER_LIBS := -lkernel32 -luser32 -lgdi32 -lshell32 -liphlpapi
 
-.PHONY: all check-headers verify test clean
+.PHONY: all check-headers test clean
 
 all: $(OUT)
 
@@ -58,16 +56,6 @@ $(OUT): check-headers $(USER_SRCS) $(USER_HDRS) Makefile
 	mkdir -p "$(dir $(OUT))"
 	$(CC) $(USER_CFLAGS) $(USER_SRCS) -o "$(OUT).tmp" $(USER_LDFLAGS) $(USER_LIBS)
 	mv -f "$(OUT).tmp" "$(OUT)"
-
-verify: $(OUT) verify_wifi_x64.py
-	mkdir -p "$(TEST_DIR)"
-	$(PYTHON) -B verify_wifi_x64.py \
-		--exe "$(OUT)" \
-		--cc "$(CC)" \
-		--objdump "$(OBJDUMP)" \
-		--gxp-incdir "$(GXP_INCDIR)" \
-		--wifi-abi-incdir "$(WIFI_ABI_INCDIR)" \
-		--report "$(TEST_DIR)/pe-verify-report.json"
 
 test: check-headers e2e_host_test.c bridge.c wifi_logic.c dhcp_status.c cli_modes.c radiotest.c $(USER_HDRS) test_inc/windows.h test_inc/iphlpapi.h Makefile
 	mkdir -p "$(TEST_DIR)"

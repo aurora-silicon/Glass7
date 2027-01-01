@@ -11,7 +11,7 @@
 [![Lab target J516c](https://img.shields.io/badge/lab-J516c%20M3%20Max-555a79.svg)](docs/j516c.md)
 [![Status experimental](https://img.shields.io/badge/status-experimental-e3951c.svg)](docs/hardware.md)
 
-[Build](#build) · [Boot results](#on-device-boot-results) · [Graphics](#graphics-on-j516c) · [Lab guide](docs/j516c.md) · [Hardware results](docs/hardware.md) · [Contributing](AGENTS.md)
+[Build](#build) · [Boot results](#on-device-boot-results) · [Graphics](#graphics-on-j516c) · [Lab guide](docs/j516c.md) · [Multi-Mac bring-up](docs/multi-mac-bringup.md) · [Bring-up doctor (`G7DIAG`)](tools/bringup/README.md) · [ADT boardgen](tools/boardgen/README.md) · [Hardware results](docs/hardware.md) · [Contributing](AGENTS.md)
 
 </div>
 
@@ -95,36 +95,71 @@ a VMware SVGA 3D adapter for hardware-backed Direct3D 9Ex and Aero Glass.
 Build the guest checks with `make aero-x64`. Neither configuration changes
 the installed Glass7 display package.
 
-The [WDDM 1.1 trial](drivers/graphics/wddm/) runs a Glass7 display
-miniport and Direct3D 9/9Ex user-mode driver on Aurora's virtual VGA
-adapter. It requires the opt-in IRQ profile and a disposable Windows 7
-SP1 x64 image. Use
-`make wddm-x64` with the WDK and SDK to build the package and probes.
+The unified NT 6.0–6.3 [WDDM 1.1 driver](drivers/graphics/wddm/)
+(`g7w11.sys` + `g7umd.dll`) runs on Aurora's virtual VGA adapter with the
+opt-in IRQ profile and disposable media across Windows Vista SP2 (6002),
+Windows 7 SP1 (7601) and Windows 8.1 Update (9600) x64. It dynamically
+adopts live DISPI/CVT-RB panel modes, enforces a 3-primary Segment 1 VRAM
+budget on Windows 8.1, supports live Aero Glass and DWM composition, and
+offloads 2D Blt/Quad/Blur8 operations through Accel2D. Build the package
+and probes with `make wddm-x64` using the WDK and SDK.
+
+Qualification results are tracked strictly by execution environment in
+[hardware results](docs/hardware.md#qualification-campaign-1-january-2027):
+
+- **Bare-metal J516c**: Windows 7 SP1 x64 (`board70`) passed on 16 M3 Max
+  cores with NEON SSE/SSE2/SSE3 JIT, G15C Accel2D Blt/Quad/Blur8 and
+  combined SM2 TA+FS (`12,301.40 MB/s` `winsat dwm`, 4,798 batches /
+  37,375 ops / 0 faults, 137/137 G15C draws, 720 desktop frames). A
+  follow-up `board71` build adding [Zero-Copy G15C scanout](firmware/agx/present/ZEROCOPY_SCANOUT_FAILURE_MODES.md),
+  the [SSE4.1/4.2/POPCNT ARM64 JIT](firmware/JIT_SSE4_OPT_FAILURE_MODES.md)
+  and multi-SoC AGX support is built and offline-qualified awaiting a local
+  bare-metal Arch SSH session.
+- **16-vCPU Aurora Metal CSM**: Passed across Vista SP2 (after fixing the
+  `JitShouldBreakForIrq` SMP AP IRQ-delivery race), Windows 7 SP1
+  (`csm-full-sse4` and `csm-base`) and Windows 8.1 Update (`csm-full` at
+  1280×1024×32@60) with [Render3D v2](firmware/agx/render/RENDER3D_V2_FAILURE_MODES.md)
+  (`G73D` Metal/AGX pipeline), Accel2D, and live DWM composition. On
+  Windows 7 Aurora Metal CSM, the opt-in [Direct3D 10/11 FL 10_1 UMD](drivers/graphics/d3d10/D3D10_11_FAILURE_MODES.md)
+  (`g7umd10.dll`, native DXGI present via `G7D11 --hardware`) and
+  [OpenGL 2.1 ICD](drivers/graphics/opengl/OPENGL_ICD_FAILURE_MODES.md)
+  (`g7ogl.dll` + [G7OGLCHECK.EXE](tools/opengl/G7OGLCHECK_FAILURE_MODES.md))
+  also passed live checks.
+- **QEMU TCG**: Verified unified WDDM 1.1 installation and live composition
+  on Vista SP2 (`--ps20 --aero`, `--with-d3d10-ogl`, `G7GLASS verified=1`)
+  and Windows 8.1 Update (`1280×1024×32@60`).
 
 The [combined J516c trial](firmware/agx/TRIANGLE.md#combined-ram-profile)
-can run opaque triangle batches and desktop conversion on the G15C in
-one Windows session. Firmware switches GPU address spaces after the
-previous job completes. Windows still uses software vertex processing,
-texture sampling and depth/stencil tests. The CPU applies coverage to
-the guest surface and copies the converted image to the panel.
-The [Mesa shader compiler](tools/agx-shaders/) runs offline. Check
-[live DWM composition](drivers/graphics/wddm/AERO_NOTES.md) separately.
+documents the earlier bounded triangle-plus-desktop G15C profile. The
+[Mesa shader compiler](tools/agx-shaders/) runs offline. Check
+[live DWM composition](drivers/graphics/wddm/AERO_NOTES.md) for composition
+diagnostics and known environment-specific notes.
 
 ## Build
 
-Use GNU Make, Python 3.12 and MinGW-w64. The desktop target needs the x86-64 cross compiler. The inventory target also uses the i686 compiler.
+Use GNU Make, Python 3.12 and MinGW-w64. The desktop target needs the x86-64 cross compiler. The inventory target also uses the i686 compiler. WDK/SDK targets (`wddm-x64`, `d3d10-x64`, `opengl-x64`) also use Clang and `lld-link` with `KITS` set to a local WDK/SDK root.
 
 ```sh
 make desktop-x64
 make drivers-x64
 make all
+
+# Opt-in bring-up, audio, networking and OpenGL diagnostic targets (MinGW-w64)
+make bringup-x64 audio-x64 netcheck-x64 oglcheck-x64
+
+# Opt-in Direct3D 10/11 UMD and OpenGL 2.1 ICD (requires Clang, lld-link and KITS)
+make d3d10-x64 opengl-x64 KITS="$KITS"
 ```
 
-- [G7.SYS and G7CTL](drivers/bridge/) check the live board identity and expose bounded operations through `\\.\Glass7`.
-- [G7SMC](drivers/smc/) reports charge, temperatures, fan readings and input availability. The physical SMC and firmware retain control of cooling.
-- [G7WORK](tools/g7work.md) runs a calculation on each Windows processor and checks an off-screen GDI bitmap. [G7GFX](drivers/graphics/) can temporarily switch display modes, verify five points on its test window and restore the original mode. These checks use the Windows display driver. They do not establish Apple GPU acceleration.
-- [G7WIFI](drivers/wifi/) provides a network picker and separate scan and lease diagnostics. [G7NET](drivers/network/) targets the PCnet interface presented by the firmware. The built-in radio remains on the Mac side.
+- [G7.SYS and G7CTL](drivers/bridge/) check the live board identity through fail-closed M1–M6 admission ([include/gxp_boards.h](include/gxp_boards.h), [include/gxp_boards_gen.inc](include/gxp_boards_gen.inc)) and expose bounded operations through `\\.\Glass7`.
+- [G7SMC](drivers/smc/) and [G7POWER_WMI.EXE](drivers/smc/g7power_wmi.c) report charge, temperatures, dynamic 0/1/2-fan readings, panel/backlight WMI state and input availability. The physical SMC and firmware retain control of cooling.
+- [G7DIAG.EXE](tools/bringup/README.md) (`make bringup-x64`) is the unified NT 6.0–6.3 bring-up doctor across M1–M6 targets; [ADT boardgen](tools/boardgen/README.md) and [targets/boards/](targets/boards/README.md) drive offline board extraction and safety preflight ([Multi-Mac bring-up](docs/multi-mac-bringup.md)).
+- [G7WORK](tools/g7work.md) runs a calculation on each Windows processor and checks an off-screen GDI bitmap. [G7GFX](drivers/graphics/) switches display modes, verifies five points on its test window and restores the original mode.
+- [G7AUDIO.EXE](tools/audio/g7audio.c) (`make audio-x64`, [HDA audio](firmware/audio/AUDIO_FAILURE_MODES.md)) tests 48 kHz WASAPI/WaveOut playback and HDA codec state (verified in Aurora Metal CSM; hardware speaker unmuting remains fail-closed).
+- [G7WIFI](drivers/wifi/) provides a network picker and separate scan and lease diagnostics. [G7NET](drivers/network/) targets the PCnet interface presented by the firmware, and [G7NETCHECK.EXE](tools/netpackage/g7netcheck.c) (`make netcheck-x64`, [full networking bridge](firmware/radio/FULL_NET_FAILURE_MODES.md)) verifies ARP, ICMP, DNS, HTTP and 64 KiB TCP echo in Aurora Metal CSM. The built-in radio remains on the Mac side.
+- [G7OGLCHECK.EXE](tools/opengl/g7oglcheck.c) (`make oglcheck-x64`) verifies live [OpenGL 2.1 ICD](drivers/graphics/opengl/OPENGL_ICD_FAILURE_MODES.md) (`g7ogl.dll`) rendering, RGBA and depth readback alongside the opt-in [D3D10/11 FL 10_1 UMD](drivers/graphics/d3d10/D3D10_11_FAILURE_MODES.md) (`g7umd10.dll`).
 - [G7PNP](tools/g7pnp.c) inventories present PCI devices on x86 or x64. The x86 executable is for diagnostics only.
+- Firmware overlays include the opt-in [SSE4.1/4.2/POPCNT ARM64 JIT](firmware/jit-sse4-opt.patch) and the [NEON JIT + SMP AP IRQ delivery fix](firmware/jit-sse-neon.patch).
 
 Use [test signing](tools/sign/) only in disposable test guests. Keep installation media, firmware blobs, signing material, credentials, disk images and raw machine logs private. The [staging tool](tools/stage/) operates on a new image without mounting the source. Start offline. Joining a network requires a separate radio-enabled build and explicit permission.
 

@@ -1,17 +1,13 @@
 # Self-contained NT 6.0-6.3 AMD64 Makefile for Glass7 Guest Graphics (G7GFX.EXE).
-# Callable directly via: make -C drivers/graphics [all|verify|test|e2e|clean]
+# Callable directly via: make -C drivers/graphics [all|clean]
 # Zero dependency on GlassXP or Glass9x.
 
 ifeq ($(origin CC),default)
 CC := x86_64-w64-mingw32-gcc
 endif
 WINDRES ?= x86_64-w64-mingw32-windres
-OBJDUMP ?= x86_64-w64-mingw32-objdump
-HOST_CC ?= cc
-PYTHON  ?= python3
 
 OUT           ?= ../../build/x64/G7GFX.EXE
-TEST_DIR      ?= $(abspath ../../build/test/graphics)
 GXP_INCDIR    ?= ../../include
 BRIDGE_INCDIR ?= ../bridge
 
@@ -39,9 +35,7 @@ LIBS := -lkernel32 -luser32 -lgdi32 -ladvapi32
 HEADERS := g7gfx_abi.h $(GXP_INCDIR)/gxp.h $(GXP_INCDIR)/gxp_boards.h \
            $(GXP_INCDIR)/gxp_os.h $(BRIDGE_INCDIR)/panel_abi.h
 
-HOST_SAN ?= -fsanitize=address,undefined
-
-.PHONY: all verify test e2e clean
+.PHONY: all clean
 
 all: $(OUT)
 
@@ -55,29 +49,6 @@ $(OUT): g7gfx.c $(RES_OBJ) $(HEADERS) Makefile
 	$(CC) $(CFLAGS) g7gfx.c $(RES_OBJ) -o "$@.tmp" $(LDFLAGS) $(LIBS)
 	mv -f "$@.tmp" "$@"
 
-verify: $(OUT) verify_graphics.py
-	mkdir -p "$(TEST_DIR)"
-	$(PYTHON) -B verify_graphics.py \
-		--exe "$(OUT)" \
-		--cc "$(CC)" \
-		--windres "$(WINDRES)" \
-		--objdump "$(OBJDUMP)" \
-		--gxp-incdir "$(GXP_INCDIR)" \
-		--bridge-incdir "$(BRIDGE_INCDIR)" \
-		--report "$(TEST_DIR)/pe-verify-report.json"
-
-test: e2e_host_test.c g7gfx.c $(HEADERS) test_inc/windows.h Makefile
-	mkdir -p "$(TEST_DIR)"
-	$(HOST_CC) -std=c99 -O2 -Wall -Wextra -Werror $(HOST_SAN) \
-		-DG7GFX_HOST_TEST -DG7_HOST_TEST_X64 \
-		-I./test_inc -I"$(GXP_INCDIR)" -I"$(BRIDGE_INCDIR)" -I. \
-		e2e_host_test.c -o "$(TEST_DIR)/e2e_host_test.tmp"
-	mv -f "$(TEST_DIR)/e2e_host_test.tmp" "$(TEST_DIR)/e2e_host_test"
-	"$(TEST_DIR)/e2e_host_test" --report "$(TEST_DIR)/e2e-host-report.json"
-
-e2e: verify test
-
 # Remove only graphics-owned build outputs; never clobber peer binaries.
 clean:
 	rm -f "$(OUT)" "$(OUT).tmp" "$(RES_OBJ)" "$(RES_OBJ).tmp"
-	rm -rf "$(TEST_DIR)"

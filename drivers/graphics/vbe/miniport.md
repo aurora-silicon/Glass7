@@ -140,22 +140,24 @@ All candidate modes are 32bpp XRGB8888 (`RedMask=0x00FF0000`,
 | `FM-VBE12` | Concurrent Win32k mapping overlap / bad unmap | 16-slot active mapping table; reject truncated maps (unmapping immediately) and reject NULL/untracked/duplicate unmaps. |
 | `FM-VBE13` | `HwVidResetHw` crash or broken BSOD/reboot display | Non-pageable, lock-free disable guarded by `HwReady` and DISPI ID; always return `FALSE` so HAL/bootvid finishes VGA reset. |
 | `FM-VBE14` | Short VRP buffer or size overflow | Validate every `InputBuffer`/`OutputBuffer` pointer and length before access; overflow-check mode array size. |
-| `FM-VBE15` | x64 ABI mismatch / invalid PE32+ / Ring-0 SIMD | `_Static_assert` on all WDK x64 struct sizes/offsets & IOCTL codes; `verify_vbe.py` audits headers, checksum, `.reloc`, `.pdata`, imports, disassembly, determinism. |
+| `FM-VBE15` | x64 ABI mismatch / invalid PE32+ / Ring-0 SIMD | `_Static_assert` on all WDK x64 struct sizes/offsets & IOCTL codes; freestanding `-nostdlib` / `-mgeneral-regs-only` build against `videoport.def`, `tools/lab/imports.py`, and live Windows 7 SP1 x64 XDDM verification in `firmware/agx/present/verify_xddm.py` and `tools/console/qualify.py`. |
 | `FM-VBE16` | Lost VBE mode after power resume | `HwSetPowerState(VideoPowerOn)` verifies hardware readback and restores active mode with `NOCLEARMEM` if hardware reset during sleep/off. |
 
-## Repeatable Build & Static Verification (macOS)
+## Repeatable Build & E2E Verification (macOS)
 
-Requires `x86_64-w64-mingw32-gcc`, `x86_64-w64-mingw32-dlltool`,
-`x86_64-w64-mingw32-objdump`, `x86_64-w64-mingw32-nm`, GNU Make, and Python 3:
+Requires `x86_64-w64-mingw32-gcc`, `x86_64-w64-mingw32-dlltool`, GNU Make, and
+Python 3:
 
 ```sh
 # Build unified-windows/Glass7/build/x64/G7VBE.SYS
 make -C unified-windows/Glass7/drivers/graphics/vbe all
-
-# Run static PE32+, VIDEOPRT.SYS import allowlist, disassembly, and deterministic rebuild audit
-make -C unified-windows/Glass7/drivers/graphics/vbe verify
 ```
 
-Outputs:
+Imports are audited against genuine Windows Vista SP2 / Windows 7 SP1 /
+Windows 8.1 x64 system DLLs via `tools/lab/imports.py`, and live Windows 7
+SP1 x64 multi-resolution (`1280x800`, `1728x1117`, `1920x1080`) XDDM execution
+is verified by `firmware/agx/present/verify_xddm.py` and
+`tools/console/qualify.py`.
+
+Output:
 - `unified-windows/Glass7/build/x64/G7VBE.SYS`
-- `unified-windows/Glass7/build/x64/vbe-obj/vbe-verify-report.json`

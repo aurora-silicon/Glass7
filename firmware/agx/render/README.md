@@ -33,7 +33,8 @@ Total user pages: `266` (render) or `526` (depth).
 
 ## Offline verification
 
-Set `AURORASILICON` and `MESA` to the corresponding Aurora checkouts.
+Set `AURORASILICON`, `MESA`, `MU`, `MU_EXPORT`, and `PRESENT_SHADERS` to the
+corresponding public checkouts and compiled desktop present shader bundle.
 Use a private output directory outside the repository for `PRIV`.
 The compiler needs Python with Mako and PyYAML, the Mesa build tools,
 the shader tools and LLVM.
@@ -42,17 +43,25 @@ the shader tools and LLVM.
 python3 -B firmware/agx/render/compile_g15c_render.py \
   --mesa-src "$MESA" --mesa-cache "$PRIV/mesa-cache" \
   --out "$PRIV/render-shaders"
-python3 -B firmware/agx/render/verify_render.py \
-  --glass "$AURORASILICON" --mesa-src "$MESA" \
-  --mesa-cache "$PRIV/mesa-cache" --report "$PRIV/render-verify.json"
+python3 -B firmware/agx/verify_combined.py \
+  --source "$MU_EXPORT" --glass "$AURORASILICON" \
+  --mesa-src "$MESA" --mu "$MU" \
+  --present-shaders "$PRESENT_SHADERS" \
+  --render-shaders "$PRIV/render-shaders" \
+  --mesa-cache "$PRIV/mesa-cache" \
+  --report "$PRIV/combined-verify.json"
 ```
 
-This checks deterministic shader compilation, UEFI object code and
-linking, Mesa stream validation, error handling and receipt rejection.
-The host harness models the device. Its pixel output cannot establish
-physical rendering. The additional `g7_render_trial` API and its
-`G7RTRIAL` records are exercised by the host harness. The Windows
-mailbox uses the `G7AGX` records from the firmware host.
+`firmware/agx/verify_combined.py` verifies deterministic shader compilation,
+Mode 4/5/6 EDK2 AArch64 object compilation and dual-order `lld-link`,
+dual-VM 42/42 UAT + software ASID-TLB + real Peterson TTBAT replacement,
+all 5 Mesa AGX3B render stream validators, HAL200 CDM compute decoding,
+12 fault-injection tests (`firmware/agx/e2e_combined_host.c`), `pair.py`
+policy gates, and synthetic `G7RAM1` receipt validation. Single-CPU Mode 1–3
+render and depth/Z32F self-tests plus negative `compose.py` gates are verified
+by `firmware/agx/verify_agx.py`. The host harnesses model the device; their
+pixel output cannot establish physical rendering. The Windows mailbox uses the
+`G7AGX` records from the firmware host.
 
 ## Hardware verification
 

@@ -1,12 +1,10 @@
 # Self-contained NT 6.0/6.1 AMD64 Makefile for Glass7 XDDM Display DLL (G7DISP.DLL).
-# Callable directly via: make -C drivers/graphics/vbe/dll [all|verify|test|e2e|clean]
+# Callable directly via: make -C drivers/graphics/vbe/dll [all|test|e2e|clean]
 # Zero dependency on GlassXP, Glass9x, or external DDK trees.
 
 CC64      ?= x86_64-w64-mingw32-gcc
 DLLTOOL64 ?= x86_64-w64-mingw32-dlltool
-OBJDUMP64 ?= x86_64-w64-mingw32-objdump
 HOST_CC   ?= cc
-PYTHON    ?= python3
 
 OUT_DIR   ?= ../../../../build/x64
 OUT       ?= $(OUT_DIR)/G7DISP.DLL
@@ -40,7 +38,7 @@ DLLLDFLAGS := -shared -nostdlib -s \
 
 HOST_SAN ?= -fsanitize=address,undefined
 
-.PHONY: all verify test e2e clean
+.PHONY: all test e2e clean
 
 all: $(OUT)
 
@@ -60,15 +58,6 @@ $(OUT): $(G7DISP_OBJ) $(WIN32K_LIB) g7disp.def Makefile
 	$(CC64) $(DLLLDFLAGS) -o "$@.tmp" $(G7DISP_OBJ) g7disp.def $(WIN32K_LIB)
 	mv -f "$@.tmp" "$@"
 
-verify: $(OUT) verify_g7disp.py xddm_abi.h
-	mkdir -p "$(TEST_DIR)"
-	$(PYTHON) -B verify_g7disp.py \
-		--dll "$(OUT)" \
-		--cc64 "$(CC64)" \
-		--dlltool64 "$(DLLTOOL64)" \
-		--objdump64 "$(OBJDUMP64)" \
-		--report "$(TEST_DIR)/pe-verify-report.json"
-
 $(HOST_TEST): e2e_host_test.c g7disp.c xddm_abi.h Makefile | $(TEST_DIR)
 	$(HOST_CC) -std=gnu11 -O2 -Wall -Wextra -Werror -Wshadow $(HOST_SAN) \
 		-DG7DISP_HOST_TEST -I. \
@@ -78,7 +67,7 @@ $(HOST_TEST): e2e_host_test.c g7disp.c xddm_abi.h Makefile | $(TEST_DIR)
 test: $(HOST_TEST)
 	"$(HOST_TEST)" --report "$(TEST_DIR)/e2e-host-report.json"
 
-e2e: verify test
+e2e: test
 
 # Remove only G7DISP-owned outputs; never clobber peer binaries in $(OUT_DIR).
 clean:

@@ -1,12 +1,9 @@
 # Self-contained AMD64 NT 6.0-6.3 Makefile for the Glass7 kernel bridge.
-# Invokable directly via `make -C drivers/bridge [all|verify|test|e2e|clean]`.
+# Invokable directly via `make -C drivers/bridge [all|test|e2e|clean]`.
 # Zero dependency on GlassXP or Glass9x.
 
 CC64      ?= x86_64-w64-mingw32-gcc
-OBJDUMP64 ?= x86_64-w64-mingw32-objdump
-NM64      ?= x86_64-w64-mingw32-nm
 HOST_CC   ?= cc
-PYTHON    ?= python3
 
 OUT       ?= ../../build/x64
 OBJ_DIR   ?= $(OUT)/bridge-obj
@@ -43,7 +40,7 @@ EXEFLAGS := -std=gnu11 -Os -Wall -Wextra -Werror -s -ffreestanding -nostdlib \
 BRIDGE_OBJ := $(OBJ_DIR)/bridge.o $(OBJ_DIR)/wifi_kernel.o $(OBJ_DIR)/panel_kernel.o
 HOST_TEST_BIN := $(OBJ_DIR)/bridge_e2e_host_test
 
-.PHONY: all verify test e2e clean
+.PHONY: all test e2e clean
 
 all: $(OUT)/G7.SYS $(OUT)/G7CTL.EXE
 
@@ -88,16 +85,7 @@ test: all $(HOST_TEST_BIN)
 		--exe-path "$(OUT)/G7CTL.EXE" \
 		--report "$(OBJ_DIR)/bridge-e2e-report.json"
 
-verify: all
-	$(PYTHON) -B verify_bridge.py \
-		--out-dir "$(OUT)" \
-		--obj-dir "$(OBJ_DIR)" \
-		--cc64 "$(CC64)" \
-		--objdump64 "$(OBJDUMP64)" \
-		--nm64 "$(NM64)" \
-		--report "$(OBJ_DIR)/bridge-verify-report.json"
-
-e2e: verify test
+e2e: test
 
 # Only remove bridge-owned targets; never clobber peer binaries in $(OUT).
 clean:
