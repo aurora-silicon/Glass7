@@ -52,7 +52,20 @@ goto end
 echo G7W11 shell=1 >\\.\COM1
 G7GFX.EXE surface /hold:2200 >screen.txt 2>&1
 findstr /b /l "LIVE_ READBACK_ RESTORED= RESULT= REASON=" screen.txt >\\.\COM1
-D3DCHECK.EXE --timeout:15000 >\\.\COM1
+D3DCHECK.EXE --timeout:15000 >d3dcheck.txt 2>&1
+rem Drain the COM1 bridge in ~500-byte bursts when D3DCHECK finishes rapidly.
+findstr /b /l /c:"D3DCHECK begin " /c:"D3DCHECK env " /c:"D3DCHECK dwm_display " /c:"D3DCHECK kmt " /c:"D3DCHECK dwm_device " /c:"D3DCHECK d3d10_1 " d3dcheck.txt >\\.\COM1
+ping -n 2 127.0.0.1 >nul
+findstr /b /l /c:"D3DCHECK dxgi " /c:"D3DCHECK wnd " /c:"D3DCHECK theme " /c:"D3DCHECK dwm " /c:"D3DCHECK dwm_col " /c:"D3DCHECK glass " d3dcheck.txt >\\.\COM1
+ping -n 2 127.0.0.1 >nul
+findstr /b /l /c:"D3DCHECK d3d9_dll " /c:"D3DCHECK d3d9_id " /c:"D3DCHECK d3d9_drv " /c:"D3DCHECK d3d9_caps " /c:"D3DCHECK d3d9_limits " /c:"D3DCHECK d3d9_dev " d3dcheck.txt >\\.\COM1
+ping -n 2 127.0.0.1 >nul
+findstr /b /l /c:"D3DCHECK d3d9_draw " /c:"D3DCHECK d3d9_rb " /c:"D3DCHECK d3d9_px " /c:"D3DCHECK d3d9_native " /c:"D3DCHECK d3d9ex_id " /c:"D3DCHECK d3d9ex_dev " d3dcheck.txt >\\.\COM1
+ping -n 2 127.0.0.1 >nul
+findstr /b /l /c:"D3DCHECK d3d9ex_draw " /c:"D3DCHECK d3d9ex_rb " /c:"D3DCHECK d3d9ex_px " /c:"D3DCHECK d3d9ex_native " /c:"D3DCHECK multi_ff " /c:"D3DCHECK multi_ps " /c:"D3DCHECK eight_ff " d3dcheck.txt >\\.\COM1
+ping -n 2 127.0.0.1 >nul
+findstr /b /l /c:"D3DCHECK eight_ps " /c:"D3DCHECK packed " /c:"D3DCHECK stretch " /c:"D3DCHECK grid " /c:"D3DCHECK fl91_caps " /c:"D3DCHECK fl91_fmts " /c:"D3DCHECK dwm_post " /c:"D3DCHECK summary " /c:"D3DCHECK end " d3dcheck.txt >\\.\COM1
+ping -n 2 127.0.0.1 >nul
 G7D3D.EXE --require-system-d3d9 --require-wddm >graphics.txt 2>&1
 rem Drain the physical COM1 bridge between bursts. A single extended
 rem graphics report can drop the final 9Ex results and completion marker.

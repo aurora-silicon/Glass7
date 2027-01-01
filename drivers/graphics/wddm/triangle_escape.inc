@@ -10,8 +10,54 @@
 
 static NTSTATUS G7Escape(IN_CONST_HANDLE hAdapter, IN_CONST_PDXGKARG_ESCAPE e) {
     ADAPTER *a = hAdapter;
-    if (!e || !e->pPrivateDriverData || !e->Flags.HardwareAccess || !a || !a->irq ||
-        !a->regs || KeGetCurrentIrql() != PASSIVE_LEVEL)
+    if (!e || !e->pPrivateDriverData || !a || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return STATUS_NOT_SUPPORTED;
+    if (e->PrivateDriverDataSize == sizeof(G7_2D_SYNC_ESCAPE)) {
+        G7_2D_SYNC_ESCAPE esc;
+        RtlCopyMemory(&esc, e->pPrivateDriverData, sizeof(esc));
+        if (esc.magic != G7_2D_SYNC_MAGIC || esc.reserved != 0u)
+            return STATUS_INVALID_PARAMETER;
+        UINT32 err = G7_2D_OK;
+        switch (esc.op) {
+        case G7_2D_ESC_QUERY_CAPS:
+            break;
+        case G7_2D_ESC_SYNC_READ:
+            if (a->accel2d) {
+                if (esc.hAllocation == 0u) {
+                    err = g7_2d_sync_read(a, 0u);
+                } else {
+                    DXGKARGCB_GETHANDLEDATA get = {0};
+                    get.hObject = esc.hAllocation;
+                    get.Type = DXGK_HANDLE_ALLOCATION;
+                    const G7_ALLOC *al = (const G7_ALLOC *)a->k.DxgkCbGetHandleData(&get);
+                    if (!al || al->magic != G7_ALLOC_MAGIC)
+                        return STATUS_INVALID_HANDLE;
+                    err = g7_2d_sync_read(a, al->surf_id);
+                }
+            }
+            break;
+        case G7_2D_ESC_MARK_CPU_DIRTY:
+            if (a->accel2d) {
+                if (esc.hAllocation == 0u)
+                    return STATUS_INVALID_PARAMETER;
+                DXGKARGCB_GETHANDLEDATA get = {0};
+                get.hObject = esc.hAllocation;
+                get.Type = DXGK_HANDLE_ALLOCATION;
+                const G7_ALLOC *al = (const G7_ALLOC *)a->k.DxgkCbGetHandleData(&get);
+                if (!al || al->magic != G7_ALLOC_MAGIC)
+                    return STATUS_INVALID_HANDLE;
+                err = g7_2d_mark_cpu_dirty(a, al->surf_id);
+            }
+            break;
+        default:
+            return STATUS_INVALID_PARAMETER;
+        }
+        esc.caps_out = a->accel2d ? a->accel2d_caps : 0u;
+        esc.status_out = err;
+        RtlCopyMemory(e->pPrivateDriverData, &esc, sizeof(esc));
+        return STATUS_SUCCESS;
+    }
+    if (!e->Flags.HardwareAccess || !a->irq || !a->regs)
         return STATUS_NOT_SUPPORTED;
     BOOLEAN submit = e->PrivateDriverDataSize == sizeof(G7_TRI_COMMAND);
     if (!submit && e->PrivateDriverDataSize != sizeof(G7_TRIANGLE))

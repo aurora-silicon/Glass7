@@ -137,6 +137,9 @@ typedef struct {
     VOID         *sys_ptr;       /* Runtime preallocated pSysMem or private UMD heap buffer */
     VOID         *app_ptr;       /* Active pointer when app_locked != 0 */
     UINT          app_locked;
+#ifdef G7_LAB_PS20
+    BOOLEAN       app_lock_writable;
+#endif
     BOOLEAN       has_km_alloc;
     BOOLEAN       owns_sys_ptr;
 } G7_SUBRES;
@@ -305,6 +308,14 @@ struct G7_DEVICE_S {
     UINT                      cpu_count;
     PTP_WORK                  tp_work;
     VOID *volatile            active_affine_job;
+    UINT32                    accel2d_caps;
+    struct {
+        UINT32                op_count;
+        UINT32                op_bytes;
+        UINT32                alloc_count;
+    } accel2d_batch;
+    D3DKMT_HANDLE             accel2d_last_dst;
+    VOID                     *accel2d_work;
 #endif
     BOOLEAN               in_scene;
     BOOLEAN               recording_sb;

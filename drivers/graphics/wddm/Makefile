@@ -38,7 +38,7 @@ check-kit:
 	  { echo 'Set KITS or WDK and SDK to matching kit roots. See README.md.' >&2; exit 1; }
 	mkdir -p "$(OUT)"
 
-$(OUT)/$(OBJECT): miniport.c modes.inc memory.inc present.inc raster.inc dispatch.inc triangle_escape.inc triangle.h render_cmd.h Makefile | check-kit
+$(OUT)/$(OBJECT): miniport.c modes.inc memory.inc present.inc raster.inc dispatch.inc triangle_escape.inc triangle.h render_cmd.h accel2d_abi.h Makefile | check-kit
 	$(CLANG) $(KFLAGS) -c "$<" -o "$@"
 
 $(OUT)/driver.res: driver.rc Makefile | check-kit
@@ -66,7 +66,7 @@ UFLAGS = $(TARGET) -funwind-tables \
 ifeq ($(PS20),1)
 KFLAGS += -DG7_LAB_TRIANGLE
 UFLAGS += -DG7_LAB_PS20
-$(OUT)/g7umd.dll: umd_ps.inc umd_sm2.h umd_sm2.inc umd_depth.inc umd_triangle.inc triangle.h umd_lower.inc render_cmd.h
+$(OUT)/g7umd.dll: umd_ps.inc umd_sm2.h umd_sm2.inc umd_depth.inc umd_triangle.inc triangle.h umd_lower.inc render_cmd.h accel2d_abi.h
 endif
 
 $(OUT)/g7umd.dll: umd.c umd_kmd.h umd_caps.inc umd_resource.inc umd_raster.inc Makefile | check-kit

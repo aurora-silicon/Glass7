@@ -695,6 +695,74 @@ static void umd_sm2_classify_ps_fast(G7_SM2_INFO *info,
     }
 }
 
+static void umd_sm2_classify_ps_blur(G7_SM2_INFO *info,
+                                     const G7_SM2_INSN *insns,
+                                     UINT count) {
+    if (!info || !insns || count < 3u || info->ps_fast_kind != G7_SM2_PS_FAST_NONE)
+        return;
+    if ((info->flags & (G7_SM2_FLAG_HAS_FLOW | G7_SM2_FLAG_HAS_TEXKILL |
+                        G7_SM2_FLAG_HAS_ODEPTH | G7_SM2_FLAG_HAS_TEXLDP |
+                        G7_SM2_FLAG_HAS_TEXLDB | G7_SM2_FLAG_HAS_NONLINEAR_OP |
+                        G7_SM2_FLAG_HAS_MATRIX_OP)) != 0u)
+        return;
+    if (info->oc0_wmask != 0x0Fu)
+        return;
+    UINT8 smask = info->ps_sampled_mask;
+    if (smask == 0u || (smask & (smask - 1u)) != 0u)
+        return;
+    UINT8 sreg = 0u;
+    while (((smask >> sreg) & 1u) == 0u && sreg < UMD_SM2_MAX_PS_SAMPLERS)
+        sreg++;
+    if (sreg >= UMD_SM2_MAX_PS_SAMPLERS)
+        return;
+    if (info->ps_sampler_type[sreg] != (UINT8)G7_SM2_SAMPLER_NONE &&
+        info->ps_sampler_type[sreg] != (UINT8)G7_SM2_SAMPLER_2D)
+        return;
+
+    UINT texld_cnt = 0u;
+    for (UINT i = 0u; i < count; ++i) {
+        const G7_SM2_INSN *in = &insns[i];
+        UINT8 op = in->op;
+        if (op == (UINT8)G7_SM2_OP_NOP)
+            continue;
+        if (!umd_sm2_dst_no_shift(in->dst))
+            return;
+        if (in->dst.reg_type != (UINT8)G7_SM2_REG_TEMP &&
+            in->dst.reg_type != (UINT8)G7_SM2_REG_COLOROUT)
+            return;
+        if (op == (UINT8)G7_SM2_OP_TEXLD) {
+            if (in->ctrl != G7_SM2_TEXLD_NORMAL ||
+                (in->dst.dst_mod & G7_SM2_DSTMOD_SAT) != 0u ||
+                in->src[1].reg_type != (UINT8)G7_SM2_REG_SAMPLER ||
+                in->src[1].reg_num != sreg ||
+                in->src[1].swizzle != G7_SM2_SWZ_IDENTITY ||
+                in->src[1].src_mod != (UINT8)G7_SM2_SRCMOD_NONE ||
+                in->src[0].src_mod != (UINT8)G7_SM2_SRCMOD_NONE)
+                return;
+            texld_cnt++;
+            if (texld_cnt > 8u)
+                return;
+            continue;
+        }
+        if (op != (UINT8)G7_SM2_OP_MOV && op != (UINT8)G7_SM2_OP_ADD &&
+            op != (UINT8)G7_SM2_OP_SUB && op != (UINT8)G7_SM2_OP_MUL &&
+            op != (UINT8)G7_SM2_OP_MAD && op != (UINT8)G7_SM2_OP_LRP)
+            return;
+        for (UINT s = 0u; s < (UINT)in->src_count; ++s) {
+            UINT8 sm = in->src[s].src_mod;
+            if (sm != (UINT8)G7_SM2_SRCMOD_NONE &&
+                sm != (UINT8)G7_SM2_SRCMOD_NEG &&
+                sm != (UINT8)G7_SM2_SRCMOD_COMP)
+                return;
+        }
+    }
+    if (texld_cnt < 2u || texld_cnt > 8u)
+        return;
+
+    info->ps_blur_candidate = 1u;
+    info->ps_blur_sampler = sreg;
+}
+
 static inline void umd_sm2_emit_insn(G7_SM2_PROGRAM *prog_out,
                                      G7_SM2_INSN head_insns[3],
                                      G7_SM2_INSN *first_insn,
@@ -899,8 +967,11 @@ static BOOLEAN umd_sm2_compile_ex(const UINT *code, UINT words,
             info.dynamic_const_count = dyn_cnt;
             info.dynamic_bool_mask = info.bool_read_mask & ~info.def_bool_mask;
             info.insn_count = body_insns;
-            if (is_ps)
+            if (is_ps) {
                 umd_sm2_classify_ps_fast(&info, head_insns, body_insns);
+                if (prog_out)
+                    umd_sm2_classify_ps_blur(&info, prog_out->insns, body_insns);
+            }
 
             if (prog_out) {
                 prog_out->info = info;

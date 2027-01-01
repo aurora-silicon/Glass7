@@ -46,11 +46,25 @@ static NTSTATUS G7SetPointerShape(IN_CONST_HANDLE hAdapter,
 }
 static NTSTATUS G7ResetFromTimeout(IN_CONST_HANDLE hAdapter) {
     trace("!ResetFromTimeout", 0);
+#ifdef G7_LAB_TRIANGLE
+    ADAPTER *a = hAdapter;
+    if (a && a->accel2d)
+        (void)g7_2d_sync_read(a, 0u);
+    return STATUS_SUCCESS;
+#else
+    (void)hAdapter;
     return STATUS_NOT_SUPPORTED;
+#endif
 }
 static NTSTATUS G7RestartFromTimeout(IN_CONST_HANDLE hAdapter) {
     trace("!RestartFromTimeout", 0);
+#ifdef G7_LAB_TRIANGLE
+    (void)hAdapter;
+    return STATUS_SUCCESS;
+#else
+    (void)hAdapter;
     return STATUS_NOT_SUPPORTED;
+#endif
 }
 #ifdef G7_LAB_TRIANGLE
 #include "triangle_escape.inc"

@@ -396,6 +396,12 @@ static NTSTATUS G7SetVidPnSourceAddress(IN_CONST_HANDLE ctx,
     if (!q->hAllocation)
         return STATUS_SUCCESS;
 #ifdef G7_LAB_TRIANGLE
+    if (a->accel2d) {
+        const UINT32 *hdr_p = (const UINT32 *)q->hAllocation;
+        /* G7_ALLOC starts with 32-byte SURFACE followed by magic + surf_id. */
+        if (hdr_p[8] == 0x41323747u)
+            (void)g7_2d_sync_read(a, hdr_p[9]);
+    }
     if (q->PrimarySegment == 2) {
         if (q->PrimaryAddress.HighPart)
             return STATUS_INVALID_PARAMETER;

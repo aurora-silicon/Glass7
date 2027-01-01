@@ -4,6 +4,24 @@ typedef struct {
     D3DDDIFORMAT format;
     D3DDDI_RATIONAL refresh;
 } SURFACE;
+#ifdef G7_LAB_TRIANGLE
+#define G7_ALLOC_MAGIC 0x41323747u /* 'G72A' */
+typedef struct {
+    SURFACE s;
+    UINT32  magic;
+    UINT32  surf_id;
+} G7_ALLOC;
+C_ASSERT(FIELD_OFFSET(G7_ALLOC, s) == 0);
+C_ASSERT(FIELD_OFFSET(G7_ALLOC, magic) == 32);
+C_ASSERT(FIELD_OFFSET(G7_ALLOC, surf_id) == 36);
+static UINT32 g7_next_surf_id(ADAPTER *a) {
+    for (;;) {
+        UINT32 id = (UINT32)InterlockedIncrement(&a->next_surf_id);
+        if (id != 0u && id != 0xFFFFFFFFu)
+            return id;
+    }
+}
+#endif
 static BOOLEAN valid_surface(const SURFACE *s) {
     if (s->type < 1 || s->type > 4 || !s->width || s->width > 4096 || !s->height ||
         s->height > 4096)
@@ -76,6 +94,7 @@ G7GetStandardAllocationDriverData(IN_CONST_HANDLE ctx,
 static NTSTATUS G7CreateAllocation(IN_CONST_HANDLE ctx, INOUT_PDXGKARG_CREATEALLOCATION q) {
     trace("Allocate", q->NumAllocations);
 #ifdef G7_LAB_TRIANGLE
+    ADAPTER *a = ctx;
     if (!q->NumAllocations || q->NumAllocations > 128u)
         return STATUS_NOT_SUPPORTED;
     if (!q->pAllocationInfo)
@@ -94,12 +113,14 @@ static NTSTATUS G7CreateAllocation(IN_CONST_HANDLE ctx, INOUT_PDXGKARG_CREATEALL
             status = STATUS_INVALID_PARAMETER;
             goto fail;
         }
-        SURFACE *record = ExAllocatePoolWithTag(NonPagedPool, sizeof(s), 'sW7G');
+        G7_ALLOC *record = ExAllocatePoolWithTag(NonPagedPool, sizeof(*record), 'sW7G');
         if (!record) {
             status = STATUS_INSUFFICIENT_RESOURCES;
             goto fail;
         }
-        *record = s;
+        record->s = s;
+        record->magic = G7_ALLOC_MAGIC;
+        record->surf_id = g7_next_surf_id(a);
         i->Alignment = PAGE_SIZE;
         i->Size = (SIZE_T)s.pitch * s.height;
         i->PitchAlignedSize = i->Size;
@@ -172,10 +193,21 @@ fail:
 #endif
 }
 static NTSTATUS G7DestroyAllocation(IN_CONST_HANDLE ctx, IN_CONST_PDXGKARG_DESTROYALLOCATION q) {
+#ifdef G7_LAB_TRIANGLE
+    ADAPTER *a = ctx;
+#endif
     trace("DestroyAllocation", q->NumAllocations);
-    for (UINT j = 0; j < q->NumAllocations; j++)
-        if (q->pAllocationList[j])
+    for (UINT j = 0; j < q->NumAllocations; j++) {
+        if (q->pAllocationList[j]) {
+#ifdef G7_LAB_TRIANGLE
+            G7_ALLOC *rec = (G7_ALLOC *)q->pAllocationList[j];
+            if (a->accel2d && rec->magic == G7_ALLOC_MAGIC)
+                g7_2d_unregister(a, rec->surf_id);
+            rec->magic = 0u;
+#endif
             ExFreePoolWithTag(q->pAllocationList[j], 'sW7G');
+        }
+    }
     return STATUS_SUCCESS;
 }
 static NTSTATUS G7DescribeAllocation(IN_CONST_HANDLE ctx, INOUT_PDXGKARG_DESCRIBEALLOCATION q) {
@@ -234,8 +266,25 @@ static NTSTATUS G7BuildPagingBuffer(IN_CONST_HANDLE ctx, IN_PDXGKARG_BUILDPAGING
             pages(q->MapApertureSegment.pMdl, q->MapApertureSegment.MdlOffset, count * PAGE_SIZE);
         if (!map)
             return STATUS_INSUFFICIENT_RESOURCES;
+#ifdef G7_LAB_TRIANGLE
+        PMDL mdl = q->MapApertureSegment.pMdl;
+        SIZE_T mdl_pages = ADDRESS_AND_SIZE_TO_SPAN_PAGES(MmGetMdlVirtualAddress(mdl),
+                                                          MmGetMdlByteCount(mdl));
+        UINT mdl_off = q->MapApertureSegment.MdlOffset;
+        if (mdl_off > mdl_pages || count > mdl_pages - mdl_off)
+            return STATUS_INVALID_PARAMETER;
+        PPFN_NUMBER pfn_arr = MmGetMdlPfnArray(mdl);
+        for (SIZE_T i = 0; i < count; i++) {
+            a->aperture[start + i] = map + i * PAGE_SIZE;
+            if (a->aperture_pfn) {
+                PFN_NUMBER pfn = pfn_arr[mdl_off + i];
+                a->aperture_pfn[start + i] = (pfn <= 0xFFFFFFFFull) ? (UINT32)pfn : 0xFFFFFFFFu;
+            }
+        }
+#else
         for (SIZE_T i = 0; i < count; i++)
             a->aperture[start + i] = map + i * PAGE_SIZE;
+#endif
         return STATUS_SUCCESS;
     }
     if (q->Operation == DXGK_OPERATION_UNMAP_APERTURE_SEGMENT) {
@@ -244,6 +293,12 @@ static NTSTATUS G7BuildPagingBuffer(IN_CONST_HANDLE ctx, IN_PDXGKARG_BUILDPAGING
         if (q->UnmapApertureSegment.SegmentId != 2 || start >= APERTURE_PAGES ||
             count > APERTURE_PAGES - start)
             return STATUS_INVALID_PARAMETER;
+#ifdef G7_LAB_TRIANGLE
+        if (a->accel2d)
+            g7_2d_unmap_aperture_range(a, (UINT32)start, (UINT32)count);
+        if (a->aperture_pfn)
+            RtlZeroMemory(a->aperture_pfn + start, sizeof(UINT32) * count);
+#endif
         RtlZeroMemory(a->aperture + start, sizeof(PUCHAR) * count);
         return STATUS_SUCCESS;
     }
@@ -258,8 +313,12 @@ static NTSTATUS G7BuildPagingBuffer(IN_CONST_HANDLE ctx, IN_PDXGKARG_BUILDPAGING
             if (q->Fill.Destination.SegmentAddress.HighPart ||
                 !g7_aperture_mapped(a, q->Fill.Destination.SegmentAddress.LowPart, n))
                 return STATUS_INVALID_PARAMETER;
+            if (a->accel2d)
+                g7_2d_sync_range(a, 2u, q->Fill.Destination.SegmentAddress.LowPart, (UINT32)n, FALSE);
             g7_aperture_fill(a, q->Fill.Destination.SegmentAddress.LowPart, n, q->Fill.FillPattern);
             KeMemoryBarrier();
+            if (a->accel2d)
+                g7_2d_sync_range(a, 2u, q->Fill.Destination.SegmentAddress.LowPart, (UINT32)n, TRUE);
             return STATUS_SUCCESS;
         }
 #endif
@@ -268,9 +327,17 @@ static NTSTATUS G7BuildPagingBuffer(IN_CONST_HANDLE ctx, IN_PDXGKARG_BUILDPAGING
         ULONG *p = (ULONG *)segment(a, q->Fill.Destination.SegmentAddress, n);
         if (!p)
             return STATUS_INVALID_PARAMETER;
+#ifdef G7_LAB_TRIANGLE
+        if (a->accel2d)
+            g7_2d_sync_range(a, 1u, q->Fill.Destination.SegmentAddress.LowPart, (UINT32)n, FALSE);
+#endif
         for (SIZE_T i = 0; i < n / 4; i++)
             p[i] = q->Fill.FillPattern;
         KeMemoryBarrier();
+#ifdef G7_LAB_TRIANGLE
+        if (a->accel2d)
+            g7_2d_sync_range(a, 1u, q->Fill.Destination.SegmentAddress.LowPart, (UINT32)n, TRUE);
+#endif
         return STATUS_SUCCESS;
     }
     if (q->Operation == DXGK_OPERATION_TRANSFER) {
@@ -280,6 +347,12 @@ static NTSTATUS G7BuildPagingBuffer(IN_CONST_HANDLE ctx, IN_PDXGKARG_BUILDPAGING
         UINT dst_seg = q->Transfer.Destination.SegmentId;
         if (src_seg > 2 || dst_seg > 2 || n > APERTURE_BYTES)
             return STATUS_INVALID_PARAMETER;
+        if (a->accel2d) {
+            if (src_seg == 1 || src_seg == 2)
+                g7_2d_sync_range(a, src_seg, q->Transfer.Source.SegmentAddress.LowPart, (UINT32)n, FALSE);
+            if (dst_seg == 1 || dst_seg == 2)
+                g7_2d_sync_range(a, dst_seg, q->Transfer.Destination.SegmentAddress.LowPart, (UINT32)n, FALSE);
+        }
         if (src_seg == 2 && dst_seg == 2) {
             if (q->Transfer.Source.SegmentAddress.HighPart ||
                 q->Transfer.Destination.SegmentAddress.HighPart ||
@@ -289,6 +362,8 @@ static NTSTATUS G7BuildPagingBuffer(IN_CONST_HANDLE ctx, IN_PDXGKARG_BUILDPAGING
             g7_aperture_copy_within(a, q->Transfer.Destination.SegmentAddress.LowPart,
                                     q->Transfer.Source.SegmentAddress.LowPart, n);
             KeMemoryBarrier();
+            if (a->accel2d)
+                g7_2d_sync_range(a, 2u, q->Transfer.Destination.SegmentAddress.LowPart, (UINT32)n, TRUE);
             return STATUS_SUCCESS;
         }
         if (src_seg == 2) {
@@ -301,6 +376,8 @@ static NTSTATUS G7BuildPagingBuffer(IN_CONST_HANDLE ctx, IN_PDXGKARG_BUILDPAGING
                 return STATUS_INVALID_PARAMETER;
             g7_aperture_copy_out(a, q->Transfer.Source.SegmentAddress.LowPart, dst, n);
             KeMemoryBarrier();
+            if (a->accel2d && dst_seg == 1)
+                g7_2d_sync_range(a, 1u, q->Transfer.Destination.SegmentAddress.LowPart, (UINT32)n, TRUE);
             return STATUS_SUCCESS;
         }
         if (dst_seg == 2) {
@@ -313,6 +390,8 @@ static NTSTATUS G7BuildPagingBuffer(IN_CONST_HANDLE ctx, IN_PDXGKARG_BUILDPAGING
                 return STATUS_INVALID_PARAMETER;
             g7_aperture_copy_in(a, q->Transfer.Destination.SegmentAddress.LowPart, src, n);
             KeMemoryBarrier();
+            if (a->accel2d)
+                g7_2d_sync_range(a, 2u, q->Transfer.Destination.SegmentAddress.LowPart, (UINT32)n, TRUE);
             return STATUS_SUCCESS;
         }
 #endif
@@ -329,6 +408,10 @@ static NTSTATUS G7BuildPagingBuffer(IN_CONST_HANDLE ctx, IN_PDXGKARG_BUILDPAGING
             return STATUS_INVALID_PARAMETER;
         RtlMoveMemory(dst, src, n);
         KeMemoryBarrier();
+#ifdef G7_LAB_TRIANGLE
+        if (a->accel2d && q->Transfer.Destination.SegmentId == 1)
+            g7_2d_sync_range(a, 1u, q->Transfer.Destination.SegmentAddress.LowPart, (UINT32)n, TRUE);
+#endif
         return STATUS_SUCCESS;
     }
     return STATUS_NOT_SUPPORTED;

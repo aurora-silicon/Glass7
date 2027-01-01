@@ -252,6 +252,8 @@ typedef struct {
     UINT8     ps_fast_tc;
     UINT8     ps_fast_const_reg;
     UINT8     ps_fast_sat;
+    UINT8     ps_blur_candidate;
+    UINT8     ps_blur_sampler;
     UINT      version_token;
     UINT      word_count;
     UINT      insn_count;

@@ -403,8 +403,11 @@ static HRESULT APIENTRY G7UmdDestroyDevice(HANDLE hDevice) {
     }
 
 #ifdef G7_LAB_PS20
-    if (dev->pending_blts.rect_count > 0u)
-        (void)umd_flush_pending_blts(dev);
+    (void)umd_flush_gpu(dev);
+    if (dev->accel2d_work) {
+        umd_free(dev->accel2d_work);
+        dev->accel2d_work = NULL;
+    }
 #endif
 
     if (dev->hContext && dev->cb.pfnDestroyContextCb) {
@@ -487,6 +490,14 @@ static HRESULT APIENTRY G7UmdCreateDevice(HANDLE hAdapter, D3DDDIARG_CREATEDEVIC
             if (TpAllocWork(&work, umd_raster_tp_cb, dev, NULL) >= 0 && work != NULL)
                 dev->tp_work = work;
         }
+    }
+
+    dev->accel2d_caps = 0u;
+    umd_accel2d_query_caps(dev);
+    if (dev->accel2d_caps != 0u) {
+        dev->accel2d_work = umd_alloc(sizeof(G7_ACCEL2D_WORK));
+        if (!dev->accel2d_work)
+            dev->accel2d_caps = 0u;
     }
 #endif
 

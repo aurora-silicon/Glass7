@@ -7,6 +7,7 @@
 #ifdef G7_LAB_TRIANGLE
 #include "triangle.h"
 #include "render_cmd.h"
+#include "accel2d_abi.h"
 #endif
 
 // GPU offsets in this interval are backed by VidMm-locked guest pages, never
@@ -16,6 +17,28 @@
 #define APERTURE_BASE 0x10000000u
 #define APERTURE_BYTES (128u * 1024 * 1024)
 #define APERTURE_PAGES (APERTURE_BYTES / PAGE_SIZE)
+
+#ifdef G7_LAB_TRIANGLE
+#define G7_DMA_PRIV_BYTES 32768u
+
+typedef struct {
+    BOOLEAN in_use;
+    BOOLEAN maybe_gpu_dirty;
+    UINT32  surf_id;
+    UINT32  seg;
+    UINT32  base;
+    UINT32  first_page;
+    UINT32  page_count; /* 4 KiB page count for seg 2; byte size for seg 1 */
+    UINT32  width;
+    UINT32  height;
+    UINT32  pitch;
+    UINT32  format;
+    UINT32  pfn_hash;
+    UINT64  last_use;
+} G7_2D_HOST_SLOT;
+#else
+#define G7_DMA_PRIV_BYTES 12288u
+#endif
 
 typedef struct {
     DXGKRNL_INTERFACE k;
@@ -32,10 +55,217 @@ typedef struct {
     UINT triFence[G7_TRI_SLOTS];
     D3DDDI_GAMMA_RAMP_RGB256x3x16 gamma;
     BOOLEAN has_gamma;
+    KSPIN_LOCK accel2d_lock;
+    BOOLEAN accel2d;
+    UINT32 accel2d_caps;
+    UINT32 accel2d_seq;
+    volatile LONG next_surf_id;
+    PVOID accel2d_desc;
+    PHYSICAL_ADDRESS accel2d_desc_pa;
+    UINT32 *aperture_pfn;
+    UINT64 accel2d_lru;
+    G7_2D_HOST_SLOT accel2d_slots[G7_2D_MAX_SURFACES];
 #endif
     PUCHAR fb;
     PUCHAR aperture[APERTURE_PAGES];
 } ADAPTER;
+
+#ifdef G7_LAB_TRIANGLE
+#define G7_2D_REG(a, off)        ((volatile ULONG *)((PUCHAR)(a)->regs + (off)))
+#define G7_2D_READ(a, off)       READ_REGISTER_ULONG(G7_2D_REG((a), (off)))
+#define G7_2D_WRITE(a, off, val) WRITE_REGISTER_ULONG(G7_2D_REG((a), (off)), (val))
+
+static inline void g7_2d_pause(void) {
+    __asm__ volatile("pause" ::: "memory");
+}
+
+static void g7_2d_latch_fault_locked(ADAPTER *a) {
+    a->accel2d = FALSE;
+    a->accel2d_caps = 0;
+    RtlZeroMemory(a->accel2d_slots, sizeof(a->accel2d_slots));
+}
+
+static INT g7_2d_find_slot_locked(const ADAPTER *a, UINT32 surf_id) {
+    if (surf_id == 0u)
+        return -1;
+    for (UINT i = 0u; i < G7_2D_MAX_SURFACES; ++i) {
+        if (a->accel2d_slots[i].in_use && a->accel2d_slots[i].surf_id == surf_id)
+            return (INT)i;
+    }
+    return -1;
+}
+
+static UINT32 g7_2d_sync_op_locked(ADAPTER *a, UINT32 op, UINT32 arg) {
+    if (!a->accel2d || !a->regs)
+        return G7_2D_ERR_STATE;
+    G7_2D_WRITE(a, G7_2D_REG_SYNC_ARG, arg);
+    KeMemoryBarrier();
+    G7_2D_WRITE(a, G7_2D_REG_SYNC_OP, op);
+    KeMemoryBarrier();
+    ULONGLONG deadline = KeQueryInterruptTime() + 50000000ULL; /* 5s max */
+    for (UINT spin = 0u; spin < 20000000u; ++spin) {
+        ULONG st = G7_2D_READ(a, G7_2D_REG_STATUS);
+        if (st == G7_2D_STATUS_FAULT || st == G7_2D_STATUS_DISABLED) {
+            g7_2d_latch_fault_locked(a);
+            return G7_2D_ERR_GPU_FAULT;
+        }
+        if (st != G7_2D_STATUS_PENDING && st != G7_2D_STATUS_BUSY) {
+            ULONG err = G7_2D_READ(a, G7_2D_REG_LAST_ERR);
+            if (err == G7_2D_ERR_GPU_FAULT || err == G7_2D_ERR_GPU_TIMEOUT ||
+                err == G7_2D_ERR_GPU_SUBMIT) {
+                g7_2d_latch_fault_locked(a);
+            }
+            return err;
+        }
+        if ((spin & 255u) == 255u) {
+            if (KeQueryInterruptTime() >= deadline)
+                break;
+            KeStallExecutionProcessor(10);
+        }
+        g7_2d_pause();
+    }
+    g7_2d_latch_fault_locked(a);
+    return G7_2D_ERR_GPU_TIMEOUT;
+}
+
+static UINT32 g7_2d_sync_read(ADAPTER *a, UINT32 surf_id) {
+    if (!a || !a->accel2d)
+        return G7_2D_OK;
+    KIRQL old_irql;
+    UINT32 err = G7_2D_OK;
+    KeAcquireSpinLock(&a->accel2d_lock, &old_irql);
+    if (a->accel2d) {
+        if (surf_id == 0u) {
+            BOOLEAN any_dirty = FALSE;
+            for (UINT i = 0u; i < G7_2D_MAX_SURFACES; ++i) {
+                if (a->accel2d_slots[i].in_use && a->accel2d_slots[i].maybe_gpu_dirty) {
+                    any_dirty = TRUE;
+                    break;
+                }
+            }
+            if (any_dirty) {
+                err = g7_2d_sync_op_locked(a, G7_2D_SYNC_FLUSH_ALL, 0u);
+                if (err == G7_2D_OK) {
+                    for (UINT i = 0u; i < G7_2D_MAX_SURFACES; ++i)
+                        a->accel2d_slots[i].maybe_gpu_dirty = FALSE;
+                }
+            }
+        } else {
+            INT idx = g7_2d_find_slot_locked(a, surf_id);
+            if (idx >= 0 && a->accel2d_slots[idx].maybe_gpu_dirty) {
+                err = g7_2d_sync_op_locked(a, G7_2D_SYNC_TO_CPU, surf_id);
+                if (err == G7_2D_OK || err == G7_2D_ERR_UNKNOWN_SURF) {
+                    a->accel2d_slots[idx].maybe_gpu_dirty = FALSE;
+                    err = G7_2D_OK;
+                }
+            }
+        }
+    }
+    KeReleaseSpinLock(&a->accel2d_lock, old_irql);
+    return err;
+}
+
+static UINT32 g7_2d_mark_cpu_dirty(ADAPTER *a, UINT32 surf_id) {
+    if (!a || !a->accel2d || surf_id == 0u)
+        return G7_2D_OK;
+    KIRQL old_irql;
+    UINT32 err = G7_2D_OK;
+    KeAcquireSpinLock(&a->accel2d_lock, &old_irql);
+    if (a->accel2d) {
+        INT idx = g7_2d_find_slot_locked(a, surf_id);
+        if (idx >= 0) {
+            err = g7_2d_sync_op_locked(a, G7_2D_SYNC_FROM_CPU, surf_id);
+            a->accel2d_slots[idx].maybe_gpu_dirty = FALSE;
+            if (err == G7_2D_ERR_UNKNOWN_SURF)
+                err = G7_2D_OK;
+        }
+    }
+    KeReleaseSpinLock(&a->accel2d_lock, old_irql);
+    return err;
+}
+
+static void g7_2d_unregister(ADAPTER *a, UINT32 surf_id) {
+    if (!a || !a->accel2d || surf_id == 0u)
+        return;
+    KIRQL old_irql;
+    KeAcquireSpinLock(&a->accel2d_lock, &old_irql);
+    if (a->accel2d) {
+        INT idx = g7_2d_find_slot_locked(a, surf_id);
+        if (idx >= 0) {
+            (void)g7_2d_sync_op_locked(a, G7_2D_SYNC_UNREGISTER, surf_id);
+            RtlZeroMemory(&a->accel2d_slots[idx], sizeof(a->accel2d_slots[idx]));
+        }
+    }
+    KeReleaseSpinLock(&a->accel2d_lock, old_irql);
+}
+
+static void g7_2d_unmap_aperture_range(ADAPTER *a, UINT32 start_page, UINT32 page_count) {
+    if (!a || !a->accel2d || page_count == 0u)
+        return;
+    UINT32 end_page = start_page + page_count;
+    KIRQL old_irql;
+    KeAcquireSpinLock(&a->accel2d_lock, &old_irql);
+    if (a->accel2d) {
+        for (UINT i = 0u; i < G7_2D_MAX_SURFACES; ++i) {
+            G7_2D_HOST_SLOT *s = &a->accel2d_slots[i];
+            if (!s->in_use || s->seg != G7_2D_SEG_APERTURE)
+                continue;
+            UINT32 s_end = s->first_page + s->page_count;
+            if (s->first_page < end_page && start_page < s_end) {
+                if (s->maybe_gpu_dirty && a->accel2d)
+                    (void)g7_2d_sync_op_locked(a, G7_2D_SYNC_TO_CPU, s->surf_id);
+                if (a->accel2d)
+                    (void)g7_2d_sync_op_locked(a, G7_2D_SYNC_UNREGISTER, s->surf_id);
+                RtlZeroMemory(s, sizeof(*s));
+            }
+        }
+    }
+    KeReleaseSpinLock(&a->accel2d_lock, old_irql);
+}
+
+static void g7_2d_sync_range(ADAPTER *a, UINT32 seg, UINT32 base, UINT32 bytes,
+                             BOOLEAN mark_cpu_dirty) {
+    if (!a || !a->accel2d || bytes == 0u || (seg != 1u && seg != 2u))
+        return;
+    UINT32 r_start = 0u, r_end = 0u;
+    if (seg == 1u) {
+        r_start = base;
+        r_end = (bytes <= 0xFFFFFFFFu - base) ? (base + bytes) : 0xFFFFFFFFu;
+    } else {
+        if (base < APERTURE_BASE || base >= APERTURE_BASE + APERTURE_BYTES)
+            return;
+        UINT32 rel = base - APERTURE_BASE;
+        UINT32 max_b = APERTURE_BYTES - rel;
+        if (bytes > max_b)
+            bytes = max_b;
+        r_start = rel >> PAGE_SHIFT;
+        r_end = (UINT32)(((UINT64)rel + (UINT64)bytes + PAGE_SIZE - 1u) >> PAGE_SHIFT);
+    }
+    KIRQL old_irql;
+    KeAcquireSpinLock(&a->accel2d_lock, &old_irql);
+    if (a->accel2d) {
+        for (UINT i = 0u; i < G7_2D_MAX_SURFACES; ++i) {
+            G7_2D_HOST_SLOT *s = &a->accel2d_slots[i];
+            if (!s->in_use || s->seg != seg)
+                continue;
+            UINT32 s_start = (seg == 1u) ? s->base : s->first_page;
+            UINT32 s_end = s_start + s->page_count;
+            if (s_start < r_end && r_start < s_end) {
+                if (mark_cpu_dirty) {
+                    if (a->accel2d)
+                        (void)g7_2d_sync_op_locked(a, G7_2D_SYNC_FROM_CPU, s->surf_id);
+                    s->maybe_gpu_dirty = FALSE;
+                } else if (s->maybe_gpu_dirty) {
+                    if (a->accel2d)
+                        (void)g7_2d_sync_op_locked(a, G7_2D_SYNC_TO_CPU, s->surf_id);
+                    s->maybe_gpu_dirty = FALSE;
+                }
+            }
+        }
+    }
+    KeReleaseSpinLock(&a->accel2d_lock, old_irql);
+}
+#endif
 static void trace(const char *s, ULONG value) {
 #ifdef G7_QEMU_TRACE
 #define dbgout(b) __asm__ volatile("outb %0,$0xe9" ::"a"((unsigned char)(b)))
@@ -57,6 +287,15 @@ static NTSTATUS G7AddDevice(IN_CONST_PDEVICE_OBJECT p, OUT_PPVOID context) {
     if (!a)
         return STATUS_INSUFFICIENT_RESOURCES;
     RtlZeroMemory(a, sizeof(*a));
+#ifdef G7_LAB_TRIANGLE
+    KeInitializeSpinLock(&a->accel2d_lock);
+    a->aperture_pfn = ExAllocatePoolWithTag(NonPagedPool, APERTURE_PAGES * sizeof(UINT32), 'pW7G');
+    if (!a->aperture_pfn) {
+        ExFreePoolWithTag(a, 'dW7G');
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    RtlZeroMemory(a->aperture_pfn, APERTURE_PAGES * sizeof(UINT32));
+#endif
     *context = a;
     return STATUS_SUCCESS;
 }
@@ -114,6 +353,54 @@ static NTSTATUS G7StartDevice(IN_CONST_PVOID ctx, IN_PDXGK_START_INFO start,
         WRITE_REGISTER_ULONG(io + 2, 1);
     }
     trace("doorbell", a->irq);
+#ifdef G7_LAB_TRIANGLE
+    a->accel2d = FALSE;
+    a->accel2d_caps = 0;
+    a->accel2d_seq = 0;
+    a->accel2d_lru = 0;
+    RtlZeroMemory(a->accel2d_slots, sizeof(a->accel2d_slots));
+    if (a->irq && a->regs) {
+        ULONG id2d = G7_2D_READ(a, G7_2D_REG_BASE);
+        ULONG caps2d = G7_2D_READ(a, G7_2D_REG_CAPS);
+        ULONG st2d = G7_2D_READ(a, G7_2D_REG_STATUS);
+        ULONG ver2d = (caps2d & G7_2D_CAP_VER_MASK) >> G7_2D_CAP_VER_SHIFT;
+        if (id2d == G7_2D_ID && ver2d == G7_2D_ABI_VERSION &&
+            (caps2d & G7_2D_CAP_BLT) != 0u &&
+            st2d != G7_2D_STATUS_DISABLED && st2d != G7_2D_STATUS_FAULT) {
+            PHYSICAL_ADDRESS low = {0};
+            PHYSICAL_ADDRESS high;
+            PHYSICAL_ADDRESS boundary = {0};
+            high.QuadPart = 0xFFFFFFFFULL;
+            PVOID desc = MmAllocateContiguousMemorySpecifyCache(
+                G7_2D_DESC_PAGE_BYTES, low, high, boundary, MmCached);
+            if (desc) {
+                PHYSICAL_ADDRESS pa = MmGetPhysicalAddress(desc);
+                if (pa.QuadPart != 0 && (pa.LowPart & (PAGE_SIZE - 1u)) == 0u) {
+                    RtlZeroMemory(desc, G7_2D_DESC_PAGE_BYTES);
+                    KeMemoryBarrier();
+                    G7_2D_WRITE(a, G7_2D_REG_DESC_LO, pa.LowPart);
+                    G7_2D_WRITE(a, G7_2D_REG_DESC_HI, (ULONG)pa.HighPart);
+                    KeMemoryBarrier();
+                    if (G7_2D_READ(a, G7_2D_REG_DESC_LO) == pa.LowPart &&
+                        G7_2D_READ(a, G7_2D_REG_DESC_HI) == (ULONG)pa.HighPart) {
+                        a->accel2d_desc = desc;
+                        a->accel2d_desc_pa = pa;
+                        a->accel2d_seq = G7_2D_READ(a, G7_2D_REG_DONE_SEQ);
+                        a->accel2d_caps = caps2d;
+                        a->accel2d = TRUE;
+                    } else {
+                        G7_2D_WRITE(a, G7_2D_REG_DESC_LO, 0);
+                        G7_2D_WRITE(a, G7_2D_REG_DESC_HI, 0);
+                        MmFreeContiguousMemorySpecifyCache(desc, G7_2D_DESC_PAGE_BYTES, MmCached);
+                    }
+                } else {
+                    MmFreeContiguousMemorySpecifyCache(desc, G7_2D_DESC_PAGE_BYTES, MmCached);
+                }
+            }
+        }
+    }
+    trace("accel2d", a->accel2d ? a->accel2d_caps : 0);
+#endif
     *sources = 1;
     *children = 1;
     return STATUS_SUCCESS;
@@ -121,6 +408,28 @@ static NTSTATUS G7StartDevice(IN_CONST_PVOID ctx, IN_PDXGK_START_INFO start,
 static NTSTATUS G7StopDevice(IN_CONST_PVOID ctx) {
     ADAPTER *a = ctx;
     trace("StopDevice", 0);
+#ifdef G7_LAB_TRIANGLE
+    {
+        KIRQL old_irql;
+        KeAcquireSpinLock(&a->accel2d_lock, &old_irql);
+        if (a->accel2d && a->regs) {
+            (void)g7_2d_sync_op_locked(a, G7_2D_SYNC_FLUSH_ALL, 0u);
+            G7_2D_WRITE(a, G7_2D_REG_DESC_LO, 0);
+            G7_2D_WRITE(a, G7_2D_REG_DESC_HI, 0);
+        }
+        a->accel2d = FALSE;
+        a->accel2d_caps = 0;
+        RtlZeroMemory(a->accel2d_slots, sizeof(a->accel2d_slots));
+        KeReleaseSpinLock(&a->accel2d_lock, old_irql);
+        if (a->accel2d_desc) {
+            MmFreeContiguousMemorySpecifyCache(a->accel2d_desc, G7_2D_DESC_PAGE_BYTES, MmCached);
+            a->accel2d_desc = NULL;
+            a->accel2d_desc_pa.QuadPart = 0;
+        }
+        if (a->aperture_pfn)
+            RtlZeroMemory(a->aperture_pfn, APERTURE_PAGES * sizeof(UINT32));
+    }
+#endif
     if (a->irq && a->regs) {
         volatile ULONG *io = (volatile ULONG *)((PUCHAR)a->regs + 0x600);
         WRITE_REGISTER_ULONG(io + 2, 0);
@@ -143,6 +452,13 @@ static NTSTATUS G7StopDevice(IN_CONST_PVOID ctx) {
 static NTSTATUS G7RemoveDevice(IN_CONST_PVOID ctx) {
     trace("RemoveDevice", 0);
     G7StopDevice(ctx);
+#ifdef G7_LAB_TRIANGLE
+    ADAPTER *a = ctx;
+    if (a->aperture_pfn) {
+        ExFreePoolWithTag(a->aperture_pfn, 'pW7G');
+        a->aperture_pfn = NULL;
+    }
+#endif
     ExFreePoolWithTag(ctx, 'dW7G');
     return STATUS_SUCCESS;
 }
@@ -254,7 +570,7 @@ static NTSTATUS G7CreateContext(IN_CONST_HANDLE device, INOUT_PDXGKARG_CREATECON
         return STATUS_INVALID_PARAMETER;
     c->ContextInfo.DmaBufferSize = 65536;
     c->ContextInfo.DmaBufferSegmentSet = 0;
-    c->ContextInfo.DmaBufferPrivateDataSize = 12288;
+    c->ContextInfo.DmaBufferPrivateDataSize = G7_DMA_PRIV_BYTES;
     c->ContextInfo.AllocationListSize = 256;
     c->ContextInfo.PatchLocationListSize = 256;
     c->hContext = device;

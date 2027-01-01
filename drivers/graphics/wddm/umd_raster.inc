@@ -5565,6 +5565,1389 @@ static BOOLEAN umd_tri_offload_uv_const(const G7_PIPELINE_STATE *st, const G7_SW
     }
     return TRUE;
 }
+
+/* ---- GPU Accel2D Quad2D & Blur8 Offload (G7_LAB_PS20) ------------------- */
+
+#define G7_BLUR_SYM_CONST 0u
+#define G7_BLUR_SYM_COORD 1u
+#define G7_BLUR_SYM_COLOR 2u
+
+typedef struct {
+    UINT8 kind;
+    UINT8 tc_reg;
+    UINT8 tc_lane;
+    UINT8 color_ch;
+    FLOAT k_val;
+    FLOAT w[8];
+} G7_BLUR_SYM_LANE;
+
+typedef struct {
+    UINT8 tc_u, lane_u;
+    UINT8 tc_v, lane_v;
+    FLOAT off_u, off_v;
+} G7_BLUR_TAP_SRC;
+
+typedef struct {
+    UINT32          tap_count;
+    G7_BLUR_TAP_SRC taps[8];
+    FLOAT           tap_weight[8][4];
+    FLOAT           const_add[4];
+} G7_BLUR_PLAN;
+
+typedef struct {
+    G7_BLUR_SYM_LANE r[UMD_SM2_MAX_TEMPS][4];
+    G7_BLUR_SYM_LANE oc0[4];
+    G7_BLUR_PLAN     blur_plan;
+    FLOAT            eff_consts[UMD_SM2_MAX_PS_CONSTS][4];
+    G7_SW_VERT       quad_v[6];
+} G7_ACCEL2D_WORK;
+
+static INT umd_ceil_to_int(FLOAT x) {
+    INT i = (INT)x;
+    return ((FLOAT)i < x) ? (i + 1) : i;
+}
+
+static FLOAT umd_abs_f(FLOAT x) {
+    return (x < 0.0f) ? -x : x;
+}
+
+static void umd_blur_make_const(G7_BLUR_SYM_LANE *dst, FLOAT v) {
+    dst->kind = G7_BLUR_SYM_CONST;
+    dst->tc_reg = 0u;
+    dst->tc_lane = 0u;
+    dst->color_ch = 0u;
+    dst->k_val = v;
+    for (UINT t = 0u; t < 8u; ++t)
+        dst->w[t] = 0.0f;
+}
+
+static BOOLEAN umd_blur_read_src(const G7_ACCEL2D_WORK *wk,
+                                 const FLOAT eff_consts[UMD_SM2_MAX_PS_CONSTS][4],
+                                 const FLOAT *const_v0,
+                                 G7_SM2_SRC src,
+                                 G7_BLUR_SYM_LANE out[4]) {
+    G7_BLUR_SYM_LANE raw[4];
+    if (src.reg_type == (UINT8)G7_SM2_REG_TEMP) {
+        if (src.reg_num >= UMD_SM2_MAX_TEMPS)
+            return FALSE;
+        for (UINT c = 0u; c < 4u; ++c)
+            raw[c] = wk->r[src.reg_num][c];
+    } else if (src.reg_type == (UINT8)G7_SM2_REG_CONST) {
+        if (src.reg_num >= UMD_SM2_MAX_PS_CONSTS)
+            return FALSE;
+        for (UINT c = 0u; c < 4u; ++c)
+            umd_blur_make_const(&raw[c], eff_consts[src.reg_num][c]);
+    } else if (src.reg_type == (UINT8)G7_SM2_REG_TEXTURE) {
+        if (src.reg_num >= G7_TEXTURE_INPUTS)
+            return FALSE;
+        for (UINT c = 0u; c < 4u; ++c) {
+            umd_blur_make_const(&raw[c], 0.0f);
+            raw[c].kind = G7_BLUR_SYM_COORD;
+            raw[c].tc_reg = src.reg_num;
+            raw[c].tc_lane = (UINT8)c;
+        }
+    } else if (src.reg_type == (UINT8)G7_SM2_REG_INPUT && src.reg_num == 0u && const_v0) {
+        for (UINT c = 0u; c < 4u; ++c)
+            umd_blur_make_const(&raw[c], const_v0[c]);
+    } else {
+        return FALSE;
+    }
+
+    for (UINT c = 0u; c < 4u; ++c) {
+        UINT lane = G7_SM2_SWZ_LANE(src.swizzle, c);
+        G7_BLUR_SYM_LANE v = raw[lane];
+        if (src.src_mod == (UINT8)G7_SM2_SRCMOD_NONE) {
+            /* keep */
+        } else if (src.src_mod == (UINT8)G7_SM2_SRCMOD_NEG) {
+            if (v.kind == G7_BLUR_SYM_COORD)
+                return FALSE;
+            v.k_val = -v.k_val;
+            if (v.kind == G7_BLUR_SYM_COLOR) {
+                for (UINT t = 0u; t < 8u; ++t)
+                    v.w[t] = -v.w[t];
+            }
+        } else if (src.src_mod == (UINT8)G7_SM2_SRCMOD_COMP) {
+            if (v.kind == G7_BLUR_SYM_COORD)
+                return FALSE;
+            v.k_val = 1.0f - v.k_val;
+            if (v.kind == G7_BLUR_SYM_COLOR) {
+                for (UINT t = 0u; t < 8u; ++t)
+                    v.w[t] = -v.w[t];
+            }
+        } else {
+            return FALSE;
+        }
+        out[c] = v;
+    }
+    return TRUE;
+}
+
+static BOOLEAN umd_blur_add_lane(const G7_BLUR_SYM_LANE *a, const G7_BLUR_SYM_LANE *b,
+                                 FLOAT sign_b, G7_BLUR_SYM_LANE *out) {
+    if (a->kind == G7_BLUR_SYM_CONST && b->kind == G7_BLUR_SYM_CONST) {
+        umd_blur_make_const(out, a->k_val + sign_b * b->k_val);
+        return TRUE;
+    }
+    if (a->kind == G7_BLUR_SYM_COORD && b->kind == G7_BLUR_SYM_CONST) {
+        *out = *a;
+        out->k_val = a->k_val + sign_b * b->k_val;
+        return TRUE;
+    }
+    if (a->kind == G7_BLUR_SYM_CONST && b->kind == G7_BLUR_SYM_COORD && sign_b > 0.0f) {
+        *out = *b;
+        out->k_val = a->k_val + b->k_val;
+        return TRUE;
+    }
+    if (a->kind == G7_BLUR_SYM_COLOR && b->kind == G7_BLUR_SYM_CONST) {
+        *out = *a;
+        out->k_val = a->k_val + sign_b * b->k_val;
+        return TRUE;
+    }
+    if (a->kind == G7_BLUR_SYM_CONST && b->kind == G7_BLUR_SYM_COLOR) {
+        *out = *b;
+        out->k_val = a->k_val + sign_b * b->k_val;
+        for (UINT t = 0u; t < 8u; ++t)
+            out->w[t] = sign_b * b->w[t];
+        return TRUE;
+    }
+    if (a->kind == G7_BLUR_SYM_COLOR && b->kind == G7_BLUR_SYM_COLOR &&
+        a->color_ch == b->color_ch) {
+        *out = *a;
+        out->k_val = a->k_val + sign_b * b->k_val;
+        for (UINT t = 0u; t < 8u; ++t)
+            out->w[t] = a->w[t] + sign_b * b->w[t];
+        return TRUE;
+    }
+    return FALSE;
+}
+
+static BOOLEAN umd_blur_mul_lane(const G7_BLUR_SYM_LANE *a, const G7_BLUR_SYM_LANE *b,
+                                 G7_BLUR_SYM_LANE *out) {
+    if (a->kind == G7_BLUR_SYM_CONST && b->kind == G7_BLUR_SYM_CONST) {
+        umd_blur_make_const(out, a->k_val * b->k_val);
+        return TRUE;
+    }
+    if (a->kind == G7_BLUR_SYM_COLOR && b->kind == G7_BLUR_SYM_CONST) {
+        FLOAT s = b->k_val;
+        *out = *a;
+        out->k_val = a->k_val * s;
+        for (UINT t = 0u; t < 8u; ++t)
+            out->w[t] = a->w[t] * s;
+        return TRUE;
+    }
+    if (a->kind == G7_BLUR_SYM_CONST && b->kind == G7_BLUR_SYM_COLOR) {
+        FLOAT s = a->k_val;
+        *out = *b;
+        out->k_val = b->k_val * s;
+        for (UINT t = 0u; t < 8u; ++t)
+            out->w[t] = b->w[t] * s;
+        return TRUE;
+    }
+    return FALSE;
+}
+
+static __declspec(noinline) BOOLEAN
+umd_accel2d_analyze_blur8(const G7_SM2_PROGRAM *prog,
+                          const FLOAT eff_consts[UMD_SM2_MAX_PS_CONSTS][4],
+                          const FLOAT *const_v0,
+                          G7_ACCEL2D_WORK *wk) {
+    for (UINT k = 0u; k < UMD_SM2_MAX_TEMPS; ++k) {
+        for (UINT c = 0u; c < 4u; ++c)
+            umd_blur_make_const(&wk->r[k][c], 0.0f);
+    }
+    for (UINT c = 0u; c < 4u; ++c)
+        umd_blur_make_const(&wk->oc0[c], 0.0f);
+
+    G7_BLUR_PLAN *plan = &wk->blur_plan;
+    umd_zero(plan, sizeof(*plan));
+    UINT8 oc0_written = 0u;
+
+    for (UINT i = 0u; i < prog->insn_count; ++i) {
+        const G7_SM2_INSN *in = &prog->insns[i];
+        UINT8 op = in->op;
+        if (op == (UINT8)G7_SM2_OP_NOP)
+            continue;
+
+        G7_BLUR_SYM_LANE s0[4], s1[4], s2[4], res[4];
+        if (!umd_blur_read_src(wk, eff_consts, const_v0, in->src[0], s0))
+            return FALSE;
+
+        if (op == (UINT8)G7_SM2_OP_TEXLD) {
+            if (plan->tap_count >= 8u ||
+                s0[0].kind != G7_BLUR_SYM_COORD || s0[1].kind != G7_BLUR_SYM_COORD)
+                return FALSE;
+            UINT32 t = plan->tap_count++;
+            plan->taps[t].tc_u = s0[0].tc_reg;
+            plan->taps[t].lane_u = s0[0].tc_lane;
+            plan->taps[t].off_u = s0[0].k_val;
+            plan->taps[t].tc_v = s0[1].tc_reg;
+            plan->taps[t].lane_v = s0[1].tc_lane;
+            plan->taps[t].off_v = s0[1].k_val;
+            for (UINT c = 0u; c < 4u; ++c) {
+                umd_blur_make_const(&res[c], 0.0f);
+                res[c].kind = G7_BLUR_SYM_COLOR;
+                res[c].color_ch = (UINT8)c;
+                res[c].w[t] = 1.0f;
+            }
+        } else {
+            if (in->src_count >= 2u && !umd_blur_read_src(wk, eff_consts, const_v0, in->src[1], s1))
+                return FALSE;
+            if (in->src_count >= 3u && !umd_blur_read_src(wk, eff_consts, const_v0, in->src[2], s2))
+                return FALSE;
+            for (UINT c = 0u; c < 4u; ++c) {
+                if ((in->dst.write_mask & (1u << c)) == 0u)
+                    continue;
+                if (op == (UINT8)G7_SM2_OP_MOV) {
+                    res[c] = s0[c];
+                } else if (op == (UINT8)G7_SM2_OP_ADD) {
+                    if (!umd_blur_add_lane(&s0[c], &s1[c], 1.0f, &res[c]))
+                        return FALSE;
+                } else if (op == (UINT8)G7_SM2_OP_SUB) {
+                    if (!umd_blur_add_lane(&s0[c], &s1[c], -1.0f, &res[c]))
+                        return FALSE;
+                } else if (op == (UINT8)G7_SM2_OP_MUL) {
+                    if (!umd_blur_mul_lane(&s0[c], &s1[c], &res[c]))
+                        return FALSE;
+                } else if (op == (UINT8)G7_SM2_OP_MAD) {
+                    G7_BLUR_SYM_LANE prod;
+                    if (!umd_blur_mul_lane(&s0[c], &s1[c], &prod) ||
+                        !umd_blur_add_lane(&prod, &s2[c], 1.0f, &res[c]))
+                        return FALSE;
+                } else if (op == (UINT8)G7_SM2_OP_LRP) {
+                    G7_BLUR_SYM_LANE diff, scaled;
+                    if (s0[c].kind != G7_BLUR_SYM_CONST ||
+                        !umd_blur_add_lane(&s1[c], &s2[c], -1.0f, &diff) ||
+                        !umd_blur_mul_lane(&s0[c], &diff, &scaled) ||
+                        !umd_blur_add_lane(&scaled, &s2[c], 1.0f, &res[c]))
+                        return FALSE;
+                } else {
+                    return FALSE;
+                }
+            }
+        }
+
+        BOOLEAN is_sat = ((in->dst.dst_mod & G7_SM2_DSTMOD_SAT) != 0u) ? TRUE : FALSE;
+        G7_BLUR_SYM_LANE *dst_reg = (in->dst.reg_type == (UINT8)G7_SM2_REG_COLOROUT)
+                                        ? wk->oc0
+                                        : wk->r[in->dst.reg_num];
+        for (UINT c = 0u; c < 4u; ++c) {
+            if ((in->dst.write_mask & (1u << c)) == 0u)
+                continue;
+            if (is_sat) {
+                if (res[c].kind == G7_BLUR_SYM_CONST) {
+                    res[c].k_val = umd_clamp01(res[c].k_val);
+                } else if (in->dst.reg_type != (UINT8)G7_SM2_REG_COLOROUT) {
+                    return FALSE;
+                }
+            }
+            dst_reg[c] = res[c];
+        }
+        if (in->dst.reg_type == (UINT8)G7_SM2_REG_COLOROUT)
+            oc0_written |= in->dst.write_mask;
+    }
+
+    if (oc0_written != 0x0Fu || plan->tap_count < 2u || plan->tap_count > 8u)
+        return FALSE;
+
+    for (UINT c = 0u; c < 4u; ++c) {
+        const G7_BLUR_SYM_LANE *ol = &wk->oc0[c];
+        if (ol->kind == G7_BLUR_SYM_CONST) {
+            if (!umd_is_finite_f(ol->k_val))
+                return FALSE;
+            plan->const_add[c] = ol->k_val;
+            for (UINT t = 0u; t < 8u; ++t)
+                plan->tap_weight[t][c] = 0.0f;
+        } else if (ol->kind == G7_BLUR_SYM_COLOR && ol->color_ch == (UINT8)c) {
+            if (!umd_is_finite_f(ol->k_val))
+                return FALSE;
+            plan->const_add[c] = ol->k_val;
+            for (UINT t = 0u; t < 8u; ++t) {
+                FLOAT wt = (t < plan->tap_count) ? ol->w[t] : 0.0f;
+                if (!umd_is_finite_f(wt))
+                    return FALSE;
+                plan->tap_weight[t][c] = wt;
+            }
+        } else {
+            return FALSE;
+        }
+    }
+    return TRUE;
+}
+
+static BOOLEAN umd_accel2d_tri_cull_ok(const G7_SW_VERT v[3], UINT cull) {
+    double area2 = ((double)v[1].x - (double)v[0].x) * ((double)v[2].y - (double)v[0].y) -
+                   ((double)v[1].y - (double)v[0].y) * ((double)v[2].x - (double)v[0].x);
+    if (area2 == 0.0)
+        return FALSE;
+    if (cull == D3DCULL_CW && area2 > 0.0)
+        return FALSE;
+    if (cull == D3DCULL_CCW && area2 < 0.0)
+        return FALSE;
+    return TRUE;
+}
+
+/* Detect whether two unculled screen-space triangles form an exact axis-aligned
+ * rectangle with 4 corners TL, TR, BL, BR. Returns TRUE and writes corners[0..3]. */
+static BOOLEAN umd_accel2d_detect_rect(const G7_SW_VERT t0[3], const G7_SW_VERT t1[3],
+                                       G7_SW_VERT corners[4]) {
+    FLOAT rx0 = t0[0].x, rx1 = t0[0].x;
+    FLOAT ry0 = t0[0].y, ry1 = t0[0].y;
+    for (UINT i = 0u; i < 3u; ++i) {
+        if (t0[i].x < rx0) rx0 = t0[i].x;
+        if (t0[i].x > rx1) rx1 = t0[i].x;
+        if (t0[i].y < ry0) ry0 = t0[i].y;
+        if (t0[i].y > ry1) ry1 = t0[i].y;
+        if (t1[i].x < rx0) rx0 = t1[i].x;
+        if (t1[i].x > rx1) rx1 = t1[i].x;
+        if (t1[i].y < ry0) ry0 = t1[i].y;
+        if (t1[i].y > ry1) ry1 = t1[i].y;
+    }
+    if (!(rx1 > rx0 && ry1 > ry0))
+        return FALSE;
+
+    UINT mask0 = 0u, mask1 = 0u;
+    BOOLEAN have[4] = { FALSE, FALSE, FALSE, FALSE };
+    for (UINT pass = 0u; pass < 2u; ++pass) {
+        const G7_SW_VERT *tri = (pass == 0u) ? t0 : t1;
+        UINT m = 0u;
+        for (UINT i = 0u; i < 3u; ++i) {
+            UINT cx, cy;
+            if (tri[i].x == rx0) cx = 0u;
+            else if (tri[i].x == rx1) cx = 1u;
+            else return FALSE;
+            if (tri[i].y == ry0) cy = 0u;
+            else if (tri[i].y == ry1) cy = 1u;
+            else return FALSE;
+            UINT cid = (cy << 1u) | cx; /* 0=TL, 1=TR, 2=BL, 3=BR */
+            m |= (1u << cid);
+            if (!have[cid]) {
+                corners[cid] = tri[i];
+                have[cid] = TRUE;
+            } else {
+                /* Shared diagonal vertices must agree on texcoords and color. */
+                if (umd_abs_f(corners[cid].r - tri[i].r) > 1e-4f ||
+                    umd_abs_f(corners[cid].g - tri[i].g) > 1e-4f ||
+                    umd_abs_f(corners[cid].b - tri[i].b) > 1e-4f ||
+                    umd_abs_f(corners[cid].a - tri[i].a) > 1e-4f)
+                    return FALSE;
+                for (UINT j = 0u; j < G7_UV_COMPONENTS; ++j) {
+                    if (umd_abs_f(corners[cid].uv.c[j] - tri[i].uv.c[j]) > 1e-4f)
+                        return FALSE;
+                }
+            }
+        }
+        if (pass == 0u) mask0 = m;
+        else mask1 = m;
+    }
+
+    if ((mask0 | mask1) != 0x0Fu)
+        return FALSE;
+    UINT shared = mask0 & mask1;
+    if (shared != 0x09u && shared != 0x06u) /* TL+BR or TR+BL diagonal */
+        return FALSE;
+    /* Each triangle must have 3 distinct corners. */
+    if ((mask0 & (mask0 - 1u)) == 0u || (mask1 & (mask1 - 1u)) == 0u)
+        return FALSE;
+    UINT only0 = mask0 & ~shared;
+    UINT only1 = mask1 & ~shared;
+    if (only0 == 0u || (only0 & (only0 - 1u)) != 0u ||
+        only1 == 0u || (only1 & (only1 - 1u)) != 0u)
+        return FALSE;
+    return TRUE;
+}
+
+typedef struct {
+    UINT8         kind; /* 0=QUAD2D, 1=BLUR8 */
+    UINT8         quad_mode;
+    UINT8         filter;
+    UINT8         addr_u;
+    UINT8         addr_v;
+    UINT8         blend;
+    UINT8         tc_idx;
+    UINT8         sampler_idx;
+    BOOLEAN       need_const_v0;
+    BOOLEAN       src_is_xrgb;
+    BOOLEAN       dst_is_xrgb;
+    D3DKMT_HANDLE src_alloc;
+    D3DKMT_HANDLE dst_alloc;
+    UINT32        solid_argb;
+    UINT32        border_argb;
+    UINT16        mul_rgba[4];
+    INT32         force_a;
+    RECT          clip;
+} G7_A2D_DRAW_PLAN;
+
+static BOOLEAN umd_accel2d_check_tex(const G7_PIPELINE_STATE *st, UINT sampler_idx,
+                                     BOOLEAN require_linear,
+                                     D3DKMT_HANDLE *out_alloc, BOOLEAN *out_xrgb,
+                                     UINT8 *out_filter, UINT8 *out_au, UINT8 *out_av,
+                                     UINT32 *out_border) {
+    if (sampler_idx >= G7_TEXTURE_INPUTS)
+        return FALSE;
+    G7_RESOURCE *tex = st->textures[sampler_idx];
+    if (!tex || tex->surf_count != 1u || tex->mip_levels > 1u ||
+        tex->is_cubemap || tex->is_volume || tex->is_depth_stencil || tex->is_linear_buffer ||
+        !tex->subs[0].has_km_alloc || tex->subs[0].app_locked ||
+        !umd_is_color32_format(tex->format) ||
+        tex->subs[0].byte_size > G7_2D_SCRATCH_BYTES ||
+        st->tss[sampler_idx][D3DDDITSS_SRGBTEXTURE] != 0u)
+        return FALSE;
+
+    UINT minf = st->tss[sampler_idx][D3DDDITSS_MINFILTER];
+    UINT magf = st->tss[sampler_idx][D3DDDITSS_MAGFILTER];
+    UINT au = st->tss[sampler_idx][D3DDDITSS_ADDRESSU];
+    UINT av = st->tss[sampler_idx][D3DDDITSS_ADDRESSV];
+    UINT eff_min = (minf == D3DDDITEXF_LINEAR) ? 2u :
+                   (minf == D3DDDITEXF_ANISOTROPIC ? 3u : 1u);
+    UINT eff_mag = (magf == D3DDDITEXF_LINEAR) ? 2u :
+                   (magf == D3DDDITEXF_ANISOTROPIC ? 3u : 1u);
+    if (eff_min != eff_mag || (eff_min != 1u && eff_min != 2u))
+        return FALSE;
+    if (require_linear && eff_min != 2u)
+        return FALSE;
+    if ((au != D3DTADDRESS_CLAMP && au != D3DTADDRESS_WRAP) ||
+        (av != D3DTADDRESS_CLAMP && av != D3DTADDRESS_WRAP))
+        return FALSE;
+
+    *out_alloc = tex->subs[0].hAllocation;
+    *out_xrgb = (tex->format == D3DDDIFMT_X8R8G8B8) ? TRUE : FALSE;
+    *out_filter = (eff_min == 2u) ? G7_2D_FILTER_LINEAR : G7_2D_FILTER_POINT;
+    *out_au = (au == D3DTADDRESS_WRAP) ? G7_2D_ADDR_WRAP : G7_2D_ADDR_CLAMP;
+    *out_av = (av == D3DTADDRESS_WRAP) ? G7_2D_ADDR_WRAP : G7_2D_ADDR_CLAMP;
+    *out_border = st->tss[sampler_idx][D3DDDITSS_BORDERCOLOR];
+    return TRUE;
+}
+
+static BOOLEAN umd_accel2d_fetch_tri(const G7_PIPELINE_STATE *st, const G7_VLAYOUT *vl,
+                                     D3DPRIMITIVETYPE prim_type, UINT p,
+                                     INT64 base_stream0_bytes,
+                                     BOOLEAN indexed, const VOID *idx_ptr, UINT idx_stride,
+                                     UINT start_idx_bytes,
+                                     INT64 non_indexed_start_vert, INT64 base_vertex,
+                                     const G7_VIEWPORT *vp,
+                                     G7_SW_VERT out_v[3],
+                                     BOOLEAN *out_skip,
+                                     BOOLEAN *out_need_clip) {
+    *out_skip = FALSE;
+    *out_need_clip = FALSE;
+    UINT local_idx[3];
+    if (prim_type == D3DPT_TRIANGLELIST) {
+        local_idx[0] = p * 3u;
+        local_idx[1] = p * 3u + 1u;
+        local_idx[2] = p * 3u + 2u;
+    } else if (prim_type == D3DPT_TRIANGLESTRIP) {
+        if ((p & 1u) == 0u) {
+            local_idx[0] = p;
+            local_idx[1] = p + 1u;
+            local_idx[2] = p + 2u;
+        } else {
+            local_idx[0] = p + 1u;
+            local_idx[1] = p;
+            local_idx[2] = p + 2u;
+        }
+    } else {
+        local_idx[0] = 0u;
+        local_idx[1] = p + 1u;
+        local_idx[2] = p + 2u;
+    }
+
+    for (UINT k = 0u; k < 3u; ++k) {
+        INT64 vi;
+        if (indexed) {
+            const UINT8 *ip = (const UINT8 *)idx_ptr + (SIZE_T)start_idx_bytes +
+                              (SIZE_T)local_idx[k] * (SIZE_T)idx_stride;
+            if (idx_stride == 2u) {
+                UINT16 i16 = 0u;
+                umd_copy(&i16, ip, 2u);
+                vi = base_vertex + (INT64)i16;
+            } else {
+                UINT32 i32 = 0u;
+                umd_copy(&i32, ip, 4u);
+                vi = base_vertex + (INT64)i32;
+            }
+        } else {
+            vi = non_indexed_start_vert + (INT64)local_idx[k];
+        }
+        if (!umd_fetch_vertex(st, vl, base_stream0_bytes, vi, &out_v[k]))
+            return FALSE;
+    }
+
+    if (vl->is_clip_space) {
+        UINT oc0 = umd_clip_outcode(out_v[0].clip_x, out_v[0].clip_y, out_v[0].clip_z, out_v[0].clip_w);
+        UINT oc1 = umd_clip_outcode(out_v[1].clip_x, out_v[1].clip_y, out_v[1].clip_z, out_v[1].clip_w);
+        UINT oc2 = umd_clip_outcode(out_v[2].clip_x, out_v[2].clip_y, out_v[2].clip_z, out_v[2].clip_w);
+        if (((oc0 | oc1 | oc2) & 0x80u) != 0u) {
+            *out_skip = TRUE;
+            return TRUE;
+        }
+        if (st->rs[D3DDDIRS_CLIPPING] && (oc0 & oc1 & oc2) != 0u) {
+            *out_skip = TRUE;
+            return TRUE;
+        }
+        /* Pure X/Y outcodes with constant positive clip_w need no geometry split:
+         * viewport_transform + clip_rect produces identical affine coverage. */
+        BOOLEAN constant_pos_w = (out_v[0].clip_w > 1e-30f &&
+                                  out_v[0].clip_w == out_v[1].clip_w &&
+                                  out_v[1].clip_w == out_v[2].clip_w) ? TRUE : FALSE;
+        UINT nf_mask = (oc0 | oc1 | oc2) & 0x43u; /* near, far, w <= 0 */
+        if (!st->rs[D3DDDIRS_CLIPPING] || (oc0 | oc1 | oc2) == 0u ||
+            (constant_pos_w && nf_mask == 0u)) {
+            if (!umd_viewport_transform(vp, &out_v[0]) ||
+                !umd_viewport_transform(vp, &out_v[1]) ||
+                !umd_viewport_transform(vp, &out_v[2])) {
+                *out_skip = TRUE;
+                return TRUE;
+            }
+        } else {
+            *out_need_clip = TRUE;
+            return TRUE;
+        }
+    }
+
+    if (!umd_is_finite_f(out_v[0].x) || !umd_is_finite_f(out_v[0].y) ||
+        !umd_is_finite_f(out_v[1].x) || !umd_is_finite_f(out_v[1].y) ||
+        !umd_is_finite_f(out_v[2].x) || !umd_is_finite_f(out_v[2].y)) {
+        *out_skip = TRUE;
+        return TRUE;
+    }
+    return TRUE;
+}
+
+static BOOLEAN umd_accel2d_tri_affine_ok(const G7_SW_VERT v[3], const G7_A2D_DRAW_PLAN *plan,
+                                         BOOLEAN flat) {
+    if (!(v[0].rhw == v[1].rhw && v[1].rhw == v[2].rhw))
+        return FALSE;
+    if (plan->quad_mode != G7_2D_QUAD_MODE_SOLID || plan->kind == 1u) {
+        UINT base = 4u * (UINT)plan->tc_idx;
+        if (!umd_is_finite_f(v[0].uv.c[base]) || !umd_is_finite_f(v[0].uv.c[base + 1u]) ||
+            !umd_is_finite_f(v[1].uv.c[base]) || !umd_is_finite_f(v[1].uv.c[base + 1u]) ||
+            !umd_is_finite_f(v[2].uv.c[base]) || !umd_is_finite_f(v[2].uv.c[base + 1u]))
+            return FALSE;
+    }
+    if (plan->need_const_v0) {
+        if (!flat && (v[1].r != v[0].r || v[2].r != v[0].r ||
+                      v[1].g != v[0].g || v[2].g != v[0].g ||
+                      v[1].b != v[0].b || v[2].b != v[0].b ||
+                      v[1].a != v[0].a || v[2].a != v[0].a))
+            return FALSE;
+        if (plan->quad_mode == G7_2D_QUAD_MODE_TEX_MUL) {
+            if (!(v[0].r >= 0.0f && v[0].r <= 1.0f && v[0].g >= 0.0f && v[0].g <= 1.0f &&
+                  v[0].b >= 0.0f && v[0].b <= 1.0f && v[0].a >= 0.0f && v[0].a <= 1.0f))
+                return FALSE;
+        }
+    }
+    return TRUE;
+}
+
+static HRESULT umd_accel2d_emit_quad_tri(G7_DEVICE *dev, const G7_A2D_DRAW_PLAN *plan,
+                                         const G7_SW_VERT *v0, const G7_SW_VERT *v1,
+                                         const G7_SW_VERT *v2, BOOLEAN is_rect) {
+    G7_RENDER_CMD_QUAD2D cmd;
+    umd_zero(&cmd, sizeof(cmd));
+    cmd.hdr.opcode = G7_RENDER_OP_QUAD2D;
+    cmd.hdr.size_bytes = sizeof(cmd);
+    cmd.hdr.flags = (is_rect ? G7_2D_QUAD_IS_RECT : 0u) |
+                    (plan->src_is_xrgb ? G7_2D_QUAD_SRC_XRGB : 0u) |
+                    (plan->dst_is_xrgb ? G7_2D_QUAD_DST_XRGB : 0u);
+    cmd.clip_rect.left = (INT32)plan->clip.left;
+    cmd.clip_rect.top = (INT32)plan->clip.top;
+    cmd.clip_rect.right = (INT32)plan->clip.right;
+    cmd.clip_rect.bottom = (INT32)plan->clip.bottom;
+
+    UINT tb = 4u * (UINT)plan->tc_idx;
+    cmd.v0_bits[0] = g7_2d_f32_to_bits(v0->x);
+    cmd.v0_bits[1] = g7_2d_f32_to_bits(v0->y);
+    cmd.v1_bits[0] = g7_2d_f32_to_bits(v1->x);
+    cmd.v1_bits[1] = g7_2d_f32_to_bits(v1->y);
+    cmd.v2_bits[0] = g7_2d_f32_to_bits(v2->x);
+    cmd.v2_bits[1] = g7_2d_f32_to_bits(v2->y);
+
+    UINT8 eff_mode = plan->quad_mode;
+    if (eff_mode != G7_2D_QUAD_MODE_SOLID) {
+        cmd.v0_bits[2] = g7_2d_f32_to_bits(v0->uv.c[tb + 0u]);
+        cmd.v0_bits[3] = g7_2d_f32_to_bits(v0->uv.c[tb + 1u]);
+        cmd.v1_bits[2] = g7_2d_f32_to_bits(v1->uv.c[tb + 0u]);
+        cmd.v1_bits[3] = g7_2d_f32_to_bits(v1->uv.c[tb + 1u]);
+        cmd.v2_bits[2] = g7_2d_f32_to_bits(v2->uv.c[tb + 0u]);
+        cmd.v2_bits[3] = g7_2d_f32_to_bits(v2->uv.c[tb + 1u]);
+    }
+
+    cmd.const_argb = plan->solid_argb;
+    cmd.border_argb = plan->border_argb;
+    cmd.mul_rgba[0] = plan->mul_rgba[0];
+    cmd.mul_rgba[1] = plan->mul_rgba[1];
+    cmd.mul_rgba[2] = plan->mul_rgba[2];
+    cmd.mul_rgba[3] = plan->mul_rgba[3];
+    cmd.force_a = plan->force_a;
+
+    if (plan->need_const_v0) {
+        if (eff_mode == G7_2D_QUAD_MODE_SOLID) {
+            cmd.const_argb = umd_pack_color(v0->r, v0->g, v0->b, v0->a);
+        } else if (eff_mode == G7_2D_QUAD_MODE_TEX_MUL) {
+            UINT16 mr = (UINT16)(v0->r * 256.0f + 0.5f);
+            UINT16 mg = (UINT16)(v0->g * 256.0f + 0.5f);
+            UINT16 mb = (UINT16)(v0->b * 256.0f + 0.5f);
+            UINT16 ma = (UINT16)(v0->a * 256.0f + 0.5f);
+            if (mr == 256u && mg == 256u && mb == 256u && ma == 256u) {
+                eff_mode = G7_2D_QUAD_MODE_TEX;
+            }
+            cmd.mul_rgba[0] = mr;
+            cmd.mul_rgba[1] = mg;
+            cmd.mul_rgba[2] = mb;
+            cmd.mul_rgba[3] = ma;
+        }
+    }
+
+    cmd.mode = eff_mode;
+    cmd.filter = plan->filter;
+    cmd.addr_u = plan->addr_u;
+    cmd.addr_v = plan->addr_v;
+    cmd.blend = plan->blend;
+    return umd_accel2d_emit_op(dev, (eff_mode == G7_2D_QUAD_MODE_SOLID) ? 0u : plan->src_alloc,
+                               plan->dst_alloc, &cmd, sizeof(cmd));
+}
+
+static BOOLEAN umd_accel2d_build_blur8_cmd(const G7_A2D_DRAW_PLAN *plan,
+                                           const G7_BLUR_PLAN *bplan,
+                                           const G7_SW_VERT corners[4],
+                                           G7_RENDER_CMD_BLUR8 *out_cmd,
+                                           BOOLEAN *out_empty) {
+    *out_empty = FALSE;
+    FLOAT rx0 = corners[0].x, rx1 = corners[1].x;
+    FLOAT ry0 = corners[0].y, ry1 = corners[2].y;
+    if (!(rx1 > rx0 && ry1 > ry0)) {
+        *out_empty = TRUE;
+        return TRUE;
+    }
+
+    INT32 dx0 = (INT32)umd_ceil_to_int(rx0);
+    INT32 dy0 = (INT32)umd_ceil_to_int(ry0);
+    INT32 dx1 = (INT32)umd_ceil_to_int(rx1);
+    INT32 dy1 = (INT32)umd_ceil_to_int(ry1);
+    if (dx0 < (INT32)plan->clip.left)   dx0 = (INT32)plan->clip.left;
+    if (dy0 < (INT32)plan->clip.top)    dy0 = (INT32)plan->clip.top;
+    if (dx1 > (INT32)plan->clip.right)  dx1 = (INT32)plan->clip.right;
+    if (dy1 > (INT32)plan->clip.bottom) dy1 = (INT32)plan->clip.bottom;
+    if (dx0 >= dx1 || dy0 >= dy1) {
+        *out_empty = TRUE;
+        return TRUE;
+    }
+
+    double inv_w = 1.0 / ((double)rx1 - (double)rx0);
+    double inv_h = 1.0 / ((double)ry1 - (double)ry0);
+    double du_dx = 0.0, du_dy = 0.0, dv_dx = 0.0, dv_dy = 0.0;
+    double base_u_tl = 0.0, base_v_tl = 0.0;
+
+    umd_zero(out_cmd, sizeof(*out_cmd));
+    for (UINT32 t = 0u; t < bplan->tap_count; ++t) {
+        const G7_BLUR_TAP_SRC *ts = &bplan->taps[t];
+        UINT iu = 4u * (UINT)ts->tc_u + (UINT)ts->lane_u;
+        UINT iv = 4u * (UINT)ts->tc_v + (UINT)ts->lane_v;
+        double u_tl = (double)corners[0].uv.c[iu] + (double)ts->off_u;
+        double u_tr = (double)corners[1].uv.c[iu] + (double)ts->off_u;
+        double u_bl = (double)corners[2].uv.c[iu] + (double)ts->off_u;
+        double u_br = (double)corners[3].uv.c[iu] + (double)ts->off_u;
+        double v_tl = (double)corners[0].uv.c[iv] + (double)ts->off_v;
+        double v_tr = (double)corners[1].uv.c[iv] + (double)ts->off_v;
+        double v_bl = (double)corners[2].uv.c[iv] + (double)ts->off_v;
+        double v_br = (double)corners[3].uv.c[iv] + (double)ts->off_v;
+        if (!umd_is_finite_d(u_tl) || !umd_is_finite_d(u_tr) || !umd_is_finite_d(u_bl) || !umd_is_finite_d(u_br) ||
+            !umd_is_finite_d(v_tl) || !umd_is_finite_d(v_tr) || !umd_is_finite_d(v_bl) || !umd_is_finite_d(v_br))
+            return FALSE;
+        /* Verify affine planarity of tap UV across the 4 quad corners. */
+        double err_u = u_br - (u_tr + u_bl - u_tl);
+        double err_v = v_br - (v_tr + v_bl - v_tl);
+        if (err_u < -1e-4 || err_u > 1e-4 || err_v < -1e-4 || err_v > 1e-4)
+            return FALSE;
+
+        double t_du_dx = (u_tr - u_tl) * inv_w;
+        double t_du_dy = (u_bl - u_tl) * inv_h;
+        double t_dv_dx = (v_tr - v_tl) * inv_w;
+        double t_dv_dy = (v_bl - v_tl) * inv_h;
+        if (t == 0u) {
+            base_u_tl = u_tl;
+            base_v_tl = v_tl;
+            du_dx = t_du_dx;
+            du_dy = t_du_dy;
+            dv_dx = t_dv_dx;
+            dv_dy = t_dv_dy;
+            out_cmd->tap_du_bits[0] = g7_2d_f32_to_bits(0.0f);
+            out_cmd->tap_dv_bits[0] = g7_2d_f32_to_bits(0.0f);
+        } else {
+            double d0 = t_du_dx - du_dx, d1 = t_du_dy - du_dy;
+            double d2 = t_dv_dx - dv_dx, d3 = t_dv_dy - dv_dy;
+            if (d0 < -1e-5 || d0 > 1e-5 || d1 < -1e-5 || d1 > 1e-5 ||
+                d2 < -1e-5 || d2 > 1e-5 || d3 < -1e-5 || d3 > 1e-5)
+                return FALSE;
+            FLOAT fdu = (FLOAT)(u_tl - base_u_tl);
+            FLOAT fdv = (FLOAT)(v_tl - base_v_tl);
+            if (!umd_is_finite_f(fdu) || !umd_is_finite_f(fdv))
+                return FALSE;
+            out_cmd->tap_du_bits[t] = g7_2d_f32_to_bits(fdu);
+            out_cmd->tap_dv_bits[t] = g7_2d_f32_to_bits(fdv);
+        }
+    }
+
+    FLOAT u_base_f = (FLOAT)(base_u_tl + ((double)dx0 - (double)rx0) * du_dx +
+                             ((double)dy0 - (double)ry0) * du_dy);
+    FLOAT v_base_f = (FLOAT)(base_v_tl + ((double)dx0 - (double)rx0) * dv_dx +
+                             ((double)dy0 - (double)ry0) * dv_dy);
+    FLOAT du_dx_f = (FLOAT)du_dx;
+    FLOAT dv_dy_f = (FLOAT)dv_dy;
+    FLOAT du_dy_f = (FLOAT)du_dy;
+    FLOAT dv_dx_f = (FLOAT)dv_dx;
+    if (!umd_is_finite_f(u_base_f) || !umd_is_finite_f(v_base_f) ||
+        !umd_is_finite_f(du_dx_f) || !umd_is_finite_f(dv_dy_f) ||
+        !umd_is_finite_f(du_dy_f) || !umd_is_finite_f(dv_dx_f))
+        return FALSE;
+
+    out_cmd->hdr.opcode = G7_RENDER_OP_BLUR8;
+    out_cmd->hdr.size_bytes = sizeof(*out_cmd);
+    out_cmd->hdr.flags = (plan->src_is_xrgb ? G7_2D_BLUR_SRC_XRGB : 0u) |
+                         (plan->dst_is_xrgb ? G7_2D_BLUR_DST_XRGB : 0u) |
+                         ((plan->addr_u == G7_2D_ADDR_WRAP) ? G7_2D_BLUR_ADDR_U_WRAP : 0u) |
+                         ((plan->addr_v == G7_2D_ADDR_WRAP) ? G7_2D_BLUR_ADDR_V_WRAP : 0u);
+    out_cmd->dst_rect.left = dx0;
+    out_cmd->dst_rect.top = dy0;
+    out_cmd->dst_rect.right = dx1;
+    out_cmd->dst_rect.bottom = dy1;
+    out_cmd->clip_rect = out_cmd->dst_rect;
+    out_cmd->uv_base_bits[0] = g7_2d_f32_to_bits(u_base_f);
+    out_cmd->uv_base_bits[1] = g7_2d_f32_to_bits(v_base_f);
+    out_cmd->du_dx_bits = g7_2d_f32_to_bits(du_dx_f);
+    out_cmd->dv_dy_bits = g7_2d_f32_to_bits(dv_dy_f);
+    out_cmd->du_dy_bits = g7_2d_f32_to_bits(du_dy_f);
+    out_cmd->dv_dx_bits = g7_2d_f32_to_bits(dv_dx_f);
+    out_cmd->border_argb = plan->border_argb;
+    out_cmd->force_a = -1;
+    out_cmd->blend = plan->blend;
+    for (UINT32 t = 0u; t < 8u; ++t) {
+        for (UINT32 c = 0u; c < 4u; ++c)
+            out_cmd->tap_weight_bits[t][c] = g7_2d_f32_to_bits(bplan->tap_weight[t][c]);
+    }
+    for (UINT32 c = 0u; c < 4u; ++c)
+        out_cmd->const_add_bits[c] = g7_2d_f32_to_bits(bplan->const_add[c]);
+    return TRUE;
+}
+
+static __declspec(noinline) BOOLEAN
+umd_accel2d_try_draw(G7_DEVICE *dev, const G7_VLAYOUT *vl,
+                     D3DPRIMITIVETYPE prim_type, UINT prim_count,
+                     INT64 base_stream0_bytes,
+                     BOOLEAN indexed, const VOID *idx_ptr, UINT idx_stride,
+                     UINT idx_byte_limit, UINT start_idx_bytes,
+                     INT64 non_indexed_start_vert, INT64 base_vertex,
+                     HRESULT *out_hr) {
+    const G7_PIPELINE_STATE *st = &dev->state;
+    G7_ACCEL2D_WORK *wk = (G7_ACCEL2D_WORK *)dev->accel2d_work;
+    if (!wk || !dev->accel2d_caps)
+        return FALSE;
+    if (prim_type != D3DPT_TRIANGLELIST &&
+        prim_type != D3DPT_TRIANGLESTRIP &&
+        prim_type != D3DPT_TRIANGLEFAN)
+        return FALSE;
+    if (prim_count == 0u || prim_count > 256u)
+        return FALSE;
+    if (!dev->rt0 || dev->rt0_sub != 0u || !dev->rt0->has_km_alloc ||
+        dev->rt0->is_cubemap || dev->rt0->is_volume ||
+        !umd_is_color32_format(dev->rt0->format))
+        return FALSE;
+    G7_SUBRES *rt_sub = &dev->rt0->subs[0];
+    if (!rt_sub->has_km_alloc || rt_sub->app_locked)
+        return FALSE;
+
+    if (st->rs[D3DDDIRS_ZENABLE] != D3DZB_FALSE ||
+        st->rs[D3DDDIRS_STENCILENABLE] != 0u ||
+        st->rs[D3DDDIRS_FOGENABLE] != 0u ||
+        st->rs[D3DDDIRS_ALPHATESTENABLE] != 0u ||
+        st->rs[D3DDDIRS_SRGBWRITEENABLE] != 0u ||
+        st->rs[D3DDDIRS_CLIPPLANEENABLE] != 0u ||
+        st->rs[D3DDDIRS_FILLMODE] != D3DFILL_SOLID ||
+        (st->rs[D3DDDIRS_COLORWRITEENABLE] & 0x0Fu) != 0x0Fu)
+        return FALSE;
+
+    BOOLEAN rt_is_xrgb = (dev->rt0->format == D3DDDIFMT_X8R8G8B8) ? TRUE : FALSE;
+    UINT8 blend = 3u;
+    if (!st->rs[D3DDDIRS_ALPHABLENDENABLE]) {
+        blend = G7_2D_BLEND_OPAQUE;
+    } else {
+        UINT sb = st->rs[D3DDDIRS_SRCBLEND];
+        UINT db = st->rs[D3DDDIRS_DESTBLEND];
+        UINT bop = st->rs[D3DDDIRS_BLENDOP];
+        BOOLEAN sep = st->rs[D3DDDIRS_SEPARATEALPHABLENDENABLE] ? TRUE : FALSE;
+        BOOLEAN alpha_ok = (rt_is_xrgb || !sep ||
+            (st->rs[D3DDDIRS_SRCBLENDALPHA] == sb &&
+             st->rs[D3DDDIRS_DESTBLENDALPHA] == db &&
+             st->rs[D3DDDIRS_BLENDOPALPHA] == bop)) ? TRUE : FALSE;
+        if (bop == D3DBLENDOP_ADD && alpha_ok) {
+            if (sb == D3DBLEND_ONE && db == D3DBLEND_ZERO)
+                blend = G7_2D_BLEND_OPAQUE;
+            else if (sb == D3DBLEND_ONE && db == D3DBLEND_INVSRCALPHA)
+                blend = G7_2D_BLEND_PREMUL;
+            else if (sb == D3DBLEND_SRCALPHA && db == D3DBLEND_INVSRCALPHA)
+                blend = G7_2D_BLEND_STRAIGHT;
+        }
+    }
+    if (blend >= 3u)
+        return FALSE;
+
+    /* Classify active pixel shader or simple single-stage fixed-function state. */
+    G7_A2D_DRAW_PLAN plan;
+    umd_zero(&plan, sizeof(plan));
+    plan.blend = blend;
+    plan.dst_is_xrgb = rt_is_xrgb;
+    plan.dst_alloc = rt_sub->hAllocation;
+    plan.force_a = -1;
+    plan.mul_rgba[0] = 256u;
+    plan.mul_rgba[1] = 256u;
+    plan.mul_rgba[2] = 256u;
+    plan.mul_rgba[3] = 256u;
+
+    BOOLEAN is_textured = FALSE;
+    if (st->ps != NULL) {
+        const G7_SM2_PROGRAM *prog = &st->ps->program;
+        const G7_SM2_INFO *pinfo = &prog->info;
+        umd_sm2_resolve_ps_consts(prog, st->ps_constants, wk->eff_consts);
+        UINT8 kind = pinfo->ps_fast_kind;
+
+        if (kind == G7_SM2_PS_FAST_TEX) {
+            if ((dev->accel2d_caps & G7_2D_CAP_QUAD2D) == 0u)
+                return FALSE;
+            if (!umd_accel2d_check_tex(st, pinfo->ps_fast_sampler, FALSE,
+                                       &plan.src_alloc, &plan.src_is_xrgb,
+                                       &plan.filter, &plan.addr_u, &plan.addr_v,
+                                       &plan.border_argb))
+                return FALSE;
+            plan.quad_mode = G7_2D_QUAD_MODE_TEX;
+            plan.tc_idx = pinfo->ps_fast_tc;
+            plan.sampler_idx = pinfo->ps_fast_sampler;
+            is_textured = TRUE;
+        } else if (kind == G7_SM2_PS_FAST_TEX_MUL_C) {
+            if ((dev->accel2d_caps & G7_2D_CAP_QUAD2D) == 0u)
+                return FALSE;
+            const FLOAT *mc = wk->eff_consts[pinfo->ps_fast_const_reg];
+            if (!(mc[0] >= 0.0f && mc[0] <= 1.0f && mc[1] >= 0.0f && mc[1] <= 1.0f &&
+                  mc[2] >= 0.0f && mc[2] <= 1.0f && mc[3] >= 0.0f && mc[3] <= 1.0f))
+                return FALSE;
+            if (!umd_accel2d_check_tex(st, pinfo->ps_fast_sampler, FALSE,
+                                       &plan.src_alloc, &plan.src_is_xrgb,
+                                       &plan.filter, &plan.addr_u, &plan.addr_v,
+                                       &plan.border_argb))
+                return FALSE;
+            plan.mul_rgba[0] = (UINT16)(mc[0] * 256.0f + 0.5f);
+            plan.mul_rgba[1] = (UINT16)(mc[1] * 256.0f + 0.5f);
+            plan.mul_rgba[2] = (UINT16)(mc[2] * 256.0f + 0.5f);
+            plan.mul_rgba[3] = (UINT16)(mc[3] * 256.0f + 0.5f);
+            plan.quad_mode = (plan.mul_rgba[0] == 256u && plan.mul_rgba[1] == 256u &&
+                              plan.mul_rgba[2] == 256u && plan.mul_rgba[3] == 256u)
+                                 ? G7_2D_QUAD_MODE_TEX
+                                 : G7_2D_QUAD_MODE_TEX_MUL;
+            plan.tc_idx = pinfo->ps_fast_tc;
+            plan.sampler_idx = pinfo->ps_fast_sampler;
+            is_textured = TRUE;
+        } else if (kind == G7_SM2_PS_FAST_TEX_MUL_V0) {
+            if ((dev->accel2d_caps & G7_2D_CAP_QUAD2D) == 0u)
+                return FALSE;
+            if (!umd_accel2d_check_tex(st, pinfo->ps_fast_sampler, FALSE,
+                                       &plan.src_alloc, &plan.src_is_xrgb,
+                                       &plan.filter, &plan.addr_u, &plan.addr_v,
+                                       &plan.border_argb))
+                return FALSE;
+            plan.quad_mode = G7_2D_QUAD_MODE_TEX_MUL;
+            plan.need_const_v0 = TRUE;
+            plan.tc_idx = pinfo->ps_fast_tc;
+            plan.sampler_idx = pinfo->ps_fast_sampler;
+            is_textured = TRUE;
+        } else if (kind == G7_SM2_PS_FAST_SOLID_C) {
+            if ((dev->accel2d_caps & G7_2D_CAP_QUAD2D) == 0u)
+                return FALSE;
+            const FLOAT *c = wk->eff_consts[pinfo->ps_fast_const_reg];
+            plan.quad_mode = G7_2D_QUAD_MODE_SOLID;
+            plan.solid_argb = umd_pack_color(c[0], c[1], c[2], c[3]);
+        } else if (kind == G7_SM2_PS_FAST_SOLID_V0) {
+            if ((dev->accel2d_caps & G7_2D_CAP_QUAD2D) == 0u)
+                return FALSE;
+            plan.quad_mode = G7_2D_QUAD_MODE_SOLID;
+            plan.need_const_v0 = TRUE;
+        } else if (kind == G7_SM2_PS_FAST_NONE && prog->insn_count == 3u &&
+                   (dev->accel2d_caps & G7_2D_CAP_QUAD2D) != 0u &&
+                   (pinfo->flags & (G7_SM2_FLAG_HAS_FLOW | G7_SM2_FLAG_HAS_TEXKILL |
+                                    G7_SM2_FLAG_HAS_ODEPTH | G7_SM2_FLAG_HAS_TEXLDP |
+                                    G7_SM2_FLAG_HAS_TEXLDB)) == 0u &&
+                   pinfo->oc0_wmask == 0x0Fu) {
+            /* Match dwmcore.dll opaque-window and opacity-fade 3-insn PS patterns. */
+            const G7_SM2_INSN *i0 = &prog->insns[0];
+            const G7_SM2_INSN *i1 = &prog->insns[1];
+            const G7_SM2_INSN *i2 = &prog->insns[2];
+            if (!umd_sm2_insn_is_texld_2d(pinfo, i0) ||
+                !umd_sm2_dst_is_full_temp(i0->dst) ||
+                (i0->dst.dst_mod & G7_SM2_DSTMOD_SAT) != 0u ||
+                !umd_sm2_insn_is_mov_temp_to_oc0(i2, i1->dst.reg_num))
+                return FALSE;
+            UINT8 rK = i0->dst.reg_num;
+            UINT8 sidx = i0->src[1].reg_num;
+            if (!umd_accel2d_check_tex(st, sidx, FALSE,
+                                       &plan.src_alloc, &plan.src_is_xrgb,
+                                       &plan.filter, &plan.addr_u, &plan.addr_v,
+                                       &plan.border_argb))
+                return FALSE;
+            if (i1->op == (UINT8)G7_SM2_OP_MOV &&
+                i1->dst.reg_type == (UINT8)G7_SM2_REG_TEMP &&
+                i1->dst.reg_num == rK && i1->dst.write_mask == 0x08u &&
+                umd_sm2_dst_no_shift(i1->dst) &&
+                i1->src[0].reg_type == (UINT8)G7_SM2_REG_CONST &&
+                i1->src[0].reg_num < UMD_SM2_MAX_PS_CONSTS &&
+                i1->src[0].src_mod == (UINT8)G7_SM2_SRCMOD_NONE) {
+                UINT lane = G7_SM2_SWZ_LANE(i1->src[0].swizzle, 3u);
+                FLOAT fa = wk->eff_consts[i1->src[0].reg_num][lane];
+                plan.quad_mode = G7_2D_QUAD_MODE_TEX;
+                plan.tc_idx = i0->src[0].reg_num;
+                plan.sampler_idx = sidx;
+                plan.force_a = (INT32)umd_f_to_u8(fa);
+                is_textured = TRUE;
+            } else if (i1->op == (UINT8)G7_SM2_OP_MUL && umd_sm2_dst_is_full_temp(i1->dst)) {
+                const G7_SM2_SRC *cs = NULL;
+                if (i1->src[0].reg_type == (UINT8)G7_SM2_REG_TEMP &&
+                    i1->src[0].reg_num == rK && umd_sm2_src_is_plain(i1->src[0]) &&
+                    i1->src[1].reg_type == (UINT8)G7_SM2_REG_CONST &&
+                    i1->src[1].reg_num < UMD_SM2_MAX_PS_CONSTS &&
+                    i1->src[1].src_mod == (UINT8)G7_SM2_SRCMOD_NONE) {
+                    cs = &i1->src[1];
+                } else if (i1->src[1].reg_type == (UINT8)G7_SM2_REG_TEMP &&
+                           i1->src[1].reg_num == rK && umd_sm2_src_is_plain(i1->src[1]) &&
+                           i1->src[0].reg_type == (UINT8)G7_SM2_REG_CONST &&
+                           i1->src[0].reg_num < UMD_SM2_MAX_PS_CONSTS &&
+                           i1->src[0].src_mod == (UINT8)G7_SM2_SRCMOD_NONE) {
+                    cs = &i1->src[0];
+                }
+                if (!cs)
+                    return FALSE;
+                const FLOAT *cr = wk->eff_consts[cs->reg_num];
+                FLOAT c0 = cr[G7_SM2_SWZ_LANE(cs->swizzle, 0u)];
+                FLOAT c1 = cr[G7_SM2_SWZ_LANE(cs->swizzle, 1u)];
+                FLOAT c2 = cr[G7_SM2_SWZ_LANE(cs->swizzle, 2u)];
+                FLOAT c3 = cr[G7_SM2_SWZ_LANE(cs->swizzle, 3u)];
+                if (!(c0 >= 0.0f && c0 <= 1.0f && c1 >= 0.0f && c1 <= 1.0f &&
+                      c2 >= 0.0f && c2 <= 1.0f && c3 >= 0.0f && c3 <= 1.0f))
+                    return FALSE;
+                plan.mul_rgba[0] = (UINT16)(c0 * 256.0f + 0.5f);
+                plan.mul_rgba[1] = (UINT16)(c1 * 256.0f + 0.5f);
+                plan.mul_rgba[2] = (UINT16)(c2 * 256.0f + 0.5f);
+                plan.mul_rgba[3] = (UINT16)(c3 * 256.0f + 0.5f);
+                plan.quad_mode = (plan.mul_rgba[0] == 256u && plan.mul_rgba[1] == 256u &&
+                                  plan.mul_rgba[2] == 256u && plan.mul_rgba[3] == 256u)
+                                     ? G7_2D_QUAD_MODE_TEX
+                                     : G7_2D_QUAD_MODE_TEX_MUL;
+                plan.tc_idx = i0->src[0].reg_num;
+                plan.sampler_idx = sidx;
+                is_textured = TRUE;
+            } else {
+                return FALSE;
+            }
+        } else if (pinfo->ps_blur_candidate && (dev->accel2d_caps & G7_2D_CAP_BLUR8) != 0u) {
+            if ((prim_count & 1u) != 0u)
+                return FALSE;
+            if (!umd_accel2d_check_tex(st, pinfo->ps_blur_sampler, TRUE,
+                                       &plan.src_alloc, &plan.src_is_xrgb,
+                                       &plan.filter, &plan.addr_u, &plan.addr_v,
+                                       &plan.border_argb))
+                return FALSE;
+            plan.kind = 1u; /* BLUR8 */
+            plan.sampler_idx = pinfo->ps_blur_sampler;
+            plan.need_const_v0 = ((pinfo->input_mask & G7_SM2_PS_IN_COLOR0) != 0u) ? TRUE : FALSE;
+            is_textured = TRUE;
+        } else {
+            return FALSE;
+        }
+    } else {
+        /* Simple single-stage fixed-function textured quad (non-128x128 or textured). */
+        if ((dev->accel2d_caps & G7_2D_CAP_QUAD2D) == 0u || st->rs[D3DDDIRS_SPECULARENABLE] != 0u)
+            return FALSE;
+        const UINT *s0 = st->tss[0];
+        if (st->tss[1][D3DDDITSS_COLOROP] != D3DTOP_DISABLE)
+            return FALSE;
+        if (s0[D3DDDITSS_COLOROP] == D3DTOP_DISABLE) {
+            plan.quad_mode = G7_2D_QUAD_MODE_SOLID;
+            plan.need_const_v0 = TRUE;
+        } else if (st->textures[0] != NULL && s0[D3DDDITSS_TEXCOORDINDEX] < G7_TEXTURE_INPUTS) {
+            if (!umd_accel2d_check_tex(st, 0u, FALSE,
+                                       &plan.src_alloc, &plan.src_is_xrgb,
+                                       &plan.filter, &plan.addr_u, &plan.addr_v,
+                                       &plan.border_argb))
+                return FALSE;
+            UINT cop = s0[D3DDDITSS_COLOROP];
+            UINT ca1 = s0[D3DDDITSS_COLORARG1];
+            UINT ca2 = s0[D3DDDITSS_COLORARG2];
+            UINT aop = s0[D3DDDITSS_ALPHAOP];
+            UINT aa1 = s0[D3DDDITSS_ALPHAARG1];
+            UINT aa2 = s0[D3DDDITSS_ALPHAARG2];
+            if (cop == D3DTOP_SELECTARG1 && ca1 == D3DTA_TEXTURE &&
+                aop == D3DTOP_SELECTARG1 && aa1 == D3DTA_TEXTURE) {
+                plan.quad_mode = G7_2D_QUAD_MODE_TEX;
+            } else if (cop == D3DTOP_MODULATE &&
+                       ((ca1 == D3DTA_TEXTURE && (ca2 == D3DTA_DIFFUSE || ca2 == D3DTA_CURRENT)) ||
+                        (ca2 == D3DTA_TEXTURE && (ca1 == D3DTA_DIFFUSE || ca1 == D3DTA_CURRENT))) &&
+                       aop == D3DTOP_MODULATE &&
+                       ((aa1 == D3DTA_TEXTURE && (aa2 == D3DTA_DIFFUSE || aa2 == D3DTA_CURRENT)) ||
+                        (aa2 == D3DTA_TEXTURE && (aa1 == D3DTA_DIFFUSE || aa1 == D3DTA_CURRENT)))) {
+                plan.quad_mode = G7_2D_QUAD_MODE_TEX_MUL;
+                plan.need_const_v0 = TRUE;
+            } else {
+                return FALSE;
+            }
+            plan.tc_idx = (UINT8)s0[D3DDDITSS_TEXCOORDINDEX];
+            plan.sampler_idx = 0u;
+            is_textured = TRUE;
+        } else {
+            return FALSE;
+        }
+    }
+
+    /* NEVER intercept legacy 128x128 untextured G7Triangle V3/SM2 draws! */
+    if (rt_sub->width == G7_TRI_EDGE && rt_sub->height == G7_TRI_EDGE && !is_textured)
+        return FALSE;
+
+    /* Validate index buffer bounds before accepting the draw. */
+    UINT num_verts = (prim_type == D3DPT_TRIANGLELIST) ? (prim_count * 3u) : (prim_count + 2u);
+    if (indexed) {
+        if (!idx_ptr || (idx_stride != 2u && idx_stride != 4u) ||
+            (idx_byte_limit != 0u &&
+             ((UINT64)start_idx_bytes + (UINT64)num_verts * (UINT64)idx_stride >
+              (UINT64)idx_byte_limit))) {
+            *out_hr = E_INVALIDARG;
+            return TRUE;
+        }
+    }
+
+    /* Compute clip rect and viewport transform identically to umd_draw_common. */
+    plan.clip = (RECT){ 0, 0, (LONG)rt_sub->width, (LONG)rt_sub->height };
+    if (st->has_viewport) {
+        RECT vp = {
+            (LONG)st->viewport.X,
+            (LONG)st->viewport.Y,
+            (LONG)(st->viewport.X + st->viewport.Width),
+            (LONG)(st->viewport.Y + st->viewport.Height),
+        };
+        if (!umd_clip_rect(vp, 0, 0, (LONG)rt_sub->width, (LONG)rt_sub->height, &plan.clip)) {
+            *out_hr = S_OK;
+            return TRUE;
+        }
+    }
+    if (st->rs[D3DDDIRS_SCISSORTESTENABLE] && st->has_scissor) {
+        if (!umd_clip_rect(st->scissor, plan.clip.left, plan.clip.top,
+                           plan.clip.right, plan.clip.bottom, &plan.clip)) {
+            *out_hr = S_OK;
+            return TRUE;
+        }
+    }
+
+    G7_VIEWPORT vp_xform;
+    if (st->has_viewport) {
+        vp_xform.x = (FLOAT)st->viewport.X;
+        vp_xform.y = (FLOAT)st->viewport.Y;
+        vp_xform.w = (FLOAT)st->viewport.Width;
+        vp_xform.h = (FLOAT)st->viewport.Height;
+    } else {
+        vp_xform.x = 0.0f;
+        vp_xform.y = 0.0f;
+        vp_xform.w = (FLOAT)rt_sub->width;
+        vp_xform.h = (FLOAT)rt_sub->height;
+    }
+    vp_xform.min_z = st->min_z;
+    vp_xform.max_z = st->max_z;
+
+    UINT cull = st->rs[D3DDDIRS_CULLMODE];
+    BOOLEAN flat = (st->rs[D3DDDIRS_SHADEMODE] == D3DSHADE_FLAT) ? TRUE : FALSE;
+
+    /* Fast path: 1-quad (prim_count == 2) or 1-triangle (prim_count == 1). */
+    if (prim_count <= 2u) {
+        BOOLEAN skip[2] = { FALSE, FALSE };
+        BOOLEAN need_clip[2] = { FALSE, FALSE };
+        for (UINT p = 0u; p < prim_count; ++p) {
+            if (!umd_accel2d_fetch_tri(st, vl, prim_type, p, base_stream0_bytes,
+                                       indexed, idx_ptr, idx_stride, start_idx_bytes,
+                                       non_indexed_start_vert, base_vertex, &vp_xform,
+                                       &wk->quad_v[p * 3u], &skip[p], &need_clip[p]))
+                return FALSE;
+            if (need_clip[p])
+                return FALSE; /* Rare near/far clipped draw: fall back cleanly to CPU. */
+            if (!skip[p] && !umd_accel2d_tri_cull_ok(&wk->quad_v[p * 3u], cull))
+                skip[p] = TRUE;
+            if (!skip[p] && !umd_accel2d_tri_affine_ok(&wk->quad_v[p * 3u], &plan, flat))
+                return FALSE;
+        }
+
+        if (plan.kind == 1u) {
+            /* BLUR8: requires 2 triangles forming an axis-aligned rectangle. */
+            if (prim_count != 2u)
+                return FALSE;
+            if (skip[0] && skip[1]) {
+                *out_hr = S_OK;
+                return TRUE;
+            }
+            if (skip[0] || skip[1])
+                return FALSE;
+            G7_SW_VERT corners[4];
+            if (!umd_accel2d_detect_rect(&wk->quad_v[0], &wk->quad_v[3], corners))
+                return FALSE;
+            const FLOAT *cv0 = NULL;
+            FLOAT v0_arr[4];
+            if (plan.need_const_v0) {
+                v0_arr[0] = corners[0].r; v0_arr[1] = corners[0].g;
+                v0_arr[2] = corners[0].b; v0_arr[3] = corners[0].a;
+                if (!flat) {
+                    for (UINT c = 1u; c < 4u; ++c) {
+                        if (corners[c].r != v0_arr[0] || corners[c].g != v0_arr[1] ||
+                            corners[c].b != v0_arr[2] || corners[c].a != v0_arr[3])
+                            return FALSE;
+                    }
+                }
+                cv0 = v0_arr;
+            }
+            if (!umd_accel2d_analyze_blur8(&st->ps->program, wk->eff_consts, cv0, wk))
+                return FALSE;
+            G7_RENDER_CMD_BLUR8 bcmd;
+            BOOLEAN empty = FALSE;
+            if (!umd_accel2d_build_blur8_cmd(&plan, &wk->blur_plan, corners, &bcmd, &empty))
+                return FALSE;
+            if (empty) {
+                *out_hr = S_OK;
+                return TRUE;
+            }
+            HRESULT hr = umd_accel2d_emit_op(dev, plan.src_alloc, plan.dst_alloc,
+                                             &bcmd, sizeof(bcmd));
+            if (FAILED(hr))
+                return FALSE;
+            *out_hr = S_OK;
+            return TRUE;
+        }
+
+        /* QUAD2D: coalesce 2 triangles into 1 IS_RECT dispatch when possible. */
+        if (prim_count == 2u && !skip[0] && !skip[1]) {
+            G7_SW_VERT corners[4];
+            if (umd_accel2d_detect_rect(&wk->quad_v[0], &wk->quad_v[3], corners)) {
+                BOOLEAN rect_ok = TRUE;
+                if (plan.quad_mode != G7_2D_QUAD_MODE_SOLID) {
+                    UINT tb = 4u * (UINT)plan.tc_idx;
+                    FLOAT du = corners[3].uv.c[tb] -
+                               (corners[1].uv.c[tb] + corners[2].uv.c[tb] - corners[0].uv.c[tb]);
+                    FLOAT dv = corners[3].uv.c[tb + 1u] -
+                               (corners[1].uv.c[tb + 1u] + corners[2].uv.c[tb + 1u] - corners[0].uv.c[tb + 1u]);
+                    if (umd_abs_f(du) > 1e-4f || umd_abs_f(dv) > 1e-4f)
+                        rect_ok = FALSE;
+                }
+                if (rect_ok && plan.need_const_v0) {
+                    if (corners[1].r != corners[0].r || corners[1].g != corners[0].g ||
+                        corners[1].b != corners[0].b || corners[1].a != corners[0].a ||
+                        corners[2].r != corners[0].r || corners[2].g != corners[0].g ||
+                        corners[2].b != corners[0].b || corners[2].a != corners[0].a ||
+                        corners[3].r != corners[0].r || corners[3].g != corners[0].g ||
+                        corners[3].b != corners[0].b || corners[3].a != corners[0].a)
+                        rect_ok = FALSE;
+                }
+                if (rect_ok) {
+                    HRESULT hr = umd_accel2d_emit_quad_tri(dev, &plan,
+                                                           &corners[0], &corners[1], &corners[2],
+                                                           TRUE);
+                    if (FAILED(hr))
+                        return FALSE;
+                    *out_hr = S_OK;
+                    return TRUE;
+                }
+            }
+        }
+
+        for (UINT p = 0u; p < prim_count; ++p) {
+            if (skip[p])
+                continue;
+            const G7_SW_VERT *tv = &wk->quad_v[p * 3u];
+            HRESULT hr = umd_accel2d_emit_quad_tri(dev, &plan, &tv[0], &tv[1], &tv[2], FALSE);
+            if (FAILED(hr))
+                return FALSE;
+        }
+        *out_hr = S_OK;
+        return TRUE;
+    }
+
+    /* Multi-primitive path (3..256 triangles): atomic 2-pass validation then emission. */
+    if (plan.kind == 1u) {
+        /* Multi-quad BLUR8 (TRIANGLELIST pairs of axis-aligned quads, e.g. dirty rects). */
+        if (prim_type != D3DPT_TRIANGLELIST || (prim_count & 1u) != 0u)
+            return FALSE;
+        /* Pass 1: validate every quad pair and analyze blur shader once if !need_const_v0. */
+        if (!plan.need_const_v0) {
+            if (!umd_accel2d_analyze_blur8(&st->ps->program, wk->eff_consts, NULL, wk))
+                return FALSE;
+        }
+        for (UINT p = 0u; p < prim_count; p += 2u) {
+            BOOLEAN s0 = FALSE, s1 = FALSE, c0 = FALSE, c1 = FALSE;
+            if (!umd_accel2d_fetch_tri(st, vl, prim_type, p, base_stream0_bytes,
+                                       indexed, idx_ptr, idx_stride, start_idx_bytes,
+                                       non_indexed_start_vert, base_vertex, &vp_xform,
+                                       &wk->quad_v[0], &s0, &c0) ||
+                !umd_accel2d_fetch_tri(st, vl, prim_type, p + 1u, base_stream0_bytes,
+                                       indexed, idx_ptr, idx_stride, start_idx_bytes,
+                                       non_indexed_start_vert, base_vertex, &vp_xform,
+                                       &wk->quad_v[3], &s1, &c1) || c0 || c1)
+                return FALSE;
+            if (!s0 && !umd_accel2d_tri_cull_ok(&wk->quad_v[0], cull)) s0 = TRUE;
+            if (!s1 && !umd_accel2d_tri_cull_ok(&wk->quad_v[3], cull)) s1 = TRUE;
+            if (s0 && s1)
+                continue;
+            if (s0 || s1)
+                return FALSE;
+            if (!umd_accel2d_tri_affine_ok(&wk->quad_v[0], &plan, flat) ||
+                !umd_accel2d_tri_affine_ok(&wk->quad_v[3], &plan, flat))
+                return FALSE;
+            G7_SW_VERT corners[4];
+            if (!umd_accel2d_detect_rect(&wk->quad_v[0], &wk->quad_v[3], corners))
+                return FALSE;
+            if (plan.need_const_v0) {
+                FLOAT v0_arr[4] = { corners[0].r, corners[0].g, corners[0].b, corners[0].a };
+                if (!flat) {
+                    for (UINT c = 1u; c < 4u; ++c) {
+                        if (corners[c].r != v0_arr[0] || corners[c].g != v0_arr[1] ||
+                            corners[c].b != v0_arr[2] || corners[c].a != v0_arr[3])
+                            return FALSE;
+                    }
+                }
+                if (!umd_accel2d_analyze_blur8(&st->ps->program, wk->eff_consts, v0_arr, wk))
+                    return FALSE;
+            }
+            G7_RENDER_CMD_BLUR8 bcmd;
+            BOOLEAN empty = FALSE;
+            if (!umd_accel2d_build_blur8_cmd(&plan, &wk->blur_plan, corners, &bcmd, &empty))
+                return FALSE;
+        }
+        /* Pass 2: emit all validated blur quads. */
+        for (UINT p = 0u; p < prim_count; p += 2u) {
+            BOOLEAN s0 = FALSE, s1 = FALSE, c0 = FALSE, c1 = FALSE;
+            (void)umd_accel2d_fetch_tri(st, vl, prim_type, p, base_stream0_bytes,
+                                        indexed, idx_ptr, idx_stride, start_idx_bytes,
+                                        non_indexed_start_vert, base_vertex, &vp_xform,
+                                        &wk->quad_v[0], &s0, &c0);
+            (void)umd_accel2d_fetch_tri(st, vl, prim_type, p + 1u, base_stream0_bytes,
+                                        indexed, idx_ptr, idx_stride, start_idx_bytes,
+                                        non_indexed_start_vert, base_vertex, &vp_xform,
+                                        &wk->quad_v[3], &s1, &c1);
+            if (!s0 && !umd_accel2d_tri_cull_ok(&wk->quad_v[0], cull)) s0 = TRUE;
+            if (!s1 && !umd_accel2d_tri_cull_ok(&wk->quad_v[3], cull)) s1 = TRUE;
+            if (s0 && s1)
+                continue;
+            G7_SW_VERT corners[4];
+            (void)umd_accel2d_detect_rect(&wk->quad_v[0], &wk->quad_v[3], corners);
+            if (plan.need_const_v0) {
+                FLOAT v0_arr[4] = { corners[0].r, corners[0].g, corners[0].b, corners[0].a };
+                (void)umd_accel2d_analyze_blur8(&st->ps->program, wk->eff_consts, v0_arr, wk);
+            }
+            G7_RENDER_CMD_BLUR8 bcmd;
+            BOOLEAN empty = FALSE;
+            (void)umd_accel2d_build_blur8_cmd(&plan, &wk->blur_plan, corners, &bcmd, &empty);
+            if (!empty) {
+                HRESULT hr = umd_accel2d_emit_op(dev, plan.src_alloc, plan.dst_alloc,
+                                                 &bcmd, sizeof(bcmd));
+                if (FAILED(hr))
+                    return FALSE;
+            }
+        }
+        *out_hr = S_OK;
+        return TRUE;
+    }
+
+    /* Multi-primitive QUAD2D: Pass 1 validate all triangles atomically. */
+    for (UINT p = 0u; p < prim_count; ++p) {
+        BOOLEAN skip = FALSE, need_clip = FALSE;
+        if (!umd_accel2d_fetch_tri(st, vl, prim_type, p, base_stream0_bytes,
+                                   indexed, idx_ptr, idx_stride, start_idx_bytes,
+                                   non_indexed_start_vert, base_vertex, &vp_xform,
+                                   &wk->quad_v[0], &skip, &need_clip) || need_clip)
+            return FALSE;
+        if (!skip && !umd_accel2d_tri_cull_ok(&wk->quad_v[0], cull))
+            skip = TRUE;
+        if (!skip && !umd_accel2d_tri_affine_ok(&wk->quad_v[0], &plan, flat))
+            return FALSE;
+    }
+    /* Pass 2: emit (coalescing adjacent TRIANGLELIST pairs into IS_RECT when possible). */
+    for (UINT p = 0u; p < prim_count; ) {
+        if (prim_type == D3DPT_TRIANGLELIST && p + 1u < prim_count) {
+            BOOLEAN s0 = FALSE, s1 = FALSE, c0 = FALSE, c1 = FALSE;
+            (void)umd_accel2d_fetch_tri(st, vl, prim_type, p, base_stream0_bytes,
+                                        indexed, idx_ptr, idx_stride, start_idx_bytes,
+                                        non_indexed_start_vert, base_vertex, &vp_xform,
+                                        &wk->quad_v[0], &s0, &c0);
+            (void)umd_accel2d_fetch_tri(st, vl, prim_type, p + 1u, base_stream0_bytes,
+                                        indexed, idx_ptr, idx_stride, start_idx_bytes,
+                                        non_indexed_start_vert, base_vertex, &vp_xform,
+                                        &wk->quad_v[3], &s1, &c1);
+            if (!s0 && !umd_accel2d_tri_cull_ok(&wk->quad_v[0], cull)) s0 = TRUE;
+            if (!s1 && !umd_accel2d_tri_cull_ok(&wk->quad_v[3], cull)) s1 = TRUE;
+            if (!s0 && !s1) {
+                G7_SW_VERT corners[4];
+                if (umd_accel2d_detect_rect(&wk->quad_v[0], &wk->quad_v[3], corners)) {
+                    BOOLEAN rect_ok = TRUE;
+                    if (plan.quad_mode != G7_2D_QUAD_MODE_SOLID) {
+                        UINT tb = 4u * (UINT)plan.tc_idx;
+                        FLOAT du = corners[3].uv.c[tb] -
+                                   (corners[1].uv.c[tb] + corners[2].uv.c[tb] - corners[0].uv.c[tb]);
+                        FLOAT dv = corners[3].uv.c[tb + 1u] -
+                                   (corners[1].uv.c[tb + 1u] + corners[2].uv.c[tb + 1u] - corners[0].uv.c[tb + 1u]);
+                        if (umd_abs_f(du) > 1e-4f || umd_abs_f(dv) > 1e-4f)
+                            rect_ok = FALSE;
+                    }
+                    if (rect_ok && plan.need_const_v0) {
+                        if (corners[1].r != corners[0].r || corners[1].g != corners[0].g ||
+                            corners[1].b != corners[0].b || corners[1].a != corners[0].a ||
+                            corners[2].r != corners[0].r || corners[2].g != corners[0].g ||
+                            corners[2].b != corners[0].b || corners[2].a != corners[0].a ||
+                            corners[3].r != corners[0].r || corners[3].g != corners[0].g ||
+                            corners[3].b != corners[0].b || corners[3].a != corners[0].a)
+                            rect_ok = FALSE;
+                    }
+                    if (rect_ok) {
+                        HRESULT hr = umd_accel2d_emit_quad_tri(dev, &plan,
+                                                               &corners[0], &corners[1], &corners[2],
+                                                               TRUE);
+                        if (FAILED(hr))
+                            return FALSE;
+                        p += 2u;
+                        continue;
+                    }
+                }
+            }
+            if (!s0) {
+                HRESULT hr = umd_accel2d_emit_quad_tri(dev, &plan,
+                                                       &wk->quad_v[0], &wk->quad_v[1], &wk->quad_v[2],
+                                                       FALSE);
+                if (FAILED(hr))
+                    return FALSE;
+            }
+            if (!s1) {
+                HRESULT hr = umd_accel2d_emit_quad_tri(dev, &plan,
+                                                       &wk->quad_v[3], &wk->quad_v[4], &wk->quad_v[5],
+                                                       FALSE);
+                if (FAILED(hr))
+                    return FALSE;
+            }
+            p += 2u;
+            continue;
+        }
+        BOOLEAN skip = FALSE, need_clip = FALSE;
+        (void)umd_accel2d_fetch_tri(st, vl, prim_type, p, base_stream0_bytes,
+                                    indexed, idx_ptr, idx_stride, start_idx_bytes,
+                                    non_indexed_start_vert, base_vertex, &vp_xform,
+                                    &wk->quad_v[0], &skip, &need_clip);
+        if (!skip && umd_accel2d_tri_cull_ok(&wk->quad_v[0], cull)) {
+            HRESULT hr = umd_accel2d_emit_quad_tri(dev, &plan,
+                                                   &wk->quad_v[0], &wk->quad_v[1], &wk->quad_v[2],
+                                                   FALSE);
+            if (FAILED(hr))
+                return FALSE;
+        }
+        p++;
+    }
+    *out_hr = S_OK;
+    return TRUE;
+}
 #endif
 
 static HRESULT umd_draw_common(G7_DEVICE *dev, D3DPRIMITIVETYPE prim_type,
@@ -5608,6 +6991,16 @@ static HRESULT umd_draw_common(G7_DEVICE *dev, D3DPRIMITIVETYPE prim_type,
                 break;
             if (dev->state.tss[s][D3DDDITSS_TEXTURETRANSFORMFLAGS] != D3DTTFF_DISABLE)
                 return D3DDDIERR_NOTAVAILABLE;
+        }
+    }
+
+    if (dev->accel2d_caps != 0u) {
+        HRESULT gpu_hr = S_OK;
+        if (umd_accel2d_try_draw(dev, &vl, prim_type, prim_count, base_stream0_bytes,
+                                 indexed, idx_ptr, idx_stride, idx_byte_limit,
+                                 start_idx_bytes, non_indexed_start_vert, base_vertex,
+                                 &gpu_hr)) {
+            return gpu_hr;
         }
     }
 #endif
@@ -6254,8 +7647,15 @@ static HRESULT APIENTRY G7UmdIssueQuery(HANDLE hDevice, CONST D3DDDIARG_ISSUEQUE
     G7_QUERY *q = umd_find_query(dev, pData->hQuery);
     if (!q)
         return D3DDDIERR_INVALIDHANDLE;
-    if (pData->Flags.End)
+    if (pData->Flags.End) {
+#ifdef G7_LAB_PS20
+        if (dev->accel2d_batch.op_count > 0u || dev->pending_blts.rect_count > 0u)
+            (void)umd_flush_gpu(dev);
+        if (dev->accel2d_caps)
+            umd_accel2d_wait_idle(dev);
+#endif
         q->signaled = TRUE;
+    }
     return S_OK;
 }
 
