@@ -170,5 +170,6 @@ python3 -B tools/agx-shaders/e2e_verify.py \
     validity, Mesa NIR validity, G15C AGX3B codegen and `AGX3b.xml` disassembly,
     cache determinism and tamper rejection, freestanding ARM64 COFF compliance,
     and conformance with real 42/42 UAT + `agxw_g15_job` + all 5 Aurora Mesa
-    AGX3B stream validators. Live execution on J516c silicon or inside a Windows 7
-    guest is **not** claimed and remains separate hardware qualification work.
+    AGX3B stream validators. The separate [J516c RAM trial](../../firmware/agx/SHADER_TRIAL.md)
+    records hardware execution of the pinned `d3dprobe_sm20` pair. Other
+    compiler outputs still require independent hardware qualification.

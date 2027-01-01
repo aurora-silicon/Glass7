@@ -76,3 +76,24 @@ fallback with opposite values and verify the outer pixel changes while
 the center stays filled. Reject nested blocks, duplicate ELSE, missing
 ENDIF, invalid Boolean registers and incomplete position writes. This
 draw must never match the pinned GPU program or consume a queue slot.
+
+## J516c result, 2026-12-31
+
+Revision `c56119990fa0` passed on the M3 Max G15C in a 16-vCPU RAM
+guest running Windows 7 Professional SP1 x64, build 7601. The disposable
+WDDM 1.1 package ran at 800×600. This result applies to that profile.
+
+| Observation | Captured result |
+|---|---|
+| D3D9 and 9Ex HAL creation | Both probes returned S_OK with HWVP and skipped the software VP retry |
+| Vertex and pixel programs | vs_2_0 MUL/MOV, ps_2_0 ADD/MOV, bundle SHA-256 `45a7c74587dfe365f93516cca1b0f8edf285095f698191260295553b53121699` |
+| Shader job | Fence 134, six input vertices, XY checksum `FF142F9D`, diffuse `204080`, bias `C04000` |
+| Readback | 4,096 covered pixels, ARGB `FFDF8080`, mask checksum `DBCD3A45` on both sides |
+| Queue | 2,058 triangles across 135 submissions, four outstanding at peak |
+| Other checks | Both conditional paths, nine depth/stencil samples, linear filtering, two-texture checks and the final unscaled draw passed |
+| Desktop | Eleven frame conversions verified during the trial. DWM composition and Aero remained off |
+
+The generic software-renderer heuristic recognizes the g7umd driver name.
+For this hybrid driver, the two device creation logs and the per-draw
+retirement and readback records distinguish the paths. Unmatched programs
+still depend on the CPU subset. The ordinary installed driver is separate.
