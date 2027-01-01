@@ -1011,6 +1011,7 @@ G7PresentFrame (
   UINTN              DstBytes;
   BOOLEAN            WarmRestart;
   BOOLEAN            CpuRanBetween;
+  BOOLEAN            SnapInvalid;
   BOOLEAN            ModeChanged;
   BOOLEAN            NeedFull;
   BOOLEAN            NeedClear;
@@ -1106,9 +1107,11 @@ G7PresentFrame (
   }
 
   WarmRestart   = (G7PresentState.LastStartNs != 0ULL && Host->StartNs != G7PresentState.LastStartNs);
-  CpuRanBetween = (G7PresentState.Valid &&
+  CpuRanBetween = (G7PresentState.GpuOwnedDisplay &&
                    (Host->LastFrameValid || Host->PresentCount != G7PresentState.LastPresentCount));
-  ModeChanged   = (!G7PresentState.Valid ||
+  SnapInvalid   = !G7PresentState.Valid;
+  ModeChanged   = (G7PresentedFrames == 0u ||
+                   !G7PresentState.GpuOwnedDisplay ||
                    W != G7PresentState.LastW ||
                    H != G7PresentState.LastH ||
                    Host->GopW != G7PresentState.LastGopW ||
@@ -1121,23 +1124,9 @@ G7PresentFrame (
                    CpuRanBetween);
 #ifdef G7_ZEROCOPY_SCANOUT
   if (Host->Machine != NULL) {
-    BOOLEAN  ZcCpuBetween = (G7PresentState.GpuOwnedDisplay &&
-                             (Host->LastFrameValid || Host->PresentCount != G7PresentState.LastPresentCount));
-    BOOLEAN  ZcNeedClear  = (G7PresentedFrames == 0u ||
-                             !G7PresentState.GpuOwnedDisplay ||
-                             W != G7PresentState.LastW ||
-                             H != G7PresentState.LastH ||
-                             Host->GopW != G7PresentState.LastGopW ||
-                             Host->GopH != G7PresentState.LastGopH ||
-                             Host->FbStride != G7PresentState.LastFbStride ||
-                             Host->FbBase != G7PresentState.LastFbBase ||
-                             W != Host->LastPresentW ||
-                             H != Host->LastPresentH ||
-                             WarmRestart ||
-                             ZcCpuBetween);
     G7ZeroCopySyncMmioEpochs (Host->Machine);
     if (G7ZeroCopyTryPresentFrame (Host, Host->Machine, Pixels, W, H, Pitch,
-                                   0u, H, ZcNeedClear)) {
+                                   0u, H, ModeChanged)) {
       G7PresentedFrames++;
       G7PresentState.VerifiedFrames++;
       G7PresentState.Valid            = FALSE;
@@ -1150,11 +1139,15 @@ G7PresentFrame (
       G7PresentState.LastFbBase       = Host->FbBase;
       G7PresentState.GpuOwnedDisplay  = TRUE;
       G7PresentState.LastStartNs      = Host->StartNs;
+      Host->LastPresentW              = W;
+      Host->LastPresentH              = H;
+      Host->LastFrameValid            = FALSE;
+      Host->PresentCount++;
       G7PresentState.LastPresentCount = Host->PresentCount;
-      if (G7PresentedFrames == 1u || ZcNeedClear ||
+      if (G7PresentedFrames == 1u || ModeChanged ||
           (G7PresentedFrames % G7_PRESENT_LOG_INTERVAL) == 0u) {
         CONST CHAR8  *ZcTag = (G7PresentedFrames == 1u) ? "first"
-                              : (ZcNeedClear ? "mode" : "stat");
+                              : (ModeChanged ? "mode" : "stat");
         DEBUG ((
           DEBUG_ERROR,
           "[G7GPU] %a frames=%u partial=%u skipped=%u verified=%u src=%ux%u(p=%u) zc=1\r\n",
@@ -1176,7 +1169,7 @@ G7PresentFrame (
     }
   }
 #endif
-  NeedFull  = ModeChanged;
+  NeedFull  = ModeChanged || SnapInvalid;
   NeedClear = ModeChanged;
 
   // Snapshot guest rows with zero compare-then-copy races and collect up to

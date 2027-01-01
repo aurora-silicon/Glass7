@@ -31,7 +31,7 @@
  *   5. AuroraCsmDevices.c:
  *        - On guest CPU BAR0/LFB MMIO writes or LfbTlbMapped dirty-page traps:
  *          call G7ZeroCopyOnGuestBar0Write(M, Gpa, Bytes).
- *        - On CsmVgaSetMode() or DISPI BgaRegs[1..9] writes:
+ *        - On CsmVgaSetMode() or DISPI mode/geometry BgaRegs[1..7] writes:
  *          call G7ZeroCopyOnVbeModeOrPanChange(M).
  *   6. firmware/agx/present/G7PresentFrame.inc:
  *        - Near the top of G7PresentFrame(), before G7PresentSnapshotRow():
@@ -199,8 +199,10 @@ G7ZeroCopyOnGuestBar0Write (
   (void)g7_zc_primary_mark_cpu_dirty (&gG7ZcState, Gpa, Bytes);
 }
 
-/* Hook for VBE mode switch, Bpp change, planar VGA switch, or DISPI pan
- * register writes (BgaRegs[1..9]). Forces epoch advance on all bound slots. */
+/* Hook for VBE mode switch, Bpp change, planar VGA switch, or DISPI
+ * mode/geometry register writes (BgaRegs[1..7]). Forces epoch advance on all
+ * bound slots; DISPI pan writes (BgaRegs[8..9]) are resolved per-frame against
+ * bound primary offsets without invalidating slots. */
 static void
 G7ZeroCopyOnVbeModeOrPanChange (
   CSM_MACHINE  *M
