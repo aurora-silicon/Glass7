@@ -8,8 +8,95 @@ from hashlib import file_digest
 import json
 from pathlib import Path
 import re
+import sys
+
+ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT / "firmware") not in sys.path:
+    sys.path.insert(0, str(ROOT / "firmware"))
+from prepare import DEFAULT_TARGET, load_target
 
 BUILDS = {"vista": (0, 6002), "win7": (1, 7601), "win81": (3, 9600)}
+
+
+def _parse_int_opt(val, default):
+    if val is None:
+        return default
+    if isinstance(val, int) and not isinstance(val, bool):
+        return val
+    return int(str(val), 0)
+
+
+def _norm_hex_opt(val, default):
+    if val is None:
+        return default
+    if isinstance(val, int) and not isinstance(val, bool):
+        return f"0x{val:x}"
+    return f"0x{int(str(val), 0):x}"
+
+
+def _resolve_session_target(run, manifest, profile):
+    """Resolve expected chip/board/model/CPU/fan metadata from session or target descriptors."""
+    session_meta = None
+    session_path = run / "session.json"
+    if session_path.is_file() and not session_path.is_symlink():
+        session_meta = json.loads(session_path.read_bytes())
+
+    sess_target = (session_meta.get("target")
+                   if isinstance(session_meta, dict) and isinstance(session_meta.get("target"), dict)
+                   else {})
+    prof_target = profile.get("target") if isinstance(profile.get("target"), dict) else {}
+
+    slug = (sess_target.get("slug")
+            or prof_target.get("slug")
+            or manifest.get("device")
+            or DEFAULT_TARGET)
+    try:
+        meta = dict(load_target(slug))
+    except ValueError:
+        meta = dict(load_target(DEFAULT_TARGET))
+        meta["slug"] = slug
+        meta["mu_device"] = manifest.get("device", slug)
+        meta["display_name"] = str(slug).upper()
+
+    # Merge profile.json target overrides (e.g. non-j516c runs without session.json)
+    for src in (prof_target, sess_target):
+        if src.get("model"):
+            meta["model"] = str(src["model"])
+        if src.get("display_name"):
+            meta["display_name"] = str(src["display_name"])
+        if src.get("mu_device"):
+            meta["mu_device"] = str(src["mu_device"])
+        if src.get("chip_id") is not None:
+            meta["chip_id"] = _norm_hex_opt(src["chip_id"], meta["chip_id"])
+        if src.get("board_id") is not None:
+            meta["board_id"] = _norm_hex_opt(src["board_id"], meta["board_id"])
+        if src.get("physical_cpus"):
+            meta["physical_cpus"] = tuple(int(x) for x in src["physical_cpus"])
+        if src.get("default_physical_cpus") is not None:
+            meta["default_physical_cpus"] = int(src["default_physical_cpus"])
+        if src.get("p_cores") is not None:
+            meta["p_cores"] = int(src["p_cores"])
+        if "trackpad_firmware" in src:
+            meta["trackpad_firmware"] = src["trackpad_firmware"]
+        if src.get("expected_fan_mask") is not None:
+            meta["expected_fan_mask"] = _parse_int_opt(src["expected_fan_mask"], meta["expected_fan_mask"])
+        elif src.get("fan_count") is not None:
+            fc = int(src["fan_count"])
+            meta["expected_fan_mask"] = 0x00 if fc <= 0 else (0x40 if fc == 1 else 0xC0)
+
+    # Guarantee J516c defaults whenever fields are absent
+    meta["model"] = meta.get("model") or "Mac15,9"
+    meta["display_name"] = meta.get("display_name") or "J516c"
+    meta["chip_id"] = _norm_hex_opt(meta.get("chip_id"), "0x6031")
+    if meta["slug"] == DEFAULT_TARGET:
+        meta["board_id"] = _norm_hex_opt(meta.get("board_id"), "0x46")
+    elif meta.get("board_id") is not None:
+        meta["board_id"] = _norm_hex_opt(meta.get("board_id"), None)
+    meta["expected_fan_mask"] = _parse_int_opt(meta.get("expected_fan_mask"), 0xC0)
+    features = (session_meta.get("features")
+                if isinstance(session_meta, dict) and isinstance(session_meta.get("features"), dict)
+                else None)
+    return meta, features
 
 
 def require(ok, msg):
@@ -200,7 +287,7 @@ def worker_launch(count):
     return b"[GXPSMP] threads=%d workers=%d online=%d\n" % (count, count - 1, count - 1)
 
 
-def engine_result(s, *, smp_jit=False, count=2):
+def engine_result(s, *, smp_jit=False, count=2, chip_id="0x6031", board_id="0x46"):
     # Match the requested offline engine against a single firmware launch.
     s = s.replace(b"\r", b"")
     lines = s.splitlines()
@@ -223,11 +310,15 @@ def engine_result(s, *, smp_jit=False, count=2):
             vcpus, ram_mib, tso = s_vcpus, s_ram, s_tso
             jit = bool(s_jit) if s_jit in (0, 1) else s_jit
     boot = s.find(b"Volatile CSM boot")
-    ident = s.find(b"chip=0x6031 board=0x46 caps=0x3 ")
+    board_pat = re.escape(board_id.encode("ascii")) if board_id else rb"0x[0-9A-Fa-f]+"
+    ident_re = re.compile(rb"chip=" + re.escape(chip_id.encode("ascii"))
+                          + rb" board=" + board_pat + rb" caps=0x3 ", re.IGNORECASE)
+    ident_matches = list(ident_re.finditer(s))
+    ident = ident_matches[0].start() if ident_matches else -1
     close = s.find(b"[CSM-POWER] close ack=1")
     start_pos = s.find(starts[0]) if agreed else -1
     ordered = (agreed and s.count(b"Volatile CSM boot") == 1
-               and s.count(b"chip=0x6031 board=0x46 caps=0x3 ") == 1
+               and len(ident_matches) == 1
                and s.count(b"[CSM-POWER] close ack=1") == 1
                and 0 <= boot < s.find(inits[0]) < ident < start_pos < close
                and all(s.find(tag) < 0 or (start_pos < s.find(tag) and s.rfind(tag) < close)
@@ -290,27 +381,50 @@ def inspect(run, target, *, require_work=False, require_display=False,
     manifest = load("manifest.json")
     profile = load("profile.json")
     inputs = load("inputs.json")
+    target_meta, session_features = _resolve_session_target(run, manifest, profile)
+    expected_device = target_meta["mu_device"]
+    expected_model = target_meta["model"]
+    expected_chip = target_meta["chip_id"]
+    expected_board = target_meta["board_id"]
+    expected_fan_mask = target_meta["expected_fan_mask"]
+    allowed_cpus = tuple(target_meta["physical_cpus"])
+    max_cpus = target_meta["default_physical_cpus"]
+    p_cores = target_meta.get("p_cores") or min(12, max_cpus)
+    tp_fw = target_meta.get("trackpad_firmware")
+
     fw = digest(run / "mu.fd")
     require(fw == manifest["firmware"]["sha256"] == profile["mu"]["sha256"]
             == load("validate.json")["combined_sha256"], "firmware mismatch")
-    require(manifest["device"] == "j516c" and profile["target"]["model"] == "Mac15,9"
-            and profile["target"]["chip_id"] == "0x6031", "wrong target")
+    require(manifest["device"] == expected_device
+            and profile["target"]["model"] == expected_model
+            and _norm_hex_opt(profile["target"]["chip_id"], "") == expected_chip, "wrong target")
+    if expected_board is not None:
+        expected_live_re = re.compile(
+            r"^" + re.escape(f"Live target: {expected_model} {expected_chip} {expected_board}") + r"$",
+            re.IGNORECASE,
+        )
+    else:
+        expected_live_re = re.compile(
+            r"^" + re.escape(f"Live target: {expected_model} {expected_chip} ") + r"0x[0-9a-fA-F]+$",
+            re.IGNORECASE,
+        )
     for stage in ("before", "after"):
-        require("Live target: Mac15,9 0x6031 0x46" in
-                (run / f"identity-{stage}.log").read_text().splitlines(), "identity mismatch")
+        lines = (run / f"identity-{stage}.log").read_text().splitlines()
+        require(any(expected_live_re.match(line) for line in lines), "identity mismatch")
     require([v for k, v in manifest["defines"].items() if "_ANS_" in k or k.endswith("_ANS")]
             == ["FALSE"] * 5 and not profile["xfer"]["inbox"], "storage policy")
+    expected_nvme_inputs = {tp_fw} if tp_fw else set()
     if require_nvme:
-        require(target == "win7" and require_smp_jit and cpus == 16 and require_hw_mmu
-                and require_serial_exit and set(inputs) == {"tpmtfw-j516c.bin"},
-                "expected only trackpad firmware on USB for a 16-core offline Windows 7 boot")
+        require(target == "win7" and require_smp_jit and cpus == max_cpus and require_hw_mmu
+                and require_serial_exit and set(inputs) == expected_nvme_inputs,
+                f"expected only trackpad firmware on USB for a {max_cpus}-core offline Windows 7 boot")
         disk_info = load("disk.json")
         require(set(disk_info) == {"glass7.hdd"} and
                 re.fullmatch("[a-f0-9]{64}", disk_info["glass7.hdd"]), "missing NVMe reference digest")
     image = "glass7.hdd" if require_nvme or "glass7.hdd" in inputs else "glass7.iso"
     served = run / "serve"
     radio = "j516wifi.bin" in inputs
-    inventory = {"tpmtfw-j516c.bin"}
+    inventory = {tp_fw} if tp_fw else set()
     if not require_nvme:
         inventory.add(image)
     if radio:
@@ -333,7 +447,13 @@ def inspect(run, target, *, require_work=False, require_display=False,
     serial = run / "boot/guest-serial.bin"
     s = serial.read_bytes().replace(b'\r', b'')
     c = (run / "boot/console.log").read_bytes()
-    require(b"Volatile CSM boot" in s and (b"chip=0x6031 board=0x46 caps=0x%d " % (7 if radio else 3)) in s,
+    board_pat = re.escape(expected_board.encode("ascii")) if expected_board else rb"0x[0-9A-Fa-f]+"
+    ident_re = re.compile(
+        rb"chip=" + re.escape(expected_chip.encode("ascii"))
+        + rb" board=" + board_pat + (rb" caps=0x7 " if radio else rb" caps=0x3 "),
+        re.IGNORECASE,
+    )
+    require(b"Volatile CSM boot" in s and ident_re.search(s) is not None,
             "missing firmware identity")
     power = re.findall(rb"\[CSM-POWER\] seq=(\d+) mask=([0-9A-Fa-f]+) .*?hot=(\d+) pack=(\d+) rpm=(\d+),(\d+)", s)
     valid = [p for p in power if int(p[1], 16) & 0x10]
@@ -402,7 +522,7 @@ def inspect(run, target, *, require_work=False, require_display=False,
                 < c.index(b"G7NVME: reads=") < c.rfind(b"HV: All CPUs exited")
                 and b"[G7] volatile IDE, 24576 MiB" in s, "missing verified NVMe open, reads or shutdown")
         calls = [json.loads(line) for line in (run / "boot/xfer-commands.jsonl").read_bytes().splitlines()]
-        require(any(row["cmd"] == "PREAD" and row["stream"] == "tpmtfw-j516c.bin" for row in calls)
+        require((not tp_fw or any(row["cmd"] == "PREAD" and row["stream"] == tp_fw for row in calls))
                 and all(row.get("tag") != 2 and row.get("stream") != "glass7.hdd"
                         and row["cmd"] != "PUT" for row in calls), "unexpected USB disk activity")
         extra["nvme"] = dict(reads=int(final[0][0]), highest_offset=int(final[0][1], 16),
@@ -422,10 +542,10 @@ def inspect(run, target, *, require_work=False, require_display=False,
         require(smp and (run / "smp.json").is_file(), "missing physical SMP profile")
         config = load("smp.json")
         count = config["physical_cpus"]
-        require(type(count) is int and count in (4, 8, 12, 16) and cpus in (None, count),
+        require(type(count) is int and count in allowed_cpus and cpus in (None, count),
                 "physical CPU count mismatch")
         require(config.get("hw_mmu", False) is shadow and (not require_hw_mmu or shadow)
-                and (not shadow or count == 16), "hardware MMU profile mismatch")
+                and (not shadow or count == max_cpus), "hardware MMU profile mismatch")
         if "serial_exit" in config:
             require(shadow and config["serial_exit"] is True, "serial exit profile mismatch")
             require_serial_exit = True
@@ -441,7 +561,8 @@ def inspect(run, target, *, require_work=False, require_display=False,
                 and not radio and smp == require_smp_jit and "schema" not in profile_info
                 and target in BUILDS and image == "glass7.hdd" and b"[G7LAB] net_start " not in s,
                 "expected an offline desktop with the selected CPU configuration")
-        extra[key] = engine_result(s, smp_jit=require_smp_jit, count=count)
+        extra[key] = engine_result(s, smp_jit=require_smp_jit, count=count,
+                                   chip_id=expected_chip, board_id=expected_board)
         outcome = outcome and extra[key]["passed"]
         require_work = True
     if smp:
@@ -471,7 +592,7 @@ def inspect(run, target, *, require_work=False, require_display=False,
             online = re.findall(rb"\[CSM\] SMP: vCPU(\d+) online on MPIDR=0x([0-9A-Fa-f]+) \(NT worker\)", s)
             physical = {int(mpidr, 16) for mpidr in bsp + [m for _, m in online]}
             topology = b"[GXPCORE] physical=%d p=%d e=%d bsp_p=1\n" % (
-                count, min(12, count), max(0, count - 12))
+                count, min(p_cores, count), max(0, count - p_cores))
             workers_ok = (workers_ok and s.count(topology) == 1 and len(bsp) == 1
                           and [int(i) for i, _ in online] == list(range(1, count))
                           and len(physical) == count)
@@ -503,16 +624,30 @@ def inspect(run, target, *, require_work=False, require_display=False,
         if done:
             network.update(probes=int(done[2]), renewals=int(done[3]))
         outcome = outcome and network["guest_confirmed"]
+    if session_features:
+        extra["session_features"] = {
+            k: session_features[k]
+            for k in ("wddm_irq", "sse4_jit")
+            if k in session_features
+        }
+    if expected_fan_mask == 0:
+        fans_observed = True
+    else:
+        fans_observed = any(
+            (int(p[1], 16) & expected_fan_mask) == expected_fan_mask
+            and (not (expected_fan_mask & 0x40) or int(p[4]) > 0)
+            and (not (expected_fan_mask & 0x80) or int(p[5]) > 0)
+            for p in valid
+        )
     return dict(**extra, network=network, bridge_requested=bridge_requested or (image == "glass7.hdd" and target in BUILDS),
-                target=target, model="J516c", mu=manifest["source"]["commit"],
+                target=target, model=target_meta["display_name"], mu=manifest["source"]["commit"],
                 firmware_sha256=fw, image_sha256=(disk_info if require_nvme else inputs)[image],
                 serial_sha256=digest(serial), observed_x64_s=long_mode[:1],
                 aperture_guarded=b"[G7] J516c aperture guarded\n" in s,
                 sampled_high_half=kernel, winpe=pe, winpe_com1=com1, desktop=desktop, guest_bridge=bridge,
                 volatile_disk_check=disk, power_samples=len(valid),
                 peak_tenths_c=max(int(p[2]) for p in valid),
-                both_fans_observed=any(int(p[1], 16) & 0xc0 == 0xc0 and int(p[4]) > 0 and
-                                       int(p[5]) > 0 for p in valid),
+                both_fans_observed=fans_observed,
                 smc_closed=True, passed=outcome and not faults)
 
 
@@ -534,7 +669,7 @@ if __name__ == "__main__":
                         help="require an offline single-CPU interpreter desktop")
     engine.add_argument("--require-smp-jit", action="store_true",
                         help="require every JIT, CPU and an offline desktop")
-    parser.add_argument("--cpus", type=int, choices=(4, 8, 12, 16),
+    parser.add_argument("--cpus", type=int,
                         help="require this many distinct physical cores and verified guest CPUs")
     parser.add_argument("--require-hw-mmu", action="store_true",
                         help="require shadow page fills and restored EL1 state on every physical CPU")

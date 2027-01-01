@@ -152,3 +152,32 @@ void g7_metal_report(void)
 #ifdef G7_HOST_ACCEL2D
 #include "accel2d.inc"
 #endif
+
+#ifdef G7_HOST_RENDER3D
+#include "render3d_metal.h"
+
+void *g7_metal_get_device(void)
+{
+    if (!gpu)
+        prepare();
+    return (__bridge void *)gpu;
+}
+
+void *g7_metal_get_queue(void)
+{
+    if (!gpu)
+        prepare();
+    return (__bridge void *)queue;
+}
+
+#ifdef G7_HOST_ACCEL2D
+int g7_metal_render3d_sync_2d(uint32_t surf_id, uint32_t dir)
+{
+    if (dir == G7_3D_SYNC2D_TO_CPU)
+        return g7_metal_2d_sync_shared_surface(surf_id, 1u);
+    if (dir == G7_3D_SYNC2D_FROM_CPU)
+        return g7_metal_2d_sync_shared_surface(surf_id, 0u);
+    return -1;
+}
+#endif
+#endif

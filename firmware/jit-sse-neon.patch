@@ -1090,3 +1090,18 @@
      Em->LiveFlags = UsePrescan ? LiveAfter[ScanIdx]   : X86_FLAGS_OSZAPC;
      Em->NeedNzcv  = UsePrescan ? NeedNzcvArr[ScanIdx] : CSM_TRUE;
  
+@@ -8336,9 +9207,13 @@
+   if (!WasInhibit && WasIf && !PendingChk) {
+     return CSM_FALSE;
+   }
++  if (JitHasPendingIrqFast(M)) {
++    __atomic_store_n(&Cpu->IrqCheckPending, 1u, __ATOMIC_RELEASE);
++    return CSM_TRUE;
++  }
+   if (PendingChk) {
+     __atomic_store_n(&Cpu->IrqCheckPending, 0u, __ATOMIC_RELEASE);
+   }
+-  return JitHasPendingIrqFast(M);
++  return CSM_FALSE;
+ }
+ #endif

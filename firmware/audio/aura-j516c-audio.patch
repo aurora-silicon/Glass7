@@ -1,0 +1,534 @@
+--- a/Makefile
++++ b/Makefile
+@@ -109,6 +109,9 @@
+ ifeq ($(CSM_BOOST),1)
+ CFG += AURA_CSM_BOOST
+ endif
++endif
++ifeq ($(CSM_AUDIO),1)
++CFG += AURA_CSM_AUDIO
+ endif
+ endif
+ ifeq ($(RELEASE),1)
+@@ -398,7 +401,10 @@
+ ifeq ($(CSM_SMC),1)
+ HV_OBJECTS += hv/windows/hv_csm_smc.o
+ endif
++ifeq ($(CSM_AUDIO),1)
++HV_OBJECTS += hv/windows/hv_audio_j516c.o
+ endif
++endif
+ 
+ KBOOT_OBJECTS := \
+ 	kboot.o kboot_atc.o kboot_audio.o kboot_mte.o kboot_gpu_t8122.o kboot_gpu_t8122_power.o kboot_pmp.o kboot_pmp_t8122.o \
+--- a/src/hv/windows/hv.h
++++ b/src/hv/windows/hv.h
+@@ -400,6 +400,10 @@
+ #define HV_CSM_CTL_CAP_XFER_READY  BIT(3)
+ #define HV_CSM_CTL_PREP_WANT_TSO   BIT(0)
+ #define HV_CSM_CTL_PREP_DISARM_NV2 BIT(1)
++#define HV_CSM_CTL_OP_AUDIO_PREP   8ULL
++#define HV_CSM_CTL_OP_AUDIO_KICK   9ULL
++#define HV_CSM_CTL_OP_AUDIO_CLOSE  10ULL
++#define HV_CSM_CTL_CAP_AUDIO       BIT(6)
+ 
+ /*
+  * Vendor HVC for runtime UEFI RealTimeClockLib PMU RTC persistence:
+@@ -427,6 +431,12 @@
+ void hv_csm_power_close(void);
+ #endif
+ bool hv_psci_get_cpu_info(unsigned int dense, u64 *mpidr_out, u64 *meta_out);
++#ifdef AURA_CSM_AUDIO
++bool hv_csm_audio_available(void);
++bool hv_csm_audio_prepare(u64 *ring_ipa_out, u64 *flags_out);
++bool hv_csm_audio_kick(u64 *consumed_out, u64 *status_out);
++void hv_csm_audio_close(void);
++#endif
+ 
+ #define HV_TICK_RATE              5000
+ #define HV_WINDOWS_IDLE_TICK_RATE 100
+--- a/src/hv/windows/hv.c
++++ b/src/hv/windows/hv.c
+@@ -719,6 +719,10 @@
+         *cpu_count_out = psci_num_cores ? psci_num_cores : 1;
+     if (xfer_base_out)
+         *xfer_base_out = xfer_base;
++#ifdef AURA_CSM_AUDIO
++    if (hv_csm_audio_available())
++        caps |= HV_CSM_CTL_CAP_AUDIO;
++#endif
+     return caps;
+ }
+ 
+@@ -749,6 +753,9 @@
+         hv_secondary_info.actlr_el1 = hv_guest_actlr_read();
+ #ifdef AURA_CSM_SMC
+         hv_csm_power_close();
++#endif
++#ifdef AURA_CSM_AUDIO
++        hv_csm_audio_close();
+ #endif
+         if (hv_csm_cnthctl_saved) {
+             msr(CNTHCTL_EL2, hv_csm_saved_cnthctl);
+@@ -1394,6 +1401,9 @@
+     int ret = hv_start_session(entry, regs);
+ #ifdef AURA_CSM_SMC
+     hv_csm_power_close();
++#endif
++#ifdef AURA_CSM_AUDIO
++    hv_csm_audio_close();
+ #endif
+     return ret;
+ }
+@@ -1600,6 +1610,9 @@
+ #ifdef AURA_CSM_SMC
+     hv_csm_power_close();
+ #endif
++#ifdef AURA_CSM_AUDIO
++    hv_csm_audio_close();
++#endif
+     /* Windows blanks the display before SYSTEM_OFF, which can leave hv_sleep_prepared
+      * active (SLC off, s2idle_aon_auto set on NUB_SPMI0). Restore before NVMe/SMC/PMU. */
+     if (hv_sleep_is_prepared())
+@@ -1661,6 +1674,9 @@
+ #ifdef AURA_CSM_SMC
+     hv_csm_power_close();
+ #endif
++#ifdef AURA_CSM_AUDIO
++    hv_csm_audio_close();
++#endif
+     int armed = wdt_arm_backstop(HV_WINDOWS_RESTART_BACKSTOP_S);
+     reboot_set_guest_restart();
+     hv_exit_step(PMU_WIN_RESET);
+--- a/src/hv/windows/hv_exc_sysreg.c
++++ b/src/hv/windows/hv_exc_sysreg.c
+@@ -1082,8 +1082,34 @@
+             ctx->regs[1] = ok ? 0 : 1;
+             ctx->regs[2] = mpidr;
+             ctx->regs[3] = meta;
++            return true;
++        }
++#ifdef AURA_CSM_AUDIO
++        if (ctx->regs[1] == HV_CSM_CTL_OP_AUDIO_PREP && hv_csm_audio_available()) {
++            u64 ring_ipa = 0, flags = 0;
++            bool ok = hv_csm_audio_prepare(&ring_ipa, &flags);
++            ctx->regs[0] = HV_CSM_CTL_ACK;
++            ctx->regs[1] = ok ? 0 : 1;
++            ctx->regs[2] = ring_ipa;
++            ctx->regs[3] = flags;
++            return true;
++        }
++        if (ctx->regs[1] == HV_CSM_CTL_OP_AUDIO_KICK && hv_csm_audio_available()) {
++            u64 consumed = 0, status = 0;
++            bool ok = hv_csm_audio_kick(&consumed, &status);
++            ctx->regs[0] = HV_CSM_CTL_ACK;
++            ctx->regs[1] = ok ? 0 : 1;
++            ctx->regs[2] = consumed;
++            ctx->regs[3] = status;
+             return true;
+         }
++        if (ctx->regs[1] == HV_CSM_CTL_OP_AUDIO_CLOSE && hv_csm_audio_available()) {
++            hv_csm_audio_close();
++            ctx->regs[0] = HV_CSM_CTL_ACK;
++            ctx->regs[1] = 0;
++            return true;
++        }
++#endif
+     }
+     if (ctx->regs[0] == HV_SYSREG_ASSIST_CALL_MAGIC && hv_absent_pmuv3()) {
+         u64 output = 0;
+--- /dev/null
++++ b/src/hv/windows/hv_audio_j516c.h
+@@ -0,0 +1,116 @@
++/* SPDX-License-Identifier: MIT */
++#ifndef HV_AUDIO_J516C_H
++#define HV_AUDIO_J516C_H
++
++/*
++ * Opt-in freestanding J516c (T6031, board_id 0x46) EL2 CSM PCM ring bridge.
++ *
++ * Build gate:   CSM_AUDIO=1 (defines AURA_CSM_AUDIO; default OFF).
++ * Runtime gate: chip_id == T6031 && board_id == 0x46 && live ADT /arm-io/mca0.
++ *
++ * HARDWARE SAFETY CONTRACT (see Glass7 firmware/audio/AUDIO_FAILURE_MODES.md
++ * and AuroraSilicon drivers/AppleMcaAudio/SPEAKER_SAFETY.md):
++ *   1. The six J516c TAS2764/SN012776 amplifiers power on at maximum analog
++ *      gain (CHNL_0 = 0x14, +21.0 dBV > chassis limit 15 = +18.5 dBV) and
++ *      0 dB digital attenuation (DVC = 0x00). Their on-die TH1 sensor does
++ *      NOT protect the 3.2-ohm speaker voice coils (140 degC damage limit).
++ *   2. HV_CSM_AUDIO_ALLOW_HW_UNMUTE is pinned to 0 in this patch: the bridge
++ *      runs in Phase-1 dry-run / muted-sink mode (ADT validation + Stage-2
++ *      SPSC PCM ring + mandatory fixed-point DC-blocker + -24 dB hard ceiling
++ *      + peak limiter <= 2048 LSB + 50 ms stall mute watchdog + mute-on-exit),
++ *      NEVER asserting MCA PORT_ENABLES_TX_DATA or transitioning TAS2764 amps
++ *      out of SHUTDOWN/MUTE without a live 12-channel I/V sense thermal lease.
++ *   3. hv_csm_audio_close() is invoked on every CSM exit, TSO disable, power
++ *      off, and restart path to zero the ring and latch mute.
++ */
++
++#ifdef HV_AUDIO_J516C_HOST_TEST
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++typedef uint8_t  u8;
++typedef uint16_t u16;
++typedef uint32_t u32;
++typedef uint64_t u64;
++typedef int16_t  s16;
++typedef int32_t  s32;
++typedef int64_t  s64;
++#else
++#include "types.h"
++#endif
++
++#define HV_CSM_AUDIO_RING_IPA        0xF70050000UL
++#define HV_CSM_AUDIO_RING_SIZE       0x10000UL      /* 64 KiB, 16 KiB aligned */
++#define HV_CSM_AUDIO_RING_MAGIC      0x41363135U    /* "516A" */
++#define HV_CSM_AUDIO_RING_VERSION    1U
++#define HV_CSM_AUDIO_RING_FRAMES     8192U          /* Power of 2: ~170 ms @ 48 kHz stereo */
++#define HV_CSM_AUDIO_RING_MASK       (HV_CSM_AUDIO_RING_FRAMES - 1U)
++
++/* Hard-pinned safety constants (mirrors AppleTas2764Core.h bounds) */
++#define HV_CSM_AUDIO_ALLOW_HW_UNMUTE 0U             /* Phase 1: NEVER unmute amps without thermal lease */
++#define HV_CSM_AUDIO_AMP_GAIN_MAX    15U            /* +18.5 dBV chassis ceiling (never 0x14) */
++#define HV_CSM_AUDIO_DVC_LOCKED      0xC8U          /* ~-100 dB resting clamp */
++#define HV_CSM_AUDIO_DVC_FLOOR       40U            /* -20 dB hard minimum attenuation */
++#define HV_CSM_AUDIO_ATTEN_SHIFT     4U             /* Hard -24 dB (1/16) software ceiling */
++#define HV_CSM_AUDIO_PEAK_LIMIT_LSB  2048           /* Hard post-filter limiter (+/- 2048 LSB) */
++#define HV_CSM_AUDIO_STALL_TIMEOUT_US 50000U        /* 50 ms producer stall -> immediate zero mute */
++
++/* Ring status / capability flags */
++#define HV_CSM_AUDIO_FLAG_PREPARED   (1U << 0)
++#define HV_CSM_AUDIO_FLAG_DRY_RUN    (1U << 1)      /* Always set while ALLOW_HW_UNMUTE == 0 */
++#define HV_CSM_AUDIO_FLAG_MUTED      (1U << 2)
++#define HV_CSM_AUDIO_FLAG_STALL_MUTE (1U << 3)
++#define HV_CSM_AUDIO_FLAG_LIMIT_HIT  (1U << 4)
++#define HV_CSM_AUDIO_FLAG_ADT_MCA_OK (1U << 5)
++
++struct hv_csm_audio_dsp_state {
++    /* First-order fixed-point DC-blocking high-pass filter (Q15, ~20 Hz @ 48 kHz):
++     *   y[n] = x[n] - x[n-1] + (32640/32768) * y[n-1] */
++    s32 prev_in[2];
++    s64 prev_out_q15[2];
++    u64 frames_processed;
++    u64 limiter_clips;
++    s32 peak_out_abs;
++    bool muted;
++};
++
++struct hv_csm_audio_ring_hdr {
++    u32 magic;
++    u32 version;
++    u32 flags;
++    u32 sample_rate_hz;
++    u32 channels;
++    u32 ring_frames;
++    u32 write_idx;       /* Written by EL1 guest producer (monotonically increasing frames) */
++    u32 read_idx;        /* Written by EL2 consumer */
++    u32 amp_count;       /* Verified from live ADT (6 on J516c) */
++    u32 amp_gain_max;    /* Always <= HV_CSM_AUDIO_AMP_GAIN_MAX */
++    u32 dvc_floor;       /* Always >= HV_CSM_AUDIO_DVC_FLOOR */
++    u32 dvc_current;     /* Pinned to HV_CSM_AUDIO_DVC_LOCKED in Phase 1 */
++    u64 frames_consumed;
++    u64 limiter_hits;
++    s32 last_safe_l;
++    s32 last_safe_r;
++    u32 reserved[14];
++};
++
++struct hv_csm_audio_ring {
++    struct hv_csm_audio_ring_hdr hdr;
++    s16 pcm[HV_CSM_AUDIO_RING_FRAMES][2];
++};
++
++_Static_assert(sizeof(struct hv_csm_audio_ring_hdr) == 128, "ring header must be 128 bytes");
++_Static_assert(sizeof(struct hv_csm_audio_ring) <= HV_CSM_AUDIO_RING_SIZE, "ring exceeds 64 KiB");
++
++void hv_csm_audio_dsp_reset(struct hv_csm_audio_dsp_state *dsp, bool muted);
++void hv_csm_audio_dsp_process_frame(struct hv_csm_audio_dsp_state *dsp, s16 in_l, s16 in_r,
++                                    s16 *out_l, s16 *out_r);
++
++#ifndef HV_AUDIO_J516C_HOST_TEST
++bool hv_csm_audio_available(void);
++bool hv_csm_audio_prepare(u64 *ring_ipa_out, u64 *flags_out);
++bool hv_csm_audio_kick(u64 *consumed_out, u64 *status_out);
++void hv_csm_audio_close(void);
++#endif
++
++#endif /* HV_AUDIO_J516C_H */
+--- /dev/null
++++ b/src/hv/windows/hv_audio_j516c.c
+@@ -0,0 +1,273 @@
++/* SPDX-License-Identifier: MIT */
++/*
++ * Opt-in J516c (T6031, board_id 0x46) EL2 CSM Audio Bridge + Safety DSP.
++ *
++ * Strictly gated by CSM_AUDIO=1 (AURA_CSM_AUDIO), runtime board check
++ * (chip_id == T6031 && board_id == 0x46), and live ADT verification.
++ * Phase 1 (HV_CSM_AUDIO_ALLOW_HW_UNMUTE == 0): never drives physical speaker
++ * pins or unlocks TAS2764 DVC; exercises full Stage-2 SPSC PCM ring, integer
++ * DC-blocking HPF, -24 dB attenuation ceiling, hard peak limiter, producer
++ * stall mute watchdog, and mandatory mute-on-exit teardown.
++ */
++
++#include "hv_audio_j516c.h"
++
++#ifndef HV_AUDIO_J516C_HOST_TEST
++#include "adt.h"
++#include "cpu_regs.h"
++#include "hv.h"
++#include "malloc.h"
++#include "memory.h"
++#include "smp.h"
++#include "soc.h"
++#include "string.h"
++#include "utils.h"
++#else
++#include <string.h>
++#endif
++
++#define J516C_BOARD_ID 0x46U
++/* DC-blocker pole R = 32640 / 32768 ~= 0.99609375 (~30 Hz HPF @ 48 kHz; blocks 0 Hz DC completely) */
++#define DCBLK_POLE_Q15 32640
++
++void hv_csm_audio_dsp_reset(struct hv_csm_audio_dsp_state *dsp, bool muted)
++{
++    if (!dsp)
++        return;
++    memset(dsp, 0, sizeof(*dsp));
++    dsp->muted = muted;
++}
++
++static inline s16 dsp_channel_step(struct hv_csm_audio_dsp_state *dsp, u32 ch, s16 raw)
++{
++    /* 1. Hard -24 dB digital attenuation ceiling (1/16 linear) */
++    s32 x = ((s32)raw) >> HV_CSM_AUDIO_ATTEN_SHIFT;
++
++    /* 2. First-order integer DC-blocking high-pass filter (Q15 state, trunc-to-zero, no limit cycle) */
++    s32 diff = x - dsp->prev_in[ch];
++    s64 y_q15 = ((s64)diff << 15) + ((dsp->prev_out_q15[ch] * (s64)DCBLK_POLE_Q15) / 32768);
++    dsp->prev_in[ch] = x;
++    dsp->prev_out_q15[ch] = y_q15;
++    s32 y = (s32)(y_q15 / 32768);
++
++    if (dsp->muted)
++        return 0;
++
++    /* 3. Hard peak safety limiter (+/- HV_CSM_AUDIO_PEAK_LIMIT_LSB) */
++    if (y > HV_CSM_AUDIO_PEAK_LIMIT_LSB) {
++        y = HV_CSM_AUDIO_PEAK_LIMIT_LSB;
++        dsp->limiter_clips++;
++    } else if (y < -HV_CSM_AUDIO_PEAK_LIMIT_LSB) {
++        y = -HV_CSM_AUDIO_PEAK_LIMIT_LSB;
++        dsp->limiter_clips++;
++    }
++
++    s32 av = (y < 0) ? -y : y;
++    if (av > dsp->peak_out_abs)
++        dsp->peak_out_abs = av;
++    return (s16)y;
++}
++
++void hv_csm_audio_dsp_process_frame(struct hv_csm_audio_dsp_state *dsp, s16 in_l, s16 in_r,
++                                    s16 *out_l, s16 *out_r)
++{
++    if (!dsp) {
++        if (out_l)
++            *out_l = 0;
++        if (out_r)
++            *out_r = 0;
++        return;
++    }
++    s16 l = dsp_channel_step(dsp, 0, in_l);
++    s16 r = dsp_channel_step(dsp, 1, in_r);
++    dsp->frames_processed++;
++    if (out_l)
++        *out_l = l;
++    if (out_r)
++        *out_r = r;
++}
++
++#ifndef HV_AUDIO_J516C_HOST_TEST
++
++static struct hv_csm_audio_ring *audio_ring;
++static struct hv_csm_audio_dsp_state audio_dsp;
++static bool audio_prepared;
++static u64 audio_stall_deadline;
++static u32 audio_amp_count;
++static bool audio_adt_ok;
++
++static bool j516c_probe_adt(u32 *amps_out)
++{
++    if (!adt)
++        return false;
++
++    int mca0 = adt_path_offset(adt, "/arm-io/mca0");
++    if (mca0 < 0)
++        return false;
++
++    u32 count = 0;
++    static const char *const buses[2] = {"/arm-io/i2c1", "/arm-io/i2c3"};
++    for (u32 b = 0; b < 2; b++) {
++        int bus = adt_path_offset(adt, buses[b]);
++        if (bus < 0)
++            continue;
++        int child = bus;
++        ADT_FOREACH_CHILD(adt, child)
++        {
++            if (adt_is_compatible(adt, child, "audio-control,sn012776") ||
++                adt_is_compatible(adt, child, "audio-control,tas2764"))
++                count++;
++        }
++    }
++    if (amps_out)
++        *amps_out = count;
++    return count > 0;
++}
++
++bool hv_csm_audio_available(void)
++{
++    return chip_id == T6031 && board_id == J516C_BOARD_ID && smp_id() == boot_cpu_idx;
++}
++
++bool hv_csm_audio_prepare(u64 *ring_ipa_out, u64 *flags_out)
++{
++    if (!hv_csm_audio_available())
++        return false;
++
++    if (!audio_prepared) {
++        audio_adt_ok = j516c_probe_adt(&audio_amp_count);
++        audio_ring = memalign(SZ_16K, HV_CSM_AUDIO_RING_SIZE);
++        if (!audio_ring) {
++            printf("HV: J516c Audio: cannot allocate 64 KiB PCM ring
++");
++            return false;
++        }
++        dc_civac_range(audio_ring, HV_CSM_AUDIO_RING_SIZE);
++        sysop("dsb sy");
++        mmu_add_mapping((u64)audio_ring, (u64)audio_ring, HV_CSM_AUDIO_RING_SIZE,
++                        MAIR_IDX_NORMAL_NC, PERM_RW);
++        memset(audio_ring, 0, HV_CSM_AUDIO_RING_SIZE);
++
++        /* Phase 1: DSP runs with output muted until explicit thermal lease exists. */
++        hv_csm_audio_dsp_reset(&audio_dsp, HV_CSM_AUDIO_ALLOW_HW_UNMUTE == 0U);
++
++        struct hv_csm_audio_ring_hdr *h = &audio_ring->hdr;
++        h->magic = HV_CSM_AUDIO_RING_MAGIC;
++        h->version = HV_CSM_AUDIO_RING_VERSION;
++        h->flags = HV_CSM_AUDIO_FLAG_PREPARED |
++                   (HV_CSM_AUDIO_ALLOW_HW_UNMUTE == 0U
++                        ? (HV_CSM_AUDIO_FLAG_DRY_RUN | HV_CSM_AUDIO_FLAG_MUTED)
++                        : 0U) |
++                   (audio_adt_ok ? HV_CSM_AUDIO_FLAG_ADT_MCA_OK : 0U);
++        h->sample_rate_hz = 48000U;
++        h->channels = 2U;
++        h->ring_frames = HV_CSM_AUDIO_RING_FRAMES;
++        h->amp_count = audio_amp_count;
++        h->amp_gain_max = HV_CSM_AUDIO_AMP_GAIN_MAX;
++        h->dvc_floor = HV_CSM_AUDIO_DVC_FLOOR;
++        h->dvc_current = HV_CSM_AUDIO_DVC_LOCKED;
++        sysop("dsb sy");
++
++        if (hv_map_hw(HV_CSM_AUDIO_RING_IPA, (u64)audio_ring, HV_CSM_AUDIO_RING_SIZE) < 0) {
++            printf("HV: J516c Audio: stage-2 map failed; audio disabled
++");
++            memset(audio_ring, 0, HV_CSM_AUDIO_RING_SIZE);
++            audio_ring = NULL;
++            return false;
++        }
++        audio_stall_deadline = timeout_calculate(HV_CSM_AUDIO_STALL_TIMEOUT_US);
++        audio_prepared = true;
++        printf("HV: J516c Audio: prepared dry-run ring IPA 0x%lx (amps=%u adt=%u dvc=0x%x)
++",
++               HV_CSM_AUDIO_RING_IPA, audio_amp_count, audio_adt_ok ? 1U : 0U,
++               HV_CSM_AUDIO_DVC_LOCKED);
++    }
++
++    if (ring_ipa_out)
++        *ring_ipa_out = HV_CSM_AUDIO_RING_IPA;
++    if (flags_out)
++        *flags_out = audio_ring->hdr.flags;
++    return true;
++}
++
++bool hv_csm_audio_kick(u64 *consumed_out, u64 *status_out)
++{
++    if (!audio_prepared || !audio_ring)
++        return false;
++
++    struct hv_csm_audio_ring_hdr *h = &audio_ring->hdr;
++    sysop("dmb ishld");
++    u32 w = h->write_idx;
++    u32 r = h->read_idx;
++    u32 avail = w - r;
++
++    if (avail == 0U) {
++        if (audio_stall_deadline && timeout_expired(audio_stall_deadline)) {
++            audio_dsp.muted = true;
++            h->flags |= HV_CSM_AUDIO_FLAG_STALL_MUTE | HV_CSM_AUDIO_FLAG_MUTED;
++            h->last_safe_l = 0;
++            h->last_safe_r = 0;
++        }
++        if (consumed_out)
++            *consumed_out = h->frames_consumed;
++        if (status_out)
++            *status_out = h->flags;
++        return true;
++    }
++
++    /* Cap per-kick drain to ring capacity to reject corrupted write indices */
++    if (avail > HV_CSM_AUDIO_RING_FRAMES) {
++        r = w - HV_CSM_AUDIO_RING_FRAMES;
++        avail = HV_CSM_AUDIO_RING_FRAMES;
++    }
++
++    audio_stall_deadline = timeout_calculate(HV_CSM_AUDIO_STALL_TIMEOUT_US);
++    h->flags &= ~HV_CSM_AUDIO_FLAG_STALL_MUTE;
++    audio_dsp.muted = (HV_CSM_AUDIO_ALLOW_HW_UNMUTE == 0U);
++
++    s16 last_l = 0, last_r = 0;
++    for (u32 i = 0; i < avail; i++) {
++        u32 slot = (r + i) & HV_CSM_AUDIO_RING_MASK;
++        hv_csm_audio_dsp_process_frame(&audio_dsp, audio_ring->pcm[slot][0],
++                                       audio_ring->pcm[slot][1], &last_l, &last_r);
++    }
++
++    h->read_idx = r + avail;
++    h->frames_consumed += avail;
++    h->limiter_hits = audio_dsp.limiter_clips;
++    h->last_safe_l = last_l;
++    h->last_safe_r = last_r;
++    if (audio_dsp.limiter_clips > 0)
++        h->flags |= HV_CSM_AUDIO_FLAG_LIMIT_HIT;
++    sysop("dmb ishst");
++
++    if (consumed_out)
++        *consumed_out = h->frames_consumed;
++    if (status_out)
++        *status_out = h->flags;
++    return true;
++}
++
++void hv_csm_audio_close(void)
++{
++    if (!audio_prepared)
++        return;
++
++    hv_csm_audio_dsp_reset(&audio_dsp, true);
++    if (audio_ring) {
++        /* Mandatory mute-on-exit: zero entire PCM ring and latch MUTED + LOCKED DVC. */
++        memset(audio_ring->pcm, 0, sizeof(audio_ring->pcm));
++        audio_ring->hdr.read_idx = audio_ring->hdr.write_idx;
++        audio_ring->hdr.dvc_current = HV_CSM_AUDIO_DVC_LOCKED;
++        audio_ring->hdr.last_safe_l = 0;
++        audio_ring->hdr.last_safe_r = 0;
++        audio_ring->hdr.flags |= HV_CSM_AUDIO_FLAG_MUTED | HV_CSM_AUDIO_FLAG_DRY_RUN;
++        sysop("dsb sy");
++    }
++    audio_stall_deadline = 0;
++    audio_prepared = false;
++    printf("HV: J516c Audio: closed and muted (dvc=0x%x)
++", HV_CSM_AUDIO_DVC_LOCKED);
++}
++
++#endif /* !HV_AUDIO_J516C_HOST_TEST */

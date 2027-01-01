@@ -228,6 +228,15 @@ static UINT32 G9Sent, G9Got, G9TxDhcp, G9RxDhcp;
 static UINT8 GxpXid[4], GxpLease[4];
 static BOOLEAN GxpDhcpSent, GxpAwaitSource;
 
+static BOOLEAN G9IsAllowedL3Frame(const UINT8 *p, UINT32 n, BOOLEAN tx) {
+  if (!p || n < 14u || n > 1514u) return FALSE;
+  UINT16 ethType = (UINT16)(((UINT16)p[12] << 8) | (UINT16)p[13]);
+  /* Allow IPv4 (0x0800), ARP (0x0806), and IPv6 (0x86DD) only;
+     block EAPOL (0x888E), BCM events (0x886C), and raw L2 control frames. */
+  if (ethType != 0x0800u && ethType != 0x0806u && ethType != 0x86DDu) return FALSE;
+  if (tx && CompareMem(p + 6, Radio.mac, 6) != 0) return FALSE;
+  return TRUE;
+}
 static BOOLEAN G9IsDhcp(const UINT8 *p, UINT32 n, UINT32 port) {
   return n >= 42 && p[12] == 8 && p[13] == 0 && p[14] == 0x45 && p[23] == 17 &&
     !p[36] && p[37] == port;
@@ -378,7 +387,11 @@ static VOID G9Service(VOID) {
   if (!G9Ready) return;
   UINT64 now = g9_time_us();
   if (now >= next) {
+#if defined(G7_RADIO_FULL_NET) && G7_RADIO_FULL_NET
+    next = now + 250;
+#else
     next = now + 2000;
+#endif
     if (MmioRead32(G9_DART + 0x100) & BIT31) {
       g9_stage("DART fault", 1);
       G9Ready = FALSE;
@@ -415,6 +428,17 @@ static VOID G9Service(VOID) {
 }
 static CSM_BOOL G9Tx(void *c, const CSM_U8 *p, CSM_U32 n) {
   (void)c;
+#if defined(G7_RADIO_FULL_NET) && G7_RADIO_FULL_NET
+  if (!G9IsAllowedL3Frame(p, n, TRUE)) return 0;
+  if (!G9Ready || !g9_tx(p, n)) return 0;
+  G9Sent++;
+  if (GxpLeaseFrame(p, n, TRUE)) {
+    CopyMem(GxpXid, p + 46, 4);
+    GxpDhcpSent = TRUE;
+    G9TxDhcp++;
+  }
+  return 1;
+#else
   if (!GxpLeaseFrame(p, n, TRUE)) {
     if (GxpAwaitSource && n >= 34 && !CompareMem(p + 6, Radio.mac, 6) &&
         p[12] == 8 && p[13] == 0 && p[14] == 0x45 &&
@@ -431,10 +455,25 @@ static CSM_BOOL G9Tx(void *c, const CSM_U8 *p, CSM_U32 n) {
   G9Sent++;
   G9TxDhcp++;
   return 1;
+#endif
 }
 static CSM_U32 G9Rx(void *c, CSM_U8 *p, CSM_U32 n) {
   (void)c;
   UINT32 len = G9Ready ? g9_rx(p, n) : 0;
+#if defined(G7_RADIO_FULL_NET) && G7_RADIO_FULL_NET
+  if (len && (len > n || !G9IsAllowedL3Frame(p, len, FALSE))) {
+    if (p) G9Wipe(p, len <= n ? len : n);
+    return 0;
+  }
+  if (len) {
+    if (GxpLeaseFrame(p, len, FALSE)) {
+      G9LeaseEvent(p, len);
+      G9RxDhcp++;
+    }
+    G9Got++;
+  }
+  return len;
+#else
   if (len && (len > n || !GxpLeaseFrame(p, len, FALSE))) {
     if (p) G9Wipe(p, len <= n ? len : n);
     return 0;
@@ -445,6 +484,7 @@ static CSM_U32 G9Rx(void *c, CSM_U8 *p, CSM_U32 n) {
     G9RxDhcp++;
   }
   return len;
+#endif
 }
 static CSM_BOOL G9Link(void *c) { (void)c; return G9Ready && g9_link(); }
 static void G9Mac(void *c, CSM_U8 p[6]) { (void)c; CopyMem(p, Radio.mac, 6); }

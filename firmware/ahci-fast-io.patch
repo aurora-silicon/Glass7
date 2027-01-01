@@ -1,0 +1,1113 @@
+--- a/AuroraCsmCore.c
++++ b/AuroraCsmCore.c
+@@ -331,11 +331,11 @@
+     return CSM_FALSE;
+   }
+ 
+-  // Optional AHCI / IDE bounce buffers
+-  CSM_U8 *AhciTmp = (CSM_U8 *)CoreScratchAlloc(ScratchBuf, ScratchSize, &ScratchOff, 256u * 1024u, 64u);
++  // Optional AHCI / IDE bounce buffers (512 KiB AHCI burst buffer for 64 KiB COW-line coalescing)
++  CSM_U8 *AhciTmp = (CSM_U8 *)CoreScratchAlloc(ScratchBuf, ScratchSize, &ScratchOff, 512u * 1024u, 64u);
+   if (AhciTmp) {
+     M->Ahci.XferTmp     = AhciTmp;
+-    M->Ahci.XferTmpSize = 256u * 1024u;
++    M->Ahci.XferTmpSize = 512u * 1024u;
+   }
+   M->Ide.Chan[0].PioBuf    = (CSM_U8 *)CoreScratchAlloc(ScratchBuf, ScratchSize, &ScratchOff, 128u * 1024u, 64u);
+   M->Ide.Chan[0].PioBufCap = M->Ide.Chan[0].PioBuf ? (128u * 1024u) : 0u;
+--- a/AuroraCsmDevices.c
++++ b/AuroraCsmDevices.c
+@@ -2489,6 +2489,12 @@
+         M->HdaMmioBase = (CSM_U64)(Cur & SizeMask);
+       } else if (DevFn == ((CSM_PCI_DEV_XHCI << 3) | CSM_PCI_FN_XHCI) && BarBase == 0x10u) {
+         M->XhciMmioBase = (CSM_U64)(Cur & SizeMask);
++      } else if (DevFn == ((0x1Fu << 3) | 2u) && BarBase == 0x24u) {
++        CSM_U64  NewBase = (CSM_U64)(Cur & SizeMask);
++        if (NewBase >= CSM_GPA_PCI_HOLE_BASE &&
++            (NewBase + CSM_GPA_AHCI_SIZE) <= CSM_GPA_IOAPIC_BASE) {
++          M->AhciMmioBase = NewBase;
++        }
+       }
+     }
+     return;
+@@ -4555,6 +4561,7 @@
+ #endif
+   M->HdaMmioBase   = CSM_GPA_HDA_MMIO_BASE;
+   M->XhciMmioBase  = CSM_GPA_XHCI_MMIO_BASE;
++  M->AhciMmioBase  = CSM_GPA_AHCI_ABAR;
+   M->UhciIoBase    = CSM_PIO_UHCI_BASE;
+ 
+   // --- Dual 8259A PIC ---
+@@ -4670,11 +4677,15 @@
+     CsmWriteLe32 (D->Cfg + 0x20, 0x0000C001u);
+     CsmWriteLe16 (D->Cfg + 0x2C, 0x1AF4u);
+     CsmWriteLe16 (D->Cfg + 0x2E, 0x1100u);
+-    // Enable Primary & Secondary IDE decode in PIIX3 IDETIM registers
+-    D->Cfg[0x40] = 0x00u;
+-    D->Cfg[0x41] = 0x80u;
+-    D->Cfg[0x42] = 0x00u;
+-    D->Cfg[0x43] = 0x80u;
++    // Enable PIIX3 IDETIM decode. In --ahci-only mode, hide Primary HDD channel
++    // so only ICH9 AHCI Port 0 exposes the writable disk (no duplicate signature).
++    {
++      CSM_U64  CdSize = M->Host.GetDiskSize ? M->Host.GetDiskSize (M->Host.Ctx, CSM_DRIVE_CDROM) : 0ULL;
++      D->Cfg[0x40] = 0x00u;
++      D->Cfg[0x41] = M->Host.AhciOnly ? 0x00u : 0x80u;
++      D->Cfg[0x42] = 0x00u;
++      D->Cfg[0x43] = (!M->Host.AhciOnly || CdSize > 0ULL) ? 0x80u : 0x00u;
++    }
+   }
+ 
+   // 00:01.2 Intel PIIX3 UHCI USB 1.1 (BAR4 = 0xC041 32B I/O, INTD# -> IRQ 11)
+@@ -4799,7 +4810,7 @@
+     D->Cfg[0x3C] = 11u;                     // Interrupt Line = IRQ 11
+     D->Cfg[0x3D] = 1u;                      // Interrupt Pin = INTA#
+     D->Cfg[0x90] = 0x40u;                   // AHCI mode
+-    D->Cfg[0x92] = 0x03u;                   // Ports 0 & 1 enabled
++    D->Cfg[0x92] = M->Host.AhciOnly ? 0x01u : 0x03u;  // Port 0 only in --ahci-only mode, else Ports 0 & 1
+   }
+ 
+   // --- i8042 PS/2 Controller ---
+--- a/AuroraCsmMachine.h
++++ b/AuroraCsmMachine.h
+@@ -382,6 +382,7 @@
+   CSM_U8             DisablePxe;       // 0=PXE Option ROM & boot enabled (default), 1=disabled
+   CSM_U8             DisableAudio;     // 0=ICH6 HDA + SB16/OPL2 enabled (default), 1=disabled
+   CSM_U8             DisableUsb;       // 0=xHCI + UHCI enabled (default), 1=disabled
++  CSM_U8             AhciOnly;         // 0=legacy dual IDE+AHCI, 1=HDD only on AHCI Port 0 (IDE Ch0 hidden)
+ #ifdef AURORA_CSM_ENABLE_PCNET
+   CSM_U8             UsePcnet;         // 0=default (e1000 unless AURORA_CSM_PCNET_DEFAULT), 1=PCnet, 2=e1000
+ #endif
+@@ -592,8 +593,12 @@
+ typedef struct {
+   CSM_U32       Cap, Ghc, Is, Pi, Vs, Cap2;
+   CSM_AHCI_PORT Ports[CSM_AHCI_PORTS];
+-  CSM_U8        *XferTmp;      // 256 KiB bounce buffer
++  CSM_U8        *XferTmp;      // 512 KiB coalesced burst bounce buffer
+   CSM_U32       XferTmpSize;
++  CSM_U32       DmaRejectCount;
++  CSM_U32       BurstCount;
++  CSM_U64       DmaBytesRead;
++  CSM_U64       DmaBytesWritten;
+ } CSM_AHCI_STATE;
+ 
+ // Legacy PIIX3 IDE/ATAPI Channel State (Primary 0x1F0/IRQ14, Secondary 0x170/IRQ15)
+@@ -813,6 +818,7 @@
+   CSM_U16          UhciIoBase;
+   CSM_U64          HdaMmioBase;
+   CSM_U64          XhciMmioBase;
++  CSM_U64          AhciMmioBase;
+   CSM_U8           IrqSrcMask[24];
+   CSM_U64          LastDevTickNs;
+   CSM_S32          UsbTabletX;
+--- a/AuroraCsmMmu.c
++++ b/AuroraCsmMmu.c
+@@ -816,7 +816,8 @@
+     }
+     // 8. AHCI ABAR MMIO
+-    else if (Addr >= CSM_GPA_AHCI_ABAR &&
+-             Addr < (CSM_GPA_AHCI_ABAR + CSM_GPA_AHCI_SIZE)) {
+-      Chunk = CsmMmioReadBytes32(M, 1u, (CSM_U32)(Addr - CSM_GPA_AHCI_ABAR), Rem, Dst);
++    else if (Addr >= (M->AhciMmioBase ? M->AhciMmioBase : CSM_GPA_AHCI_ABAR) &&
++             Addr < ((M->AhciMmioBase ? M->AhciMmioBase : CSM_GPA_AHCI_ABAR) + CSM_GPA_AHCI_SIZE)) {
++      CSM_U64  AhciBase = M->AhciMmioBase ? M->AhciMmioBase : CSM_GPA_AHCI_ABAR;
++      Chunk = CsmMmioReadBytes32(M, 1u, (CSM_U32)(Addr - AhciBase), Rem, Dst);
+     }
+ #ifdef AURORA_CSM_ENABLE_PCNET
+@@ -981,7 +982,8 @@
+     }
+     // 8. AHCI ABAR MMIO
+-    else if (Addr >= CSM_GPA_AHCI_ABAR &&
+-             Addr < (CSM_GPA_AHCI_ABAR + CSM_GPA_AHCI_SIZE)) {
+-      Chunk = CsmMmioWriteBytes32(M, 1u, (CSM_U32)(Addr - CSM_GPA_AHCI_ABAR), Rem, Src);
++    else if (Addr >= (M->AhciMmioBase ? M->AhciMmioBase : CSM_GPA_AHCI_ABAR) &&
++             Addr < ((M->AhciMmioBase ? M->AhciMmioBase : CSM_GPA_AHCI_ABAR) + CSM_GPA_AHCI_SIZE)) {
++      CSM_U64  AhciBase = M->AhciMmioBase ? M->AhciMmioBase : CSM_GPA_AHCI_ABAR;
++      Chunk = CsmMmioWriteBytes32(M, 1u, (CSM_U32)(Addr - AhciBase), Rem, Src);
+     }
+ #ifdef AURORA_CSM_ENABLE_PCNET
+--- a/AuroraCsmStorage.c
++++ b/AuroraCsmStorage.c
+@@ -16,7 +16,7 @@
+ // Static Fallback Bounce Buffers & IDE LBA48/DMA Shadow State
+ // ---------------------------------------------------------------------------
+ 
+-#define CSM_AHCI_TMP_FALLBACK_SIZE  (256u * 1024u)
++#define CSM_AHCI_TMP_FALLBACK_SIZE  (512u * 1024u)
+ #define CSM_IDE_PIO_FALLBACK_SIZE   (128u * 1024u)
+ 
+ static CSM_U8   sAhciFallbackTmp[CSM_AHCI_TMP_FALLBACK_SIZE];
+@@ -834,6 +834,78 @@
+   CsmIrqSet (M, 11, Assert);
+ }
+ 
++// Overflow-safe 64-bit GPA -> host RAM pointer validator for AHCI DMA.
++// Accepts plain guest RAM in [0..0xA0000), [0xC8000..0xF0000), [0x100000..LowRamSize),
++// and [0x1_0000_0000..0x1_0000_0000 + HighRamSize). Strictly rejects the 32-bit PCI
++// MMIO hole [0xC0000000..0xFFFFFFFF], VGA/ROM holes, boundary straddlers, and OOB GPAs.
++static inline CSM_U8 *
++AhciGpaToRamPtr (
++  const CSM_MACHINE  *M,
++  CSM_U64            Gpa,
++  CSM_U64            Len
++  )
++{
++  if (!M || !M->Ram || Len == 0ULL) {
++    return NULL;
++  }
++  if (Gpa < CSM_GPA_VGA_MEM_BASE) {
++    CSM_U64  Limit = CSM_MIN (CSM_GPA_VGA_MEM_BASE, M->LowRamSize);
++    if (Gpa < Limit && Len <= (Limit - Gpa)) {
++      return M->Ram + Gpa;
++    }
++    return NULL;
++  }
++  if (Gpa < (CSM_GPA_VGAROM_BASE + CSM_GPA_VGAROM_SIZE)) {
++    return NULL;
++  }
++  if (Gpa < CSM_GPA_BIOS_BASE) {
++    CSM_U64  Limit = CSM_MIN (CSM_GPA_BIOS_BASE, M->LowRamSize);
++    if (Gpa < Limit && Len <= (Limit - Gpa)) {
++      return M->Ram + Gpa;
++    }
++    return NULL;
++  }
++  if (Gpa < CSM_GPA_EXT_RAM_BASE) {
++    return NULL;
++  }
++  if (Gpa < M->LowRamSize) {
++    if (Len <= (M->LowRamSize - Gpa)) {
++      return M->Ram + Gpa;
++    }
++    return NULL;
++  }
++  if (Gpa < CSM_GPA_HIGH_RAM_BASE) {
++    return NULL;
++  }
++  {
++    CSM_U64  HighOff = Gpa - CSM_GPA_HIGH_RAM_BASE;
++    if (HighOff < M->HighRamSize && Len <= (M->HighRamSize - HighOff)) {
++      return M->Ram + M->LowRamSize + HighOff;
++    }
++  }
++  return NULL;
++}
++
++static CSM_BOOL
++AhciCheckLbaRange (
++  CSM_MACHINE  *M,
++  CSM_U32      DriveId,
++  CSM_U64      Lba,
++  CSM_U32      Count
++  )
++{
++  CSM_U64  TotalSectors;
++
++  if (Count == 0u) {
++    return CSM_FALSE;
++  }
++  TotalSectors = StorageGetDiskSize (M, DriveId) / 512ULL;
++  if (Lba >= TotalSectors || (CSM_U64)Count > (TotalSectors - Lba)) {
++    return CSM_FALSE;
++  }
++  return CSM_TRUE;
++}
++
+ static void
+ AhciWriteD2hFis (
+   CSM_MACHINE    *M,
+@@ -847,6 +919,7 @@
+   )
+ {
+   CSM_U64  FbBase;
++  CSM_U8   *FbPtr;
+   CSM_U8   Fis[20];
+ 
+   P->Tfd = (CSM_U32)Status | ((CSM_U32)Error << 8);
+@@ -854,6 +927,12 @@
+   if (FbBase == 0 || (P->Cmd & (1u << 4)) == 0) {
+     return;
+   }
++  FbPtr = AhciGpaToRamPtr (M, FbBase, 256ULL);
++  if (!FbPtr) {
++    M->Ahci.DmaRejectCount++;
++    P->Is |= (1u << 28);  // HBDS: Host Bus Data Error Status
++    return;
++  }
+ 
+   CsmZeroMem (Fis, sizeof (Fis));
+   Fis[0]  = 0x34;                              // Register D2H FIS
+@@ -870,10 +949,48 @@
+   Fis[12] = (CSM_U8)(SecCount & 0xFFu);
+   Fis[13] = (CSM_U8)((SecCount >> 8) & 0xFFu);
+ 
+-  CsmPhysWrite (M, FbBase + 0x40ULL, (CSM_U32)sizeof (Fis), Fis);
++  CsmCopyMem (FbPtr + 0x40u, Fis, sizeof (Fis));
++  CsmSmcNotifyWrite (M, FbBase + 0x40ULL, (CSM_U32)sizeof (Fis));
+ }
+ 
+ static void
++AhciWriteSdbFis (
++  CSM_MACHINE    *M,
++  CSM_AHCI_PORT  *P,
++  CSM_U8         Status,
++  CSM_U8         Error,
++  CSM_U32        SActiveBits,
++  CSM_BOOL       RaiseInt
++  )
++{
++  CSM_U64  FbBase;
++  CSM_U8   *FbPtr;
++  CSM_U8   Fis[8];
++
++  P->Tfd = (CSM_U32)Status | ((CSM_U32)Error << 8);
++  FbBase = ((CSM_U64)P->Fbu << 32) | (CSM_U64)(P->Fb & ~0xFFu);
++  if (FbBase == 0 || (P->Cmd & (1u << 4)) == 0) {
++    return;
++  }
++  FbPtr = AhciGpaToRamPtr (M, FbBase, 256ULL);
++  if (!FbPtr) {
++    M->Ahci.DmaRejectCount++;
++    P->Is |= (1u << 28);  // HBDS
++    return;
++  }
++
++  CsmZeroMem (Fis, sizeof (Fis));
++  Fis[0] = 0xA1;                               // Set Device Bits FIS
++  Fis[1] = RaiseInt ? 0x40u : 0x00u;           // Interrupt bit
++  Fis[2] = (CSM_U8)(Status & 0x77u);
++  Fis[3] = Error;
++  CsmWriteLe32 (Fis + 4, SActiveBits);
++
++  CsmCopyMem (FbPtr + 0x58u, Fis, sizeof (Fis));
++  CsmSmcNotifyWrite (M, FbBase + 0x58ULL, (CSM_U32)sizeof (Fis));
++}
++
++static void
+ AhciWritePioSetupFis (
+   CSM_MACHINE    *M,
+   CSM_AHCI_PORT  *P,
+@@ -884,12 +1001,19 @@
+   )
+ {
+   CSM_U64  FbBase;
++  CSM_U8   *FbPtr;
+   CSM_U8   Fis[20];
+ 
+   FbBase = ((CSM_U64)P->Fbu << 32) | (CSM_U64)(P->Fb & ~0xFFu);
+   if (FbBase == 0 || (P->Cmd & (1u << 4)) == 0) {
+     return;
+   }
++  FbPtr = AhciGpaToRamPtr (M, FbBase, 256ULL);
++  if (!FbPtr) {
++    M->Ahci.DmaRejectCount++;
++    P->Is |= (1u << 28);  // HBDS
++    return;
++  }
+ 
+   CsmZeroMem (Fis, sizeof (Fis));
+   Fis[0]  = 0x5F;                              // PIO Setup FIS
+@@ -899,7 +1023,8 @@
+   Fis[15] = EndStatus;
+   CsmWriteLe16 (Fis + 16, XferCount);
+ 
+-  CsmPhysWrite (M, FbBase + 0x20ULL, (CSM_U32)sizeof (Fis), Fis);
++  CsmCopyMem (FbPtr + 0x20u, Fis, sizeof (Fis));
++  CsmSmcNotifyWrite (M, FbBase + 0x20ULL, (CSM_U32)sizeof (Fis));
+ }
+ 
+ static void
+@@ -942,7 +1067,20 @@
+   P = &M->Ahci.Ports[Idx];
+   CsmZeroMem (P, sizeof (*P));
+ 
+-  if (Idx == 0) {
++  if (M->Host.AhciOnly) {
++    // --ahci-only topology: expose the SATA HDD exclusively on AHCI Port 0.
++    // Leave Port 1 absent (optical CD-ROM, if any, remains on Secondary IDE).
++    if (Idx == 0) {
++      Sz         = StorageGetDiskSize (M, CSM_DRIVE_HDD);
++      P->IsAtapi = CSM_FALSE;
++      P->DriveId = CSM_DRIVE_HDD;
++      P->Present = (Sz > 0);
++    } else {
++      P->IsAtapi = CSM_TRUE;
++      P->DriveId = CSM_DRIVE_CDROM;
++      P->Present = CSM_FALSE;
++    }
++  } else if (Idx == 0) {
+     Sz         = StorageGetDiskSize (M, CSM_DRIVE_CDROM);
+     P->IsAtapi = CSM_TRUE;
+     P->DriveId = CSM_DRIVE_CDROM;
+@@ -956,7 +1094,7 @@
+ 
+   if (P->Present) {
+     P->Cmd  = 0x00000006u | (P->IsAtapi ? (1u << 24) : 0u);  // POD | SUD | ATAPI
+-    P->Ssts = 0x00000113u;
++    P->Ssts = 0x00000123u;  // Active, Gen2 (3 Gbps), Device present + Phy comm
+     P->Tfd  = 0x00000050u;
+     P->Sig  = P->IsAtapi ? 0xEB140101u : 0x00000101u;
+   } else {
+@@ -978,11 +1116,16 @@
+   HddSize = StorageGetDiskSize (M, CSM_DRIVE_HDD);
+ 
+   // CAP: S64A (31) | SCLO (24) | ISS=Gen2 (21) | SAM (18) | PMD (15) |
+-  //      SSC (14) | PSC (13) | NCS=31 (12:8) | NP=1 (4:0, 2 ports)
+-  M->Ahci.Cap  = 0x8124FF01u;
++  //      SSC (14) | PSC (13) | NCS=31 (12:8) | NP (4:0: 0 for 1 port, 1 for 2 ports)
++  if (M->Host.AhciOnly) {
++    M->Ahci.Cap = 0x8124FF00u;
++    M->Ahci.Pi  = (HddSize > 0) ? 0x00000001u : 0x00000000u;
++  } else {
++    M->Ahci.Cap = 0x8124FF01u;
++    M->Ahci.Pi  = (HddSize > 0) ? 0x00000003u : 0x00000001u;
++  }
+   M->Ahci.Ghc  = 0x80000000u;  // AE=1 (AHCI Enable), IE=0
+   M->Ahci.Is   = 0;
+-  M->Ahci.Pi   = (HddSize > 0) ? 0x00000003u : 0x00000001u;
+   M->Ahci.Vs   = 0x00010300u;  // AHCI 1.3.0
+   M->Ahci.Cap2 = 0;
+ 
+@@ -992,31 +1135,83 @@
+   AhciUpdateIrq (M);
+ }
+ 
+-// Scatter-gather PRDT transfer helpers (arbitrary transfer sizes!)
++// Scatter-gather PRDT transfer helpers (64-bit DBA/DBAU, pre-validated RAM, up to 512 KiB bursts)
+ typedef struct {
+-  CSM_U64   Ctba;
+-  CSM_U16   Prdtl;
+-  CSM_U16   CurEntry;
+-  CSM_U32   CurOff;
+-  CSM_U32   TotalXfer;
+-  CSM_BOOL  AnyIntBit;
++  CSM_U64       Ctba;
++  const CSM_U8  *PrdtPtr;
++  CSM_U16       Prdtl;
++  CSM_U16       CurEntry;
++  CSM_U32       CurOff;
++  CSM_U32       TotalXfer;
++  CSM_BOOL      AnyIntBit;
++  CSM_BOOL      DmaFault;
+ } AHCI_PRDT_CURSOR;
+ 
+ static void
+ AhciPrdtInit (
+   AHCI_PRDT_CURSOR  *Cur,
+   CSM_U64           Ctba,
++  const CSM_U8      *PrdtPtr,
+   CSM_U16           Prdtl
+   )
+ {
+   Cur->Ctba      = Ctba;
++  Cur->PrdtPtr   = PrdtPtr;
+   Cur->Prdtl     = Prdtl;
+   Cur->CurEntry  = 0;
+   Cur->CurOff    = 0;
+   Cur->TotalXfer = 0;
+   Cur->AnyIntBit = CSM_FALSE;
++  Cur->DmaFault  = CSM_FALSE;
+ }
+ 
++static CSM_BOOL
++AhciValidatePrdtChain (
++  CSM_MACHINE       *M,
++  AHCI_PRDT_CURSOR  *Cur,
++  CSM_U32           NeedBytes,
++  CSM_U64           *TotalCapOut
++  )
++{
++  CSM_U64  Accum = 0ULL;
++  CSM_U32  I;
++
++  if (TotalCapOut) {
++    *TotalCapOut = 0ULL;
++  }
++  if (Cur->Prdtl == 0u) {
++    return (NeedBytes == 0u) ? CSM_TRUE : CSM_FALSE;
++  }
++  if (!Cur->PrdtPtr) {
++    M->Ahci.DmaRejectCount++;
++    Cur->DmaFault = CSM_TRUE;
++    return CSM_FALSE;
++  }
++
++  for (I = 0u; I < (CSM_U32)Cur->Prdtl; I++) {
++    const CSM_U8  *Ent    = Cur->PrdtPtr + (CSM_SIZE)I * 16u;
++    CSM_U64       Dba     = (CSM_U64)CsmReadLe32 (Ent + 0) | ((CSM_U64)CsmReadLe32 (Ent + 4) << 32);
++    CSM_U32       Dw3     = CsmReadLe32 (Ent + 12);
++    CSM_U32       EntLen  = (Dw3 & 0x003FFFFFu) + 1u;
++
++    // AHCI 1.3 §4.2.3.3: DBA bit 0 must be 0 (word-aligned); full range must lie in guest RAM.
++    if ((Dba & 1ULL) != 0ULL || AhciGpaToRamPtr (M, Dba, (CSM_U64)EntLen) == NULL) {
++      M->Ahci.DmaRejectCount++;
++      Cur->DmaFault = CSM_TRUE;
++      return CSM_FALSE;
++    }
++    Accum += (CSM_U64)EntLen;
++    if (NeedBytes > 0u && Accum >= (CSM_U64)NeedBytes) {
++      break;
++    }
++  }
++
++  if (TotalCapOut) {
++    *TotalCapOut = Accum;
++  }
++  return CSM_TRUE;
++}
++
+ static CSM_U32
+ AhciPrdtCopyToGuest (
+   CSM_MACHINE       *M,
+@@ -1028,15 +1223,21 @@
+   CSM_U32  Done;
+ 
+   Done = 0;
++  if (!Cur->PrdtPtr && Cur->Prdtl > 0u) {
++    Cur->DmaFault = CSM_TRUE;
++    M->Ahci.DmaRejectCount++;
++    return 0u;
++  }
+   while (Done < Len && Cur->CurEntry < Cur->Prdtl) {
+-    CSM_U8   Ent[16];
+-    CSM_U64  Dba;
+-    CSM_U32  Dw3;
+-    CSM_U32  EntLen;
+-    CSM_U32  Avail;
+-    CSM_U32  Chunk;
++    const CSM_U8  *Ent;
++    CSM_U64       Dba;
++    CSM_U32       Dw3;
++    CSM_U32       EntLen;
++    CSM_U32       Avail;
++    CSM_U32       Chunk;
++    CSM_U8        *DstRam;
+ 
+-    CsmPhysRead (M, Cur->Ctba + 0x80ULL + (CSM_U64)Cur->CurEntry * 16ULL, 16, Ent);
++    Ent    = Cur->PrdtPtr + (CSM_SIZE)Cur->CurEntry * 16u;
+     Dba    = (CSM_U64)CsmReadLe32 (Ent + 0) | ((CSM_U64)CsmReadLe32 (Ent + 4) << 32);
+     Dw3    = CsmReadLe32 (Ent + 12);
+     EntLen = (Dw3 & 0x003FFFFFu) + 1u;
+@@ -1044,10 +1245,18 @@
+       Cur->AnyIntBit = CSM_TRUE;
+     }
+ 
+-    Avail = EntLen - Cur->CurOff;
+-    Chunk = CSM_MIN (Len - Done, Avail);
+-    CsmPhysWrite (M, Dba + Cur->CurOff, Chunk, Src + Done);
++    Avail  = EntLen - Cur->CurOff;
++    Chunk  = CSM_MIN (Len - Done, Avail);
++    DstRam = ((Dba & 1ULL) == 0ULL) ? AhciGpaToRamPtr (M, Dba + Cur->CurOff, (CSM_U64)Chunk) : NULL;
++    if (!DstRam) {
++      Cur->DmaFault = CSM_TRUE;
++      M->Ahci.DmaRejectCount++;
++      return 0u;
++    }
+ 
++    CsmCopyMem (DstRam, Src + Done, Chunk);
++    CsmSmcNotifyWrite (M, Dba + Cur->CurOff, Chunk);
++
+     Done           += Chunk;
+     Cur->CurOff    += Chunk;
+     Cur->TotalXfer += Chunk;
+@@ -1070,15 +1279,21 @@
+   CSM_U32  Done;
+ 
+   Done = 0;
++  if (!Cur->PrdtPtr && Cur->Prdtl > 0u) {
++    Cur->DmaFault = CSM_TRUE;
++    M->Ahci.DmaRejectCount++;
++    return 0u;
++  }
+   while (Done < Len && Cur->CurEntry < Cur->Prdtl) {
+-    CSM_U8   Ent[16];
+-    CSM_U64  Dba;
+-    CSM_U32  Dw3;
+-    CSM_U32  EntLen;
+-    CSM_U32  Avail;
+-    CSM_U32  Chunk;
++    const CSM_U8  *Ent;
++    CSM_U64       Dba;
++    CSM_U32       Dw3;
++    CSM_U32       EntLen;
++    CSM_U32       Avail;
++    CSM_U32       Chunk;
++    const CSM_U8  *SrcRam;
+ 
+-    CsmPhysRead (M, Cur->Ctba + 0x80ULL + (CSM_U64)Cur->CurEntry * 16ULL, 16, Ent);
++    Ent    = Cur->PrdtPtr + (CSM_SIZE)Cur->CurEntry * 16u;
+     Dba    = (CSM_U64)CsmReadLe32 (Ent + 0) | ((CSM_U64)CsmReadLe32 (Ent + 4) << 32);
+     Dw3    = CsmReadLe32 (Ent + 12);
+     EntLen = (Dw3 & 0x003FFFFFu) + 1u;
+@@ -1086,10 +1301,17 @@
+       Cur->AnyIntBit = CSM_TRUE;
+     }
+ 
+-    Avail = EntLen - Cur->CurOff;
+-    Chunk = CSM_MIN (Len - Done, Avail);
+-    CsmPhysRead (M, Dba + Cur->CurOff, Chunk, Dst + Done);
++    Avail  = EntLen - Cur->CurOff;
++    Chunk  = CSM_MIN (Len - Done, Avail);
++    SrcRam = ((Dba & 1ULL) == 0ULL) ? AhciGpaToRamPtr (M, Dba + Cur->CurOff, (CSM_U64)Chunk) : NULL;
++    if (!SrcRam) {
++      Cur->DmaFault = CSM_TRUE;
++      M->Ahci.DmaRejectCount++;
++      return 0u;
++    }
+ 
++    CsmCopyMem (Dst + Done, SrcRam, Chunk);
++
+     Done           += Chunk;
+     Cur->CurOff    += Chunk;
+     Cur->TotalXfer += Chunk;
+@@ -1123,15 +1345,56 @@
+ 
+   Rem = TotalBytes;
+   Off = ByteOffset;
++
++  // Direct zero-bounce fast path when a single contiguous PRDT covers the transfer.
++  if (Rem > 0u && Cur->PrdtPtr != NULL && Cur->CurEntry < Cur->Prdtl && Cur->CurOff == 0u) {
++    const CSM_U8  *Ent    = Cur->PrdtPtr + (CSM_SIZE)Cur->CurEntry * 16u;
++    CSM_U64       Dba     = (CSM_U64)CsmReadLe32 (Ent + 0) | ((CSM_U64)CsmReadLe32 (Ent + 4) << 32);
++    CSM_U32       Dw3     = CsmReadLe32 (Ent + 12);
++    CSM_U32       EntLen  = (Dw3 & 0x003FFFFFu) + 1u;
++    if (EntLen >= Rem && (Dba & 1ULL) == 0ULL) {
++      CSM_U8  *DstRam = AhciGpaToRamPtr (M, Dba, (CSM_U64)Rem);
++      if (DstRam != NULL) {
++        if (Dw3 & 0x80000000u) {
++          Cur->AnyIntBit = CSM_TRUE;
++        }
++        CSM_U32  Done = 0u;
++        while (Done < Rem) {
++          CSM_U32  Step = CSM_MIN (Rem - Done, TmpSize);
++          if (!StorageReadDiskPadded (M, DriveId, Off + Done, Step, DstRam + Done)) {
++            return 0u;
++          }
++          Done += Step;
++          M->Ahci.BurstCount++;
++        }
++        CsmSmcNotifyWrite (M, Dba, Rem);
++        Cur->TotalXfer       += Rem;
++        M->Ahci.DmaBytesRead += Rem;
++        if (Rem >= EntLen) {
++          Cur->CurEntry++;
++          Cur->CurOff = 0u;
++        } else {
++          Cur->CurOff = Rem;
++        }
++        return Cur->TotalXfer;
++      }
++    }
++  }
++
++  // Coalesced multi-PRDT burst path (up to 512 KiB per disk read).
+   while (Rem > 0 && Cur->CurEntry < Cur->Prdtl) {
+     CSM_U32  Chunk = CSM_MIN (Rem, TmpSize);
+-    if (!StorageReadDiskPadded (M, DriveId, Off, Chunk, Tmp)) return 0;
++    if (!StorageReadDiskPadded (M, DriveId, Off, Chunk, Tmp)) {
++      return 0;
++    }
++    M->Ahci.BurstCount++;
+     Copied = AhciPrdtCopyToGuest (M, Cur, Tmp, Chunk);
+-    Off += Copied;
+-    Rem -= Copied;
+-    if (Copied == 0) {
+-      break;
++    if (Copied == 0 || Cur->DmaFault) {
++      return 0;
+     }
++    M->Ahci.DmaBytesRead += Copied;
++    Off                  += Copied;
++    Rem                  -= Copied;
+   }
+   return Cur->TotalXfer;
+ }
+@@ -1160,13 +1423,25 @@
+   Off = ByteOffset;
+   while (Rem > 0 && Cur->CurEntry < Cur->Prdtl) {
+     CSM_U32  Chunk = CSM_MIN (Rem, TmpSize);
++    // Align multi-chunk write boundaries to 64 KiB NVMe COW lines so partial
++    // leading/trailing lines are never committed twice.
++    if (Rem > TmpSize && (Off & 65535ULL) != 0ULL) {
++      CSM_U32  Aligned = TmpSize - (CSM_U32)(Off & 65535ULL);
++      if (Aligned > 0u && Aligned < Chunk) {
++        Chunk = Aligned;
++      }
++    }
+     Copied = AhciPrdtCopyFromGuest (M, Cur, Tmp, Chunk);
+-    if (Copied == 0) {
+-      break;
++    if (Copied == 0 || Cur->DmaFault) {
++      return 0;
+     }
+-    if (!StorageWriteDisk (M, DriveId, Off, Copied, Tmp)) return 0;
+-    Off += Copied;
+-    Rem -= Copied;
++    if (!StorageWriteDisk (M, DriveId, Off, Copied, Tmp)) {
++      return 0;
++    }
++    M->Ahci.BurstCount++;
++    M->Ahci.DmaBytesWritten += Copied;
++    Off                     += Copied;
++    Rem                     -= Copied;
+   }
+   return Cur->TotalXfer;
+ }
+@@ -1175,16 +1450,19 @@
+ AhciExecSlot (
+   CSM_MACHINE  *M,
+   CSM_U32      PortIdx,
+-  CSM_U32      Slot
++  CSM_U32      Slot,
++  CSM_BOOL     DeferIrq
+   )
+ {
+   CSM_AHCI_PORT     *P;
+   CSM_U64           ClbBase;
+   CSM_U64           HdrAddr;
+-  CSM_U8            Hdr[32];
++  CSM_U8            *HdrPtr;
+   CSM_U32           Dw0;
+   CSM_U16           Prdtl;
+   CSM_U64           Ctba;
++  CSM_U8            *CtPtr;
++  const CSM_U8      *PrdtPtr;
+   CSM_U8            Cfis[64];
+   CSM_U8            Acmd[16];
+   AHCI_PRDT_CURSOR  Cur;
+@@ -1194,25 +1472,57 @@
+   CSM_U64           RespLba;
+   CSM_U16           RespSecCnt;
+   CSM_BOOL          IsPio;
++  CSM_BOOL          IsNcq;
+   CSM_BOOL          DevToHost;
+ 
+   P       = &M->Ahci.Ports[PortIdx];
+   ClbBase = ((CSM_U64)P->Clbu << 32) | (CSM_U64)(P->Clb & ~0x3FFu);
+   HdrAddr = ClbBase + (CSM_U64)Slot * 32ULL;
+-  CsmPhysRead (M, HdrAddr, 32, Hdr);
++  HdrPtr  = AhciGpaToRamPtr (M, HdrAddr, 32ULL);
++  if (!HdrPtr) {
++    M->Ahci.DmaRejectCount++;
++    P->Tfd = 0x00000451u;
++    P->Is |= (1u << 28) | (1u << 30);  // HBDS | TFES
++    P->Ci   &= ~(1u << Slot);
++    P->Sact &= ~(1u << Slot);
++    if (!DeferIrq) {
++      AhciUpdateIrq (M);
++    }
++    return;
++  }
+ 
+-  Dw0   = CsmReadLe32 (Hdr + 0);
++  Dw0   = CsmReadLe32 (HdrPtr + 0);
+   Prdtl = (CSM_U16)((Dw0 >> 16) & 0xFFFFu);
+-  Ctba  = (CSM_U64)CsmReadLe32 (Hdr + 8) | ((CSM_U64)CsmReadLe32 (Hdr + 12) << 32);
++  Ctba  = (CSM_U64)CsmReadLe32 (HdrPtr + 8) | ((CSM_U64)CsmReadLe32 (HdrPtr + 12) << 32);
+   Ctba &= ~0x7FULL;
+ 
+-  CsmPhysRead (M, Ctba, 64, Cfis);
+-  AhciPrdtInit (&Cur, Ctba, Prdtl);
++  CtPtr = AhciGpaToRamPtr (M, Ctba, 0x80ULL + (CSM_U64)Prdtl * 16ULL);
++  if (!CtPtr) {
++    M->Ahci.DmaRejectCount++;
++    CsmWriteLe32 (HdrPtr + 4, 0u);
++    CsmSmcNotifyWrite (M, HdrAddr + 4ULL, 4u);
++    P->Tfd = 0x00000451u;
++    P->Is |= (1u << 28) | (1u << 30);  // HBDS | TFES
++    AhciWriteD2hFis (M, P, 0x51, 0x04, 0ULL, 0u, 0x40, CSM_TRUE);
++    P->Is   |= 0x01u;
++    P->Ci   &= ~(1u << Slot);
++    P->Sact &= ~(1u << Slot);
++    if (!DeferIrq) {
++      AhciUpdateIrq (M);
++    }
++    return;
++  }
+ 
++  CsmCopyMem (Cfis, CtPtr, 64u);
++  PrdtPtr = (Prdtl > 0u) ? (CtPtr + 0x80u) : NULL;
++  AhciPrdtInit (&Cur, Ctba, PrdtPtr, Prdtl);
++
+   // Only Register H2D FIS (0x27)
+   if (Cfis[0] != 0x27) {
+-    CsmPhysWrite32 (M, HdrAddr + 4ULL, 0u);
+-    P->Ci &= ~(1u << Slot);
++    CsmWriteLe32 (HdrPtr + 4, 0u);
++    CsmSmcNotifyWrite (M, HdrAddr + 4ULL, 4u);
++    P->Ci   &= ~(1u << Slot);
++    P->Sact &= ~(1u << Slot);
+     return;
+   }
+ 
+@@ -1224,9 +1534,13 @@
+       AhciPostSignatureFis (M, P, CSM_TRUE);
+       P->Is |= 0x01u;
+     }
+-    CsmPhysWrite32 (M, HdrAddr + 4ULL, 0u);
+-    P->Ci &= ~(1u << Slot);
+-    AhciUpdateIrq (M);
++    CsmWriteLe32 (HdrPtr + 4, 0u);
++    CsmSmcNotifyWrite (M, HdrAddr + 4ULL, 4u);
++    P->Ci   &= ~(1u << Slot);
++    P->Sact &= ~(1u << Slot);
++    if (!DeferIrq) {
++      AhciUpdateIrq (M);
++    }
+     return;
+   }
+ 
+@@ -1236,6 +1550,7 @@
+   RespLba    = 0;
+   RespSecCnt = 0;
+   IsPio      = CSM_FALSE;
++  IsNcq      = CSM_FALSE;
+   DevToHost  = CSM_TRUE;
+ 
+   // ATAPI Packet Command (0xA0 or Command Header A bit)
+@@ -1247,16 +1562,30 @@
+       CSM_U8        MetaBuf[256];
+       ATAPI_RESULT  Res;
+ 
+-      CsmPhysRead (M, Ctba + 0x40ULL, 16, Acmd);
++      CsmCopyMem (Acmd, CtPtr + 0x40u, 16u);
+       AtapiHandlePacket (M, Acmd, &P->SenseKey, &P->Asc, &P->Ascq,
+                          MetaBuf, (CSM_U32)sizeof (MetaBuf), &Res);
+       if (Res.CheckCondition) {
+         Status = 0x51;
+         Error  = (CSM_U8)(P->SenseKey << 4);
+       } else if (Res.IsDiskRead) {
+-        AhciStreamDiskToPrdt (M, P->DriveId, Res.DiskByteOff, Res.DiskByteLen, &Cur);
++        CSM_U64  PrdtCap = 0ULL;
++        if (!AhciValidatePrdtChain (M, &Cur, Res.DiskByteLen, &PrdtCap)) {
++          Status = 0x51;
++          Error  = 0x04;
++        } else if (AhciStreamDiskToPrdt (M, P->DriveId, Res.DiskByteOff, Res.DiskByteLen, &Cur) == 0u &&
++                   Res.DiskByteLen > 0u) {
++          Status = 0x51;
++          Error  = 0x04;
++        }
+       } else if (Res.MetaLen > 0) {
+-        AhciPrdtCopyToGuest (M, &Cur, MetaBuf, Res.MetaLen);
++        CSM_U64  PrdtCap = 0ULL;
++        if (!AhciValidatePrdtChain (M, &Cur, Res.MetaLen, &PrdtCap)) {
++          Status = 0x51;
++          Error  = 0x04;
++        } else {
++          AhciPrdtCopyToGuest (M, &Cur, MetaBuf, Res.MetaLen);
++        }
+       }
+       RespSecCnt = 0x03;  // I/O=1, CoD=1 (Status phase)
+     }
+@@ -1280,10 +1609,14 @@
+ 
+       case 0x08:  // DEVICE RESET
+         AhciPostSignatureFis (M, P, CSM_TRUE);
+-        CsmPhysWrite32 (M, HdrAddr + 4ULL, 0u);
+-        P->Is |= 0x01u;
+-        P->Ci &= ~(1u << Slot);
+-        AhciUpdateIrq (M);
++        CsmWriteLe32 (HdrPtr + 4, 0u);
++        CsmSmcNotifyWrite (M, HdrAddr + 4ULL, 4u);
++        P->Is   |= 0x01u;
++        P->Ci   &= ~(1u << Slot);
++        P->Sact &= ~(1u << Slot);
++        if (!DeferIrq) {
++          AhciUpdateIrq (M);
++        }
+         return;
+ 
+       case 0xEC:  // IDENTIFY DEVICE
+@@ -1293,10 +1626,16 @@
+           Error   = 0x04;
+           RespLba = 0x00EB1401ULL;
+         } else {
+-          CSM_U8  IdBuf[512];
++          CSM_U8   IdBuf[512];
++          CSM_U64  PrdtCap = 0ULL;
+           BuildIdentifyHdd (M, NULL, IdBuf);
+-          AhciPrdtCopyToGuest (M, &Cur, IdBuf, 512);
+-          IsPio = CSM_TRUE;
++          if (!AhciValidatePrdtChain (M, &Cur, 512u, &PrdtCap) || PrdtCap < 512ULL) {
++            Status = 0x51;
++            Error  = 0x04;
++          } else {
++            AhciPrdtCopyToGuest (M, &Cur, IdBuf, 512u);
++            IsPio = CSM_TRUE;
++          }
+         }
+         break;
+ 
+@@ -1305,10 +1644,16 @@
+           Status = 0x51;
+           Error  = 0x04;
+         } else {
+-          CSM_U8  IdBuf[512];
++          CSM_U8   IdBuf[512];
++          CSM_U64  PrdtCap = 0ULL;
+           BuildIdentifyAtapi (IdBuf);
+-          AhciPrdtCopyToGuest (M, &Cur, IdBuf, 512);
+-          IsPio = CSM_TRUE;
++          if (!AhciValidatePrdtChain (M, &Cur, 512u, &PrdtCap) || PrdtCap < 512ULL) {
++            Status = 0x51;
++            Error  = 0x04;
++          } else {
++            AhciPrdtCopyToGuest (M, &Cur, IdBuf, 512u);
++            IsPio = CSM_TRUE;
++          }
+         }
+         break;
+ 
+@@ -1318,19 +1663,28 @@
+       case 0x24:  // READ SECTORS EXT (48-bit PIO)
+       case 0x29:  // READ MULTIPLE EXT (48-bit PIO)
+       case 0x25:  // READ DMA EXT (48-bit)
++      case 0x60:  // READ FPDMA QUEUED (NCQ)
+       {
+         CSM_BOOL  Is48;
+         CSM_U64   Lba;
+         CSM_U32   Count;
++        CSM_U32   TotalBytes;
++        CSM_U64   PrdtCap = 0ULL;
+ 
+         if (P->IsAtapi) {
+           Status = 0x51;
+           Error  = 0x04;
+           break;
+         }
+-        Is48 = (Cmd == 0x24 || Cmd == 0x29 || Cmd == 0x25);
++        IsNcq = (Cmd == 0x60);
++        Is48  = (Cmd == 0x24 || Cmd == 0x29 || Cmd == 0x25 || IsNcq);
+         IsPio = (Cmd == 0x20 || Cmd == 0xC4 || Cmd == 0x24 || Cmd == 0x29);
+-        if (Is48) {
++        if (IsNcq) {
++          CSM_U16  C16 = (CSM_U16)((CSM_U16)Cfis[3] | ((CSM_U16)Cfis[11] << 8));
++          Lba = (CSM_U64)Cfis[4] | ((CSM_U64)Cfis[5] << 8) | ((CSM_U64)Cfis[6] << 16) |
++                ((CSM_U64)Cfis[8] << 24) | ((CSM_U64)Cfis[9] << 32) | ((CSM_U64)Cfis[10] << 40);
++          Count = (C16 == 0) ? 65536u : (CSM_U32)C16;
++        } else if (Is48) {
+           CSM_U16  C16;
+           Lba = (CSM_U64)Cfis[4] | ((CSM_U64)Cfis[5] << 8) | ((CSM_U64)Cfis[6] << 16) |
+                 ((CSM_U64)Cfis[8] << 24) | ((CSM_U64)Cfis[9] << 32) | ((CSM_U64)Cfis[10] << 40);
+@@ -1341,10 +1695,21 @@
+                 ((CSM_U64)(Cfis[7] & 0x0Fu) << 24);
+           Count = (Cfis[12] == 0) ? 256u : (CSM_U32)Cfis[12];
+         }
+-        if (AhciStreamDiskToPrdt (M, P->DriveId, Lba * 512ULL, Count * 512u, &Cur) != Count * 512u) {
++        if (!AhciCheckLbaRange (M, P->DriveId, Lba, Count)) {
+           Status = 0x51;
+-          Error = 0x04;
++          Error  = 0x10;  // IDNF: out-of-bounds LBA
++          break;
+         }
++        TotalBytes = Count * 512u;
++        if (!AhciValidatePrdtChain (M, &Cur, TotalBytes, &PrdtCap) || PrdtCap < (CSM_U64)TotalBytes) {
++          Status = 0x51;
++          Error  = 0x04;  // ABRT / HBDS
++          break;
++        }
++        if (AhciStreamDiskToPrdt (M, P->DriveId, Lba * 512ULL, TotalBytes, &Cur) != TotalBytes) {
++          Status = 0x51;
++          Error  = 0x04;
++        }
+         break;
+       }
+ 
+@@ -1354,20 +1719,29 @@
+       case 0x34:  // WRITE SECTORS EXT (48-bit PIO)
+       case 0x39:  // WRITE MULTIPLE EXT (48-bit PIO)
+       case 0x35:  // WRITE DMA EXT (48-bit)
++      case 0x61:  // WRITE FPDMA QUEUED (NCQ)
+       {
+         CSM_BOOL  Is48;
+         CSM_U64   Lba;
+         CSM_U32   Count;
++        CSM_U32   TotalBytes;
++        CSM_U64   PrdtCap = 0ULL;
+ 
+         if (P->IsAtapi) {
+           Status = 0x51;
+           Error  = 0x04;
+           break;
+         }
+-        Is48      = (Cmd == 0x34 || Cmd == 0x39 || Cmd == 0x35);
++        IsNcq     = (Cmd == 0x61);
++        Is48      = (Cmd == 0x34 || Cmd == 0x39 || Cmd == 0x35 || IsNcq);
+         IsPio     = (Cmd == 0x30 || Cmd == 0xC5 || Cmd == 0x34 || Cmd == 0x39);
+         DevToHost = CSM_FALSE;
+-        if (Is48) {
++        if (IsNcq) {
++          CSM_U16  C16 = (CSM_U16)((CSM_U16)Cfis[3] | ((CSM_U16)Cfis[11] << 8));
++          Lba = (CSM_U64)Cfis[4] | ((CSM_U64)Cfis[5] << 8) | ((CSM_U64)Cfis[6] << 16) |
++                ((CSM_U64)Cfis[8] << 24) | ((CSM_U64)Cfis[9] << 32) | ((CSM_U64)Cfis[10] << 40);
++          Count = (C16 == 0) ? 65536u : (CSM_U32)C16;
++        } else if (Is48) {
+           CSM_U16  C16;
+           Lba = (CSM_U64)Cfis[4] | ((CSM_U64)Cfis[5] << 8) | ((CSM_U64)Cfis[6] << 16) |
+                 ((CSM_U64)Cfis[8] << 24) | ((CSM_U64)Cfis[9] << 32) | ((CSM_U64)Cfis[10] << 40);
+@@ -1378,10 +1752,21 @@
+                 ((CSM_U64)(Cfis[7] & 0x0Fu) << 24);
+           Count = (Cfis[12] == 0) ? 256u : (CSM_U32)Cfis[12];
+         }
+-        if (AhciStreamPrdtToDisk (M, P->DriveId, Lba * 512ULL, Count * 512u, &Cur) != Count * 512u) {
++        if (!AhciCheckLbaRange (M, P->DriveId, Lba, Count)) {
+           Status = 0x51;
+-          Error = 0x04;
++          Error  = 0x10;  // IDNF: out-of-bounds LBA
++          break;
+         }
++        TotalBytes = Count * 512u;
++        if (!AhciValidatePrdtChain (M, &Cur, TotalBytes, &PrdtCap) || PrdtCap < (CSM_U64)TotalBytes) {
++          Status = 0x51;
++          Error  = 0x04;  // ABRT / HBDS
++          break;
++        }
++        if (AhciStreamPrdtToDisk (M, P->DriveId, Lba * 512ULL, TotalBytes, &Cur) != TotalBytes) {
++          Status = 0x51;
++          Error  = 0x04;
++        }
+         break;
+       }
+ 
+@@ -1414,24 +1799,39 @@
+   }
+ 
+   // Update PRDBC in Command Header
+-  CsmPhysWrite32 (M, HdrAddr + 4ULL, Cur.TotalXfer);
++  CsmWriteLe32 (HdrPtr + 4, Cur.TotalXfer);
++  CsmSmcNotifyWrite (M, HdrAddr + 4ULL, 4u);
+ 
+-  // Post PIO Setup FIS if PIO data command
+-  if (IsPio && Error == 0) {
+-    CSM_U16  PioCnt = (Cur.TotalXfer > 0xFFFFu) ? 0xFFFFu : (CSM_U16)Cur.TotalXfer;
+-    AhciWritePioSetupFis (M, P, Status, Error, PioCnt, DevToHost);
+-    P->Is |= 0x02u;  // PSS
++  if (Cur.DmaFault) {
++    P->Is |= (1u << 28);  // HBDS
+   }
++  if ((Status & 0x01u) != 0u || Error != 0u) {
++    P->Is |= (1u << 30);  // TFES: Task File Error Status
++  }
+ 
+-  // Post D2H Register FIS
+-  AhciWriteD2hFis (M, P, Status, Error, RespLba, RespSecCnt, 0x40, CSM_TRUE);
+-  P->Is |= 0x01u;  // DHRS
++  if (IsNcq && Error == 0u) {
++    AhciWriteSdbFis (M, P, Status, Error, (1u << Slot), CSM_TRUE);
++    P->Is |= 0x08u;  // SDBS: Set Device Bits Interrupt
++  } else {
++    // Post PIO Setup FIS if PIO data command
++    if (IsPio && Error == 0) {
++      CSM_U16  PioCnt = (Cur.TotalXfer > 0xFFFFu) ? 0xFFFFu : (CSM_U16)Cur.TotalXfer;
++      AhciWritePioSetupFis (M, P, Status, Error, PioCnt, DevToHost);
++      P->Is |= 0x02u;  // PSS
++    }
++    // Post D2H Register FIS
++    AhciWriteD2hFis (M, P, Status, Error, RespLba, RespSecCnt, 0x40, CSM_TRUE);
++    P->Is |= 0x01u;  // DHRS
++  }
+   if (Cur.AnyIntBit) {
+     P->Is |= 0x20u;  // DPS
+   }
+ 
+-  P->Ci &= ~(1u << Slot);
+-  AhciUpdateIrq (M);
++  P->Ci   &= ~(1u << Slot);
++  P->Sact &= ~(1u << Slot);
++  if (!DeferIrq) {
++    AhciUpdateIrq (M);
++  }
+ }
+ 
+ static void
+@@ -1442,6 +1842,7 @@
+ {
+   CSM_AHCI_PORT  *P;
+   CSM_U32        Slot;
++  CSM_BOOL       AnyRan = CSM_FALSE;
+ 
+   P = &M->Ahci.Ports[PortIdx];
+   if (!P->Present || (P->Cmd & 0x01u) == 0) {
+@@ -1450,9 +1851,13 @@
+ 
+   for (Slot = 0; Slot < 32; Slot++) {
+     if (P->Ci & (1u << Slot)) {
+-      AhciExecSlot (M, PortIdx, Slot);
++      AhciExecSlot (M, PortIdx, Slot, CSM_TRUE);
++      AnyRan = CSM_TRUE;
+     }
+   }
++  if (AnyRan) {
++    AhciUpdateIrq (M);
++  }
+ }
+ 
+ CSM_U32
+@@ -1587,6 +1992,7 @@
+         P->Cmd |= (1u << 15);  // CR
+       } else {
+         P->Ci                = 0;
++        P->Sact              = 0;
+         P->PendingCi         = 0;
+         P->PendingDeadlineNs = 0;
+       }
+@@ -1601,8 +2007,10 @@
+       }
+       if (NewSt && P->Ci != 0) {
+         if (M->NumVcpus > 1u && M->Host.GetTicksNs != NULL) {
++          if (P->PendingCi == 0u) {
++            P->PendingDeadlineNs = M->Host.GetTicksNs (M->Host.Ctx) + 40000ULL;
++          }
+           P->PendingCi |= P->Ci;
+-          P->PendingDeadlineNs = M->Host.GetTicksNs (M->Host.Ctx) + 40000ULL;
+         } else {
+           AhciProcessPortCommands (M, PortIdx);
+         }
+@@ -1620,6 +2028,7 @@
+         P->Ssts              = 0;
+         P->Tfd               = 0x0000007Fu;
+         P->Ci                = 0;
++        P->Sact              = 0;
+         P->PendingCi         = 0;
+         P->PendingDeadlineNs = 0;
+       } else if (NewDet == 0u && (PrevDet == 1u || P->Present)) {
+@@ -1648,9 +2057,12 @@
+       P->Ci |= Val;
+       if (M->NumVcpus > 1u && M->Host.GetTicksNs != NULL) {
+         // Defer completion ~40 us on SMP so StorPort finishes AhciHwStartIo before
+-        // another vCPU takes the AHCI completion IRQ (prevents Win11 24H2 storport race).
++        // another vCPU takes the AHCI completion IRQ. Arm deadline only on first
++        // queued slot so sustained bursts never starve earlier submissions.
++        if (P->PendingCi == 0u) {
++          P->PendingDeadlineNs = M->Host.GetTicksNs (M->Host.Ctx) + 40000ULL;
++        }
+         P->PendingCi |= Val;
+-        P->PendingDeadlineNs = M->Host.GetTicksNs (M->Host.Ctx) + 40000ULL;
+       } else {
+         AhciProcessPortCommands (M, PortIdx);
+       }
+@@ -1715,6 +2127,11 @@
+   CSM_U32      ChanIdx
+   )
+ {
++  // In --ahci-only mode, hide Primary IDE Channel 0 HDD completely so Windows
++  // enumerates the writable disk exclusively via ICH9 AHCI Port 0.
++  if (M && M->Host.AhciOnly && ChanIdx == 0u) {
++    return CSM_FALSE;
++  }
+   return StorageGetDiskSize (M, IdeChannelDriveId (ChanIdx)) > 0;
+ }
+ 
+--- a/AuroraCsmUefiHost.c
++++ b/AuroraCsmUefiHost.c
+@@ -3506,6 +3506,10 @@
+   Ops.DisablePxe      = H->CsmPxeEnable ? 0u : 1u;
+   Ops.DisableAudio    = H->CsmAudioEnable ? 0u : 1u;
+   Ops.DisableUsb      = H->CsmUsbEnable ? 0u : 1u;
++#ifndef G7_AHCI_ONLY
++#define G7_AHCI_ONLY 1u
++#endif
++  Ops.AhciOnly        = G7_AHCI_ONLY;
+   if (H->CsmNicEnable && H->HostSnpReady) {
+     Ops.Net.Ctx        = H;
+     Ops.Net.NetTx      = UefiNetTx;

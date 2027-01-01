@@ -1,0 +1,653 @@
+--- a/AuroraCsmAudioUsb.h
++++ b/AuroraCsmAudioUsb.h
+@@ -29,7 +29,7 @@
+ #define CSM_PCI_DID_ICH6_HDA       0x2668u
+ #define CSM_GPA_HDA_MMIO_BASE      0xFEBA0000ULL  // 16 KiB MMIO BAR0 (0xFEBA0000..0xFEBA3FFF)
+ #define CSM_GPA_HDA_MMIO_SIZE      0x00004000ULL
+-#define CSM_IRQ_HDA                10u            // INTA# -> LNKC / GSI 10
++#define CSM_IRQ_HDA                11u            // INTB# -> LNKD / GSI 11 (off WDDM IRQ 10)
+ 
+ // Legacy Sound Blaster 16 + AdLib OPL2/3
+ #define CSM_PIO_SB16_BASE          0x0220u        // 0x220..0x22F
+--- a/AuroraCsmAudioUsb.c
++++ b/AuroraCsmAudioUsb.c
+@@ -57,7 +57,10 @@
+       Sts |= (1u << I);
+     }
+   }
+-  if ((S->RirbSts & 0x05u) != 0 || ((S->StateSts & S->WakeEn) != 0)) {
++  if ((((S->RirbSts & S->RirbCtl) & 0x05u) != 0) ||
++      (((S->CorbSts & S->CorbCtl) & 0x01u) != 0) ||
++      ((S->StateSts & S->WakeEn) != 0))
++  {
+     Sts |= HDA_INT_CIS;
+   }
+   if (Sts != 0) {
+@@ -151,7 +154,7 @@
+         // Node 1: Audio Function Group
+         switch (Param) {
+           case 0x04u: Resp = 0x00020002u; break;  // Subnodes: start=2, count=2 (DAC + Pin)
+-          case 0x05u: Resp = 0x00000001u; break;  // Function Group Type = Audio (0x01)
++          case 0x05u: Resp = 0x00000101u; break;  // Function Group Type = Audio (0x01) | UnsolCapable
+           case 0x08u: Resp = 0x00010001u; break;  // AFG Caps (Output Delay 1)
+           case 0x0Au: Resp = 0x000E07E0u; break;  // Supported PCM sizes (16/20/24) & rates (44.1/48/96/192)
+           case 0x0Bu: Resp = 0x00000001u; break;  // Supported Stream Formats: PCM
+@@ -164,7 +167,7 @@
+       } else if (Nid == 2u) {
+         // Node 2: Audio Output DAC
+         switch (Param) {
+-          case 0x09u: Resp = 0x00000405u; break;  // Audio Widget Caps: AudioOut, FormatOvr, OutAmp, Stereo
++          case 0x09u: Resp = 0x0000041Du; break;  // Audio Widget Caps: AudioOut, PwrCntrl, FormatOvr, AmpOvr, OutAmp, Stereo
+           case 0x0Au: Resp = 0x000E07E0u; break;  // Supported PCM
+           case 0x0Bu: Resp = 0x00000001u; break;  // PCM Stream
+           case 0x0Fu: Resp = 0x00000009u; break;  // D0 | D3
+@@ -174,7 +177,7 @@
+       } else if (Nid == 3u) {
+         // Node 3: Line-Out Pin Complex
+         switch (Param) {
+-          case 0x09u: Resp = 0x00400181u; break;  // Pin Complex, ConnList, UnsolCapable, Stereo
++          case 0x09u: Resp = 0x00400581u; break;  // Pin Complex, PwrCntrl, ConnList, UnsolCapable, Stereo
+           case 0x0Cu: Resp = 0x00000014u; break;  // Pin Caps: Output (bit4) | Presence Detect (bit2)
+           case 0x0Eu: Resp = 0x00000001u; break;  // Connection List Length = 1
+           case 0x0Fu: Resp = 0x00000009u; break;  // D0 | D3
+@@ -275,14 +278,19 @@
+       }
+       break;
+     case 0xBu:    // GET_AMP_GAIN_MUTE
+-      if (Nid == 2u) {
++      if (Nid == 2u && (Param & (1u << 15)) != 0) {
+         CSM_U32  Ch = (Param & (1u << 13)) ? 0u : 1u;  // Bit13: Left(1) / Right(0)
+         Resp = S->CodecDacAmpGain[Ch];
+       }
+       break;
+     case 0x3u:    // SET_AMP_GAIN_MUTE
+       if (Nid == 2u && (Param & (1u << 15)) != 0) {
+-        CSM_U8  Val = (CSM_U8)(Param & 0xFFu);
++        CSM_U8  Gain = (CSM_U8)(Param & 0x7Fu);
++        CSM_U8  Val;
++        if (Gain > 0x40u) {
++          Gain = 0x40u;
++        }
++        Val = (CSM_U8)((Param & 0x80u) | Gain);
+         if (Param & (1u << 13)) { S->CodecDacAmpGain[0] = Val; }
+         if (Param & (1u << 12)) { S->CodecDacAmpGain[1] = Val; }
+       }
+@@ -321,7 +329,9 @@
+   CSM_U64  RirbBase;
+   CSM_U32  Steps = 0;
+ 
+-  if ((S->CorbCtl & 0x02u) == 0 || !Bus || !Bus->DmaRead) {
++  if ((S->Gctl & HDA_GCTL_CRST) == 0 || (S->CorbCtl & 0x02u) == 0 ||
++      (S->CorbRp & 0x8000u) != 0 || !Bus || !Bus->DmaRead)
++  {
+     return;
+   }
+ 
+@@ -364,6 +374,14 @@
+     Steps++;
+   }
+ 
++  // HDA 1.0a Sec 4.4.2.2: response interrupt timeout once pending CORB batch drains
++  if (S->RirbRespSinceIrq > 0u && (S->RirbCtl & 0x01u) != 0 &&
++      (S->CorbRp & 0xFFu) == (S->CorbWp & 0xFFu))
++  {
++    S->RirbSts         |= 0x01u;  // RINTFL
++    S->RirbRespSinceIrq = 0;
++  }
++
+   HdaUpdateIrq (S, Bus);
+ }
+ 
+@@ -373,17 +391,20 @@
+   const CSM_AU_BUS_OPS  *Bus
+   )
+ {
+-  CSM_U8  SavedIrq;
++  CSM_U8    SavedIrq;
++  CSM_BOOL  SavedIrqAsserted;
+ 
+   if (!S) {
+     return;
+   }
+-  SavedIrq = S->Irq;
++  SavedIrq         = S->Irq;
++  SavedIrqAsserted = S->IrqAsserted;
+   CsmZeroMem (S, sizeof (*S));
+-  S->Irq      = SavedIrq;
+-  S->CorbSize = 0x42u;  // 256 entries supported & selected
+-  S->RirbSize = 0x42u;
+-  S->RintCnt  = 0x0001u;
++  S->Irq         = SavedIrq;
++  S->IrqAsserted = SavedIrqAsserted;
++  S->CorbSize    = 0x72u;  // 2/16/256 entries supported, 256 selected
++  S->RirbSize    = 0x72u;
++  S->RintCnt     = 0x0001u;
+   HdaCodecReset (S);
+   HdaUpdateIrq (S, Bus);
+ }
+@@ -471,6 +492,8 @@
+       return (CSM_U8)((S->WalClk >> ((Off - 0x30u) * 8u)) & 0xFFu);
+     case 0x34u: case 0x35u: case 0x36u: case 0x37u:
+       return (CSM_U8)((S->Ssync >> ((Off - 0x34u) * 8u)) & 0xFFu);
++    case 0x38u: case 0x39u: case 0x3Au: case 0x3Bu:
++      return (CSM_U8)((S->Ssync >> ((Off - 0x38u) * 8u)) & 0xFFu);
+     case 0x40u: case 0x41u: case 0x42u: case 0x43u:
+       return (CSM_U8)((S->CorbLBase >> ((Off - 0x40u) * 8u)) & 0xFFu);
+     case 0x44u: case 0x45u: case 0x46u: case 0x47u:
+@@ -550,6 +573,9 @@
+       case 0x00u:
+       {
+         CSM_BOOL  WasRun = (St->Ctl & HDA_SD_CTL_RUN) != 0;
++        if ((S->Gctl & HDA_GCTL_CRST) == 0) {
++          return;
++        }
+         St->Ctl = (St->Ctl & 0xFFFF00u) | Val;
+         if (Val & HDA_SD_CTL_SRST) {
+           St->Lpib   = 0;
+@@ -558,9 +584,15 @@
+           St->BdlOff = 0;
+           St->FracNs = 0;
+           St->Ctl   &= ~HDA_SD_CTL_RUN;
+-        } else if (!WasRun && (Val & HDA_SD_CTL_RUN) != 0) {
++          if ((S->DplBase & 1u) != 0 && Bus && Bus->DmaWrite) {
++            CSM_U64  PosBase = ((CSM_U64)S->DpuBase << 32) | (CSM_U64)(S->DplBase & ~0x7Fu);
++            CSM_U8   ZeroPos[8] = { 0 };
++            Bus->DmaWrite (Bus->Ctx, PosBase + (CSM_U64)Idx * 8ULL, 8u, ZeroPos);
++          }
++        } else if (!WasRun && (Val & HDA_SD_CTL_RUN) != 0 && St->Lpib == 0u) {
+           St->BdlIdx = 0;
+           St->BdlOff = 0;
++          St->FracNs = 0;
+         }
+         *UpdIrq = CSM_TRUE;
+         return;
+@@ -608,7 +640,7 @@
+       }
+       S->Gctl = (S->Gctl & ~0xFFu) | (Val & ~HDA_GCTL_FCNTRL);
+       if (WasReset && (Val & HDA_GCTL_CRST) != 0) {
+-        S->StateSts = 0x0001u;  // Codec 0 detected on SDI0
++        S->StateSts |= 0x0001u;  // Codec 0 detected on SDI0
+       }
+       if (Val & HDA_GCTL_FCNTRL) {
+         S->Gsts |= 0x0002u;  // FSTS
+@@ -616,7 +648,11 @@
+       *UpdIrq = CSM_TRUE;
+       break;
+     }
+-    case 0x09u: S->Gctl = (S->Gctl & ~0xFF00u) | ((CSM_U32)Val << 8); break;
++    case 0x09u:
++      if ((S->Gctl & HDA_GCTL_CRST) != 0) {
++        S->Gctl = (S->Gctl & ~0xFF00u) | ((CSM_U32)Val << 8);
++      }
++      break;
+     case 0x0Cu: S->WakeEn = (CSM_U16)((S->WakeEn & 0xFF00u) | Val); *UpdIrq = CSM_TRUE; break;
+     case 0x0Du: S->WakeEn = (CSM_U16)((S->WakeEn & 0x00FFu) | ((CSM_U16)Val << 8)); *UpdIrq = CSM_TRUE; break;
+     case 0x0Eu: S->StateSts &= (CSM_U16)(~Val); *UpdIrq = CSM_TRUE; break;
+@@ -636,6 +672,12 @@
+       S->Ssync = (S->Ssync & ~(0xFFu << Sh)) | ((CSM_U32)Val << Sh);
+       break;
+     }
++    case 0x38u: case 0x39u: case 0x3Au: case 0x3Bu:
++    {
++      CSM_U32  Sh = (Off - 0x38u) * 8u;
++      S->Ssync = (S->Ssync & ~(0xFFu << Sh)) | ((CSM_U32)Val << Sh);
++      break;
++    }
+     case 0x40u: case 0x41u: case 0x42u: case 0x43u:
+     {
+       CSM_U32  Sh = (Off - 0x40u) * 8u;
+@@ -665,8 +707,14 @@
+         *RunCorb = CSM_TRUE;
+       }
+       break;
+-    case 0x4Du: S->CorbSts &= (CSM_U8)(~Val); break;
+-    case 0x4Eu: S->CorbSize = (CSM_U8)(0x40u | (Val & 0x03u)); break;
++    case 0x4Du: S->CorbSts &= (CSM_U8)(~Val); *UpdIrq = CSM_TRUE; break;
++    case 0x4Eu:
++    {
++      CSM_U8  Sel = (CSM_U8)(Val & 0x03u);
++      if (Sel == 3u) { Sel = 2u; }
++      S->CorbSize = (CSM_U8)(0x70u | Sel);
++      break;
++    }
+ 
+     case 0x50u: case 0x51u: case 0x52u: case 0x53u:
+     {
+@@ -682,13 +730,20 @@
+     }
+     case 0x59u:
+       if (Val & 0x80u) {
+-        S->RirbWp = 0;  // RIRBWPRST resets RIRBWP to 0
++        S->RirbWp           = 0;  // RIRBWPRST resets RIRBWP to 0
++        S->RirbRespSinceIrq = 0;
+       }
+       break;
+     case 0x5Au: S->RintCnt = Val; break;
+     case 0x5Cu: S->RirbCtl = Val & 0x07u; *UpdIrq = CSM_TRUE; break;
+     case 0x5Du: S->RirbSts &= (CSM_U8)(~(Val & 0x05u)); *UpdIrq = CSM_TRUE; break;
+-    case 0x5Eu: S->RirbSize = (CSM_U8)(0x40u | (Val & 0x03u)); break;
++    case 0x5Eu:
++    {
++      CSM_U8  Sel = (CSM_U8)(Val & 0x03u);
++      if (Sel == 3u) { Sel = 2u; }
++      S->RirbSize = (CSM_U8)(0x70u | Sel);
++      break;
++    }
+ 
+     case 0x60u: case 0x61u: case 0x62u: case 0x63u:
+     {
+@@ -756,6 +811,44 @@
+   }
+ }
+ 
++// Freestanding Q16 linear attenuation factors for ALC269 DAC gain steps 0..63 (-64..-1 dB).
++// Step 64 (0x40) is handled as bit-exact unity (0 dB).
++static const CSM_U16  sHdaDbScaleQ16[64] = {
++     41u,    46u,    52u,    58u,    66u,    74u,    83u,    93u,
++    104u,   117u,   131u,   147u,   165u,   185u,   207u,   233u,
++    261u,   293u,   328u,   369u,   414u,   464u,   521u,   584u,
++    655u,   735u,   825u,   926u,  1039u,  1165u,  1308u,  1467u,
++   1646u,  1847u,  2072u,  2325u,  2609u,  2927u,  3285u,  3685u,
++   4135u,  4640u,  5206u,  5841u,  6554u,  7353u,  8250u,  9257u,
++  10387u, 11654u, 13076u, 14672u, 16462u, 18471u, 20724u, 23253u,
++  26090u, 29274u, 32846u, 36854u, 41350u, 46396u, 52057u, 58409u,
++};
++
++static inline CSM_S16
++HdaApplyDacAmp (
++  const CSM_HDA_STATE  *S,
++  CSM_BOOL             DacAudible,
++  CSM_U32              ChanIdx,
++  CSM_S16              Raw
++  )
++{
++  CSM_U8  Amp;
++  CSM_U8  Gain;
++
++  if (!DacAudible) {
++    return 0;
++  }
++  Amp = S->CodecDacAmpGain[ChanIdx & 1u];
++  if ((Amp & 0x80u) != 0u) {
++    return 0;
++  }
++  Gain = (CSM_U8)(Amp & 0x7Fu);
++  if (Gain >= 0x40u) {
++    return Raw;
++  }
++  return (CSM_S16)(((CSM_S32)Raw * (CSM_S32)sHdaDbScaleQ16[Gain]) >> 16);
++}
++
+ void
+ CsmHdaTick (
+   CSM_HDA_STATE             *S,
+@@ -771,12 +864,14 @@
+     return;
+   }
+ 
+-  // Advance 24 MHz Wall Clock (24 ticks per microsecond)
++  // Advance 24 MHz Wall Clock with exact zero-drift fractional remainder (mod 1000)
+   {
+-    CSM_U64  TotalNs = S->WalClkFracNs + DeltaNs;
+-    CSM_U64  Ticks   = (TotalNs * 24ULL) / 1000ULL;
+-    S->WalClk       += (CSM_U32)Ticks;
+-    S->WalClkFracNs  = TotalNs - (Ticks * 1000ULL) / 24ULL;
++    CSM_U64  WholeSec = DeltaNs / 1000000000ULL;
++    CSM_U64  RemNs    = DeltaNs % 1000000000ULL;
++    CSM_U64  Scaled   = S->WalClkFracNs + RemNs * 24ULL;
++    CSM_U64  Ticks    = WholeSec * 24000000ULL + (Scaled / 1000ULL);
++    S->WalClk        += (CSM_U32)Ticks;
++    S->WalClkFracNs   = Scaled % 1000ULL;
+   }
+ 
+   // Advance running Output Streams (Streams 4..7)
+@@ -787,18 +882,30 @@
+     CSM_U32         Div;
+     CSM_U32         RateHz;
+     CSM_U32         Chans;
++    CSM_U32         BitsCode;
+     CSM_U32         Bps;
+     CSM_U32         FrameBytes;
+-    CSM_U64         TotalNs;
++    CSM_U32         MaxStep;
++    CSM_U64         WholeSec;
++    CSM_U64         RemNs;
++    CSM_U64         Scaled;
+     CSM_U64         FramesToRead;
+     CSM_U32         BytesLeft;
+     CSM_U64         BdlBase;
+     CSM_U32         BdlCount;
+     CSM_U32         Guard = 0;
++    CSM_U32         ZeroStreak = 0;
++    CSM_U32         DacStrm;
++    CSM_U32         StStrm;
++    CSM_BOOL        DacRouted;
++    CSM_BOOL        DacAudible;
+ 
+     if ((St->Ctl & HDA_SD_CTL_RUN) == 0 || St->Cbl == 0 || !Bus || !Bus->DmaRead) {
+       continue;
+     }
++    if ((S->Ssync & (1u << I)) != 0u) {
++      continue;
++    }
+ 
+     BaseRate   = (St->Fmt & (1u << 14)) ? 44100u : 48000u;
+     Mult       = ((St->Fmt >> 11) & 0x07u) + 1u;
+@@ -811,64 +918,130 @@
+     if (Chans > 8u) {
+       Chans = 2u;
+     }
+-    switch ((St->Fmt >> 4) & 0x07u) {
++    BitsCode   = (St->Fmt >> 4) & 0x07u;
++    switch (BitsCode) {
+       case 0u: Bps = 1u; break;
+       case 1u: Bps = 2u; break;
+       default: Bps = 4u; break;
+     }
+     FrameBytes = Chans * Bps;
++    BdlBase    = ((CSM_U64)St->Bdpu << 32) | (CSM_U64)(St->Bdpl & ~0x7Fu);
++    if (BdlBase == 0ULL || FrameBytes == 0u || FrameBytes > 1024u) {
++      St->Sts |= HDA_SD_STS_DESE;
++      St->Ctl &= ~HDA_SD_CTL_RUN;
++      IrqDirty = CSM_TRUE;
++      continue;
++    }
++    MaxStep = (1024u / FrameBytes) * FrameBytes;
+ 
+-    TotalNs      = St->FracNs + DeltaNs;
+-    FramesToRead = (TotalNs * (CSM_U64)RateHz) / 1000000000ULL;
++    WholeSec     = DeltaNs / 1000000000ULL;
++    RemNs        = DeltaNs % 1000000000ULL;
++    Scaled       = St->FracNs + RemNs * (CSM_U64)RateHz;
++    FramesToRead = WholeSec * (CSM_U64)RateHz + (Scaled / 1000000000ULL);
++    St->FracNs   = Scaled % 1000000000ULL;
+     if (FramesToRead == 0) {
+-      St->FracNs = TotalNs;
+       continue;
+     }
+-    St->FracNs = TotalNs - (FramesToRead * 1000000000ULL) / (CSM_U64)RateHz;
+     if (FramesToRead > 4096ULL) {
+       FramesToRead = 4096ULL;
+     }
+     BytesLeft = (CSM_U32)(FramesToRead * FrameBytes);
+-    BdlBase   = ((CSM_U64)St->Bdpu << 32) | (CSM_U64)(St->Bdpl & ~0x7Fu);
+     BdlCount  = (CSM_U32)(St->Lvi & 0xFFu) + 1u;
+ 
+-    while (BytesLeft > 0 && Guard < 64u) {
++    DacStrm    = (S->CodecDacStreamChan >> 4) & 0x0Fu;
++    StStrm     = (St->Ctl >> 20) & 0x0Fu;
++    DacRouted  = (DacStrm == 0u || StStrm == 0u || DacStrm == StStrm);
++    DacAudible = DacRouted &&
++                 ((S->CodecPowerState[1] & 0x0Fu) == 0u) &&
++                 ((S->CodecPowerState[2] & 0x0Fu) == 0u) &&
++                 ((S->CodecPowerState[3] & 0x0Fu) == 0u) &&
++                 ((S->CodecPinCtrl & 0x40u) != 0u);
++
++    while (BytesLeft > 0 && Guard < 256u) {
+       CSM_U8   Ent[16];
+       CSM_U64  BufAddr;
+       CSM_U32  BufLen;
+       CSM_U32  Ioc;
++      CSM_U32  RemEnt;
+       CSM_U32  Step;
+ 
+       if (!Bus->DmaRead (Bus->Ctx, BdlBase + (CSM_U64)(St->BdlIdx % BdlCount) * 16ULL, 16u, Ent)) {
++        St->Sts |= HDA_SD_STS_DESE;
++        St->Ctl &= ~HDA_SD_CTL_RUN;
++        IrqDirty = CSM_TRUE;
+         break;
+       }
+       BufAddr = CsmReadLe64 (Ent + 0);
+       BufLen  = CsmReadLe32 (Ent + 8);
+       Ioc     = CsmReadLe32 (Ent + 12);
+       if (BufLen == 0) {
++        ZeroStreak++;
++        if (ZeroStreak >= BdlCount) {
++          St->Sts |= HDA_SD_STS_DESE;
++          St->Ctl &= ~HDA_SD_CTL_RUN;
++          IrqDirty = CSM_TRUE;
++          break;
++        }
++        St->BdlIdx = (St->BdlIdx + 1u) % BdlCount;
++        St->BdlOff = 0;
++        Guard++;
++        continue;
++      }
++      if (BufAddr == 0ULL) {
++        St->Sts |= HDA_SD_STS_DESE;
++        St->Ctl &= ~HDA_SD_CTL_RUN;
++        IrqDirty = CSM_TRUE;
++        break;
++      }
++      ZeroStreak = 0u;
++      if (St->BdlOff >= BufLen) {
+         St->BdlIdx = (St->BdlIdx + 1u) % BdlCount;
+         St->BdlOff = 0;
+         Guard++;
+         continue;
+       }
+ 
+-      Step = CSM_MIN (BytesLeft, BufLen - St->BdlOff);
+-      if (Step > 1024u) {
+-        Step = 1024u;
++      RemEnt = BufLen - St->BdlOff;
++      Step   = CSM_MIN (BytesLeft, RemEnt);
++      if (Step > MaxStep) {
++        Step = MaxStep;
+       }
++      if (Step < RemEnt && Step >= FrameBytes) {
++        Step = (Step / FrameBytes) * FrameBytes;
++      }
+       {
+         CSM_U8  PcmBytes[1024];
+-        if (Bus->DmaRead (Bus->Ctx, BufAddr + (CSM_U64)St->BdlOff, Step, PcmBytes)) {
++        if (!Bus->DmaRead (Bus->Ctx, BufAddr + (CSM_U64)St->BdlOff, Step, PcmBytes)) {
++          St->Sts |= HDA_SD_STS_DESE;
++          St->Ctl &= ~HDA_SD_CTL_RUN;
++          IrqDirty = CSM_TRUE;
++          break;
++        }
++        {
+           CSM_U32  ChunkFrames = Step / FrameBytes;
+           S->TotalPcmFramesOut += ChunkFrames;
+-          if (Audio && Audio->AudioOutPcm && ChunkFrames > 0 && Bps == 2u) {
+-            CSM_S16  Samples[512];
+-            CSM_U32  TotalSamp = CSM_MIN (ChunkFrames * Chans, 512u);
+-            CSM_U32  K;
+-            for (K = 0; K < TotalSamp; K++) {
+-              Samples[K] = (CSM_S16)CsmReadLe16 (PcmBytes + K * 2u);
++          if (Audio && Audio->AudioOutPcm && DacRouted && ChunkFrames > 0) {
++            CSM_S16  Samples[1024];
++            CSM_U32  MaxFrames = 1024u / Chans;
++            CSM_U32  OutFrames = CSM_MIN (ChunkFrames, MaxFrames);
++            CSM_U32  F;
++            CSM_U32  C;
++            for (F = 0; F < OutFrames; F++) {
++              for (C = 0; C < Chans; C++) {
++                CSM_U32  ByteOff = F * FrameBytes + C * Bps;
++                CSM_S16  Raw;
++                if (Bps == 1u) {
++                  Raw = (CSM_S16)((CSM_S16)(CSM_S8)PcmBytes[ByteOff] << 8);
++                } else if (Bps == 2u) {
++                  Raw = (CSM_S16)CsmReadLe16 (PcmBytes + ByteOff);
++                } else {
++                  // HDA 1.0a Sec 4.5.1: 20/24/32-bit samples are MSB-aligned in 32-bit containers
++                  Raw = (CSM_S16)((CSM_S32)CsmReadLe32 (PcmBytes + ByteOff) >> 16);
++                }
++                Samples[F * Chans + C] = HdaApplyDacAmp (S, DacAudible, C, Raw);
++              }
+             }
+-            Audio->AudioOutPcm (Audio->Ctx, Samples, TotalSamp / Chans, RateHz, Chans);
++            Audio->AudioOutPcm (Audio->Ctx, Samples, OutFrames, RateHz, Chans);
+           }
+         }
+       }
+@@ -894,9 +1067,9 @@
+     // Update DMA Position Buffer if enabled (DPLBASE bit 0 == 1)
+     if ((S->DplBase & 1u) != 0 && Bus->DmaWrite) {
+       CSM_U64  PosBase = ((CSM_U64)S->DpuBase << 32) | (CSM_U64)(S->DplBase & ~0x7Fu);
+-      CSM_U8   LpibBytes[4];
++      CSM_U8   LpibBytes[8] = { 0 };
+       CsmWriteLe32 (LpibBytes, St->Lpib);
+-      Bus->DmaWrite (Bus->Ctx, PosBase + (CSM_U64)I * 8ULL, 4u, LpibBytes);
++      Bus->DmaWrite (Bus->Ctx, PosBase + (CSM_U64)I * 8ULL, 8u, LpibBytes);
+     }
+   }
+ 
+--- a/AuroraCsmDevices.c
++++ b/AuroraCsmDevices.c
+@@ -1286,8 +1286,48 @@
+ 
+ static void PeripheralSetIrqSrc1 (void *Ctx, CSM_U8 Irq, CSM_BOOL Level) { CsmIrqSetSource ((CSM_MACHINE *)Ctx, Irq, 1u, Level); }
+ static void PeripheralSetIrqSrc2 (void *Ctx, CSM_U8 Irq, CSM_BOOL Level) { CsmIrqSetSource ((CSM_MACHINE *)Ctx, Irq, 2u, Level); }
++static CSM_PCI_DEV *PciFindDev (CSM_MACHINE *M, CSM_U8 DevFn);
++
++static void
++HdaSyncPciIrq (
++  CSM_MACHINE  *M
++  )
++{
++  CSM_PCI_DEV  *D;
++  CSM_BOOL     RawActive;
++  CSM_BOOL     LineActive;
++
++  if (!M || M->Host.DisableAudio) {
++    return;
++  }
++
++  D         = PciFindDev (M, (CSM_PCI_DEV_HDA << 3) | CSM_PCI_FN_HDA);
++  RawActive = M->Hda.IrqAsserted;
++  if (D) {
++    if (RawActive) {
++      D->Cfg[0x06] |= 0x08u;
++    } else {
++      D->Cfg[0x06] &= (CSM_U8)~0x08u;
++    }
++  }
++  LineActive = RawActive && D != NULL && ((D->Cfg[0x05] & 0x04u) == 0u);
++  CsmIrqSetSource (M, M->Hda.Irq, 4u, LineActive);
++}
++
+ static void PeripheralSetIrqSrc3 (void *Ctx, CSM_U8 Irq, CSM_BOOL Level) { CsmIrqSetSource ((CSM_MACHINE *)Ctx, Irq, 3u, Level); }
+-static void PeripheralSetIrqSrc4 (void *Ctx, CSM_U8 Irq, CSM_BOOL Level) { CsmIrqSetSource ((CSM_MACHINE *)Ctx, Irq, 4u, Level); }
++static void PeripheralSetIrqSrc4 (void *Ctx, CSM_U8 Irq, CSM_BOOL Level) {
++  CSM_MACHINE  *M = (CSM_MACHINE *)Ctx;
++  if (!M) {
++    return;
++  }
++  if (!M->Host.DisableAudio) {
++    M->Hda.Irq         = Irq;
++    M->Hda.IrqAsserted = Level;
++    HdaSyncPciIrq (M);
++  } else {
++    CsmIrqSetSource (M, Irq, 4u, Level);
++  }
++}
+ static void PeripheralSetIrqSrc5 (void *Ctx, CSM_U8 Irq, CSM_BOOL Level) { CsmIrqSetSource ((CSM_MACHINE *)Ctx, Irq, 5u, Level); }
+ 
+ void
+@@ -2531,11 +2571,27 @@
+       continue;
+     }
+     if (Off == 0x06u || Off == 0x07u) {
+-      // PCI Status upper bits are W1C
++      // PCI Status upper bits are W1C; protect RO bit 3 (Interrupt Status) on HDA
+       D->Cfg[Off] &= (CSM_U8)(~Byte);
++      if (Off == 0x06u && !M->Host.DisableAudio &&
++          DevFn == ((CSM_PCI_DEV_HDA << 3) | CSM_PCI_FN_HDA))
++      {
++        HdaSyncPciIrq (M);
++      }
+       continue;
+     }
+     D->Cfg[Off] = Byte;
++    if (!M->Host.DisableAudio &&
++        DevFn == ((CSM_PCI_DEV_HDA << 3) | CSM_PCI_FN_HDA))
++    {
++      if (Off == 0x3Cu && Byte >= 1u && Byte <= 15u && Byte != M->Hda.Irq) {
++        CsmIrqSetSource (M, M->Hda.Irq, 4u, CSM_FALSE);
++        M->Hda.Irq = Byte;
++        HdaSyncPciIrq (M);
++      } else if (Off == 0x05u) {
++        HdaSyncPciIrq (M);
++      }
++    }
+ #ifdef AURORA_CSM_ENABLE_PCNET
+     if (Off == 0x3Cu && CsmPcnetIsActive (M) &&
+         DevFn == ((CSM_PCI_DEV_PCNET << 3) | CSM_PCI_FN_PCNET) &&
+@@ -4889,7 +4945,7 @@
+     CsmE1000Init (&M->E1000, &M->Host.Net, CSM_IRQ_E1000);
+   }
+ 
+-  // 00:04.0 Intel ICH6 High Definition Audio (BAR0=0xFEBA0000 16K, IRQ 10) + Legacy SB16/OPL2
++  // 00:04.0 Intel ICH6 High Definition Audio (BAR0=0xFEBA0000 16K, INTB# -> GSI 11) + Legacy SB16/OPL2
+   if (!M->Host.DisableAudio) {
+     D = PciAddDev (M, CSM_PCI_DEV_HDA, CSM_PCI_FN_HDA,
+                    CSM_PCI_VEN_INTEL_AU, CSM_PCI_DID_ICH6_HDA,
+@@ -4899,8 +4955,9 @@
+       CsmWriteLe32 (D->Cfg + 0x10, (CSM_U32)CSM_GPA_HDA_MMIO_BASE);
+       CsmWriteLe16 (D->Cfg + 0x2C, 0x1AF4u);
+       CsmWriteLe16 (D->Cfg + 0x2E, 0x1100u);
+-      D->Cfg[0x3C] = CSM_IRQ_HDA;             // Interrupt Line = IRQ 10
+-      D->Cfg[0x3D] = 1u;                      // Interrupt Pin = INTA#
++      D->Cfg[0x3C] = CSM_IRQ_HDA;             // Interrupt Line = IRQ 11
++      D->Cfg[0x3D] = 2u;                      // Interrupt Pin = INTB# (APCP GSI 11, off WDDM IRQ 10)
++      D->Cfg[0x40] = 0x01u;                   // ICH6 HDCTL: HDA mode select
+     }
+     CsmHdaInit (&M->Hda, CSM_IRQ_HDA);
+     CsmSb16Init (&M->Sb16, CSM_IRQ_SB16);
+--- a/AuroraCsmUefiHost.c
++++ b/AuroraCsmUefiHost.c
+@@ -249,6 +249,7 @@
+   UINT64                             StartNs;
+   UINT64                             LastStatNs;
+   UINT64                             LastStatInsns;
++  UINT64                             AudioFramesOut;
+   CSM_MACHINE                        *Machine;
+ } UEFI_CSM_HOST_CTX;
+ 
+@@ -2721,6 +2722,23 @@
+   DEBUG ((DEBUG_ERROR, "%a", Msg));
+ }
+ 
++STATIC void UefiAudioOutPcm (void *Ctx, const CSM_S16 *Samples, CSM_U32 FrameCount,
++                             CSM_U32 SampleRateHz, CSM_U32 Channels) {
++  UEFI_CSM_HOST_CTX  *H = (UEFI_CSM_HOST_CTX *)Ctx;
++  if (H == NULL || Samples == NULL || FrameCount == 0u) {
++    return;
++  }
++  H->AudioFramesOut += FrameCount;
++#ifdef G7_AURA_AUDIO_BRIDGE
++  extern void G7AuraAudioSubmitPcm (UEFI_CSM_HOST_CTX *H, const CSM_S16 *Samples,
++                                    CSM_U32 FrameCount, CSM_U32 SampleRateHz, CSM_U32 Channels);
++  G7AuraAudioSubmitPcm (H, Samples, FrameCount, SampleRateHz, Channels);
++#else
++  (void)SampleRateHz;
++  (void)Channels;
++#endif
++}
++
+ STATIC void *UefiAllocJitDirect (CSM_SIZE Bytes) {
+   EFI_PHYSICAL_ADDRESS   Addr  = 0;
+   UINTN                  Pages = EFI_SIZE_TO_PAGES (Bytes);
+@@ -3146,7 +3164,8 @@
+   ReqVcpus = MIN (GXP_NCPU, EFI_PAGE_SIZE / sizeof (UEFI_AP_BOOT_BLOCK));
+   WantHwMmu = TRUE;
+   H->CsmBootDeviceOrder = AURORA_CSM_BOOT_HDD_FIRST;
+-  H->CsmNicEnable = H->CsmPxeEnable = H->CsmAudioEnable = FALSE;
++  H->CsmNicEnable = H->CsmPxeEnable = FALSE;
++  H->CsmAudioEnable = TRUE;
+   H->ExternalUsbBoot = H->CsmUsbEnable = FALSE;
+   AsciiSPrint (IsoName, sizeof (IsoName), "glass7.iso");
+   if (H->CsmNicEnable) {
+@@ -3492,6 +3511,10 @@
+   Ops.DisablePxe      = H->CsmPxeEnable ? 0u : 1u;
+   Ops.DisableAudio    = H->CsmAudioEnable ? 0u : 1u;
+   Ops.DisableUsb      = H->CsmUsbEnable ? 0u : 1u;
++  if (H->CsmAudioEnable) {
++    Ops.Audio.Ctx         = H;
++    Ops.Audio.AudioOutPcm = UefiAudioOutPcm;
++  }
+   if (H->CsmNicEnable && H->HostSnpReady) {
+     Ops.Net.Ctx        = H;
+     Ops.Net.NetTx      = UefiNetTx;

@@ -1,0 +1,874 @@
+--- a/AuroraCsmAcpi.c
++++ b/AuroraCsmAcpi.c
+@@ -134,6 +134,48 @@
+ }
+ 
+ static void
++SmbiosAppendType19 (
++  SMBIOS_BUILDER  *B,
++  CSM_U16         Handle,
++  CSM_U64         StartByte,
++  CSM_U64         LengthBytes
++  )
++{
++  CSM_SIZE  Start;
++  CSM_U8    *S;
++  CSM_U64   EndByte;
++  CSM_U64   StartKb;
++  CSM_U64   EndKb;
++
++  if (LengthBytes == 0ULL) {
++    return;
++  }
++  EndByte = StartByte + LengthBytes - 1ULL;
++  StartKb = StartByte / 1024ULL;
++  EndKb   = EndByte / 1024ULL;
++
++  Start = B->Pos;
++  S     = B->Buf + B->Pos;
++  CsmZeroMem (S, 31);
++  S[0] = 19;
++  S[1] = 31;
++  CsmWriteLe16 (S + 2, Handle);
++  if (EndKb > 0xFFFFFFFFULL) {
++    CsmWriteLe32 (S + 4, 0xFFFFFFFFu);
++    CsmWriteLe32 (S + 8, 0xFFFFFFFFu);
++    CsmWriteLe64 (S + 15, StartByte);
++    CsmWriteLe64 (S + 23, EndByte);
++  } else {
++    CsmWriteLe32 (S + 4, (CSM_U32)StartKb);
++    CsmWriteLe32 (S + 8, (CSM_U32)EndKb);
++  }
++  CsmWriteLe16 (S + 12, 0x1000);      // Memory Array Handle
++  S[14] = 1;                          // Partition Width
++  B->Pos += 31;
++  SmbiosEndStruct (B, Start, CSM_FALSE);
++}
++
++static void
+ BuildSmbiosTables (
+   CSM_MACHINE  *M
+   )
+@@ -147,13 +189,16 @@
+   CSM_U64         RamMb;
+   CSM_U32         MaxCapKb;
+   CSM_U16         MemSizeField;
+-  CSM_U32         EndKb;
++  CSM_U64         LowBytes;
++  CSM_U64         HighBytes;
+ 
+   CsmZeroMem (&B, sizeof (B));
+ 
+-  RamBytes = (M->RamSize > 0) ? M->RamSize : (512ULL * 1024ULL * 1024ULL);
+-  RamKb    = RamBytes / 1024ULL;
+-  RamMb    = RamBytes / (1024ULL * 1024ULL);
++  RamBytes  = (M->RamSize > 0) ? M->RamSize : (512ULL * 1024ULL * 1024ULL);
++  LowBytes  = (M->LowRamSize > 0) ? CSM_MIN (M->LowRamSize, CSM_GPA_PCI_HOLE_BASE) : CSM_MIN (RamBytes, CSM_GPA_PCI_HOLE_BASE);
++  HighBytes = M->HighRamSize;
++  RamKb     = RamBytes / 1024ULL;
++  RamMb     = RamBytes / (1024ULL * 1024ULL);
+   if (RamMb == 0) {
+     RamMb = 1;
+   }
+@@ -326,27 +371,11 @@
+   SmbiosAppendStr (&B, "Aurora Silicon");
+   SmbiosEndStruct (&B, Start, CSM_TRUE);
+ 
+-  // --- Type 19: Memory Array Mapped Address (31 bytes) ---
+-  Start = B.Pos;
+-  S     = B.Buf + B.Pos;
+-  CsmZeroMem (S, 31);
+-  S[0] = 19;
+-  S[1] = 31;
+-  CsmWriteLe16 (S + 2, 0x1300);
+-  if (RamKb > 0xFFFFFFFFULL) {
+-    CsmWriteLe32 (S + 4, 0xFFFFFFFFu);
+-    CsmWriteLe32 (S + 8, 0xFFFFFFFFu);
+-    CsmWriteLe64 (S + 15, 0ULL);
+-    CsmWriteLe64 (S + 23, RamBytes - 1ULL);
+-  } else {
+-    EndKb = (RamKb > 0) ? (CSM_U32)(RamKb - 1ULL) : 0u;
+-    CsmWriteLe32 (S + 4, 0u);
+-    CsmWriteLe32 (S + 8, EndKb);
++  // --- Type 19: Memory Array Mapped Address (split around 32-bit PCI MMIO hole) ---
++  SmbiosAppendType19 (&B, 0x1300u, 0ULL, LowBytes);
++  if (HighBytes > 0ULL) {
++    SmbiosAppendType19 (&B, 0x1301u, CSM_GPA_HIGH_RAM_BASE, HighBytes);
+   }
+-  CsmWriteLe16 (S + 12, 0x1000);      // Memory Array Handle
+-  S[14] = 1;                          // Partition Width
+-  B.Pos += 31;
+-  SmbiosEndStruct (&B, Start, CSM_FALSE);
+ 
+   // --- Type 127: End-of-Table (4 bytes) ---
+   Start = B.Pos;
+@@ -387,33 +416,181 @@
+ // ---------------------------------------------------------------------------
+ // ACPI 2.0 Table Builder
+ // ---------------------------------------------------------------------------
++
++static CSM_BOOL
++AcpiFindBytes (
++  const CSM_U8  *Haystack,
++  CSM_SIZE      HayLen,
++  const CSM_U8  *Needle,
++  CSM_SIZE      NeedleLen,
++  CSM_SIZE      *PosOut
++  )
++{
++  CSM_SIZE  I;
+ 
++  if (!Haystack || !Needle || NeedleLen == 0u || NeedleLen > HayLen) {
++    return CSM_FALSE;
++  }
++  for (I = 0; I <= HayLen - NeedleLen; I++) {
++    if (CsmCmpMem (Haystack + I, Needle, NeedleLen) == 0) {
++      *PosOut = I;
++      return CSM_TRUE;
++    }
++  }
++  return CSM_FALSE;
++}
++
++static CSM_BOOL
++AcpiPatchPkgLenSameWidth (
++  CSM_U8    *Buf,
++  CSM_SIZE  Off,
++  CSM_U32   Delta
++  )
++{
++  CSM_U8   B0    = Buf[Off];
++  CSM_U32  Count = (CSM_U32)(B0 >> 6);
++  CSM_U32  Val;
++  CSM_U32  NewVal;
++  CSM_U32  I;
++
++  if (Count == 0u) {
++    Val    = (CSM_U32)(B0 & 0x3Fu);
++    NewVal = Val + Delta;
++    if (NewVal >= 64u) {
++      return CSM_FALSE;
++    }
++    Buf[Off] = (CSM_U8)NewVal;
++    return CSM_TRUE;
++  }
++
++  Val = (CSM_U32)(B0 & 0x0Fu);
++  for (I = 0u; I < Count; I++) {
++    Val |= ((CSM_U32)Buf[Off + 1u + I] << (4u + 8u * I));
++  }
++  NewVal = Val + Delta;
++  if (Count < 3u && (NewVal >> (4u + 8u * Count)) != 0u) {
++    return CSM_FALSE;
++  }
++  Buf[Off] = (CSM_U8)((Count << 6) | (NewVal & 0x0Fu));
++  NewVal >>= 4;
++  for (I = 0u; I < Count; I++) {
++    Buf[Off + 1u + I] = (CSM_U8)(NewVal & 0xFFu);
++    NewVal >>= 8;
++  }
++  return CSM_TRUE;
++}
++
++static CSM_SIZE
++AcpiPrepareDsdt (
++  const CSM_MACHINE  *M,
++  CSM_U8             *OutBuf,
++  CSM_SIZE           OutCap
++  )
++{
++  static const CSM_U8  kSbSig[8] = {
++    0x10, 0x83, 0x43, 0x01, '_', 'S', 'B', '_'
++  };
++  static const CSM_U8  kPciSig[9] = {
++    0x5B, 0x82, 0x86, 0x3D, 0x01, 'P', 'C', 'I', '0'
++  };
++  static const CSM_U8  kCrsSig[10] = {
++    0x08, '_', 'C', 'R', 'S', 0x11, 0x42, 0x07, 0x0A, 0x6E
++  };
++  static const CSM_U8  kDwordEndSig[28] = {
++    0x87, 0x17, 0x00, 0x00, 0x0C, 0x01,
++    0x00, 0x00, 0x00, 0x00,
++    0x00, 0x00, 0x00, 0xC0,
++    0xFF, 0xFF, 0xBF, 0xFE,
++    0x00, 0x00, 0x00, 0x00,
++    0x00, 0x00, 0xC0, 0x3E,
++    0x79, 0x00
++  };
++  CSM_SIZE  BaseLen = sizeof (gAuroraCsmDsdtAml);
++  CSM_SIZE  SbPos   = 0u;
++  CSM_SIZE  PciPos  = 0u;
++  CSM_SIZE  CrsPos  = 0u;
++  CSM_SIZE  EndPos  = 0u;
++
++  CsmCopyMem (OutBuf, gAuroraCsmDsdtAml, BaseLen);
++
++  // When High RAM (>4 GiB) is configured, splice a 46-byte QWordMemory
++  // 64-bit PCI MMIO window strictly above HighRamEnd into PCI0._CRS.
++  if (M->HighRamSize > 0ULL && (BaseLen + 46u) <= OutCap &&
++      AcpiFindBytes (gAuroraCsmDsdtAml, BaseLen, kSbSig, sizeof (kSbSig), &SbPos) &&
++      AcpiFindBytes (gAuroraCsmDsdtAml, BaseLen, kPciSig, sizeof (kPciSig), &PciPos) &&
++      AcpiFindBytes (gAuroraCsmDsdtAml, BaseLen, kCrsSig, sizeof (kCrsSig), &CrsPos) &&
++      AcpiFindBytes (gAuroraCsmDsdtAml, BaseLen, kDwordEndSig, sizeof (kDwordEndSig), &EndPos) &&
++      SbPos < PciPos && PciPos < CrsPos && CrsPos < EndPos)
++  {
++    CSM_SIZE  InsertAt  = EndPos + sizeof (kDwordEndSig) - 2u;  // Before 0x79 0x00 EndTag
++    CSM_U64   Pci64Base = CSM_ALIGN_UP (CSM_GPA_HIGH_RAM_BASE + M->HighRamSize, 0x100000000ULL);
++    CSM_U64   Pci64Len  = 0x400000000ULL;                       // 16 GiB 64-bit MMIO window
++    CSM_U8    Qword[46];
++
++    CsmZeroMem (Qword, sizeof (Qword));
++    Qword[0] = 0x8Au;                                           // QWord Address Space Descriptor
++    CsmWriteLe16 (Qword + 1, 0x002Bu);                          // Descriptor length (43 bytes)
++    Qword[3] = 0x00u;                                           // Memory Range
++    Qword[4] = 0x0Cu;                                           // ResourceProducer | PosDecode | MinFixed | MaxFixed
++    Qword[5] = 0x01u;                                           // NonCacheable | ReadWrite
++    CsmWriteLe64 (Qword + 6,  0ULL);                            // Granularity
++    CsmWriteLe64 (Qword + 14, Pci64Base);                       // Range Minimum
++    CsmWriteLe64 (Qword + 22, Pci64Base + Pci64Len - 1ULL);     // Range Maximum
++    CsmWriteLe64 (Qword + 30, 0ULL);                            // Translation Offset
++    CsmWriteLe64 (Qword + 38, Pci64Len);                        // Length
++
++    CsmCopyMem (OutBuf + InsertAt, Qword, sizeof (Qword));
++    CsmCopyMem (OutBuf + InsertAt + sizeof (Qword),
++                gAuroraCsmDsdtAml + InsertAt,
++                BaseLen - InsertAt);
++
++    if (AcpiPatchPkgLenSameWidth (OutBuf, SbPos + 1u, (CSM_U32)sizeof (Qword)) &&
++        AcpiPatchPkgLenSameWidth (OutBuf, PciPos + 2u, (CSM_U32)sizeof (Qword)) &&
++        AcpiPatchPkgLenSameWidth (OutBuf, CrsPos + 6u, (CSM_U32)sizeof (Qword)) &&
++        ((CSM_U32)OutBuf[CrsPos + 9u] + (CSM_U32)sizeof (Qword)) <= 0xFFu)
++    {
++      CSM_SIZE  NewLen = BaseLen + sizeof (Qword);
++      OutBuf[CrsPos + 9u] = (CSM_U8)(OutBuf[CrsPos + 9u] + sizeof (Qword));
++      CsmWriteLe32 (OutBuf + 4, (CSM_U32)NewLen);
++      AcpiFinalizeTable (OutBuf, NewLen);
++      return NewLen;
++    }
++    // Defensive fallback to unmodified DSDT on any unexpected layout
++    CsmCopyMem (OutBuf, gAuroraCsmDsdtAml, BaseLen);
++  }
++
++  AcpiFinalizeTable (OutBuf, BaseLen);
++  return BaseLen;
++}
++
+ void
+ CsmAcpiBuildTables (
+   CSM_MACHINE  *M
+   )
+ {
+-  CSM_U64  ReclaimCur;
+-  CSM_U64  FacsGpa;
+-  CSM_U64  DsdtGpa;
+-  CSM_U64  FadtGpa;
+-  CSM_U64  MadtGpa;
+-  CSM_U64  HpetGpa;
+-  CSM_U64  RsdtGpa;
+-  CSM_U64  XsdtGpa;
++  static CSM_U8  sDsdtBuf[sizeof (gAuroraCsmDsdtAml) + 64u];
++  CSM_U64        ReclaimCur;
++  CSM_U64        FacsGpa;
++  CSM_U64        DsdtGpa;
++  CSM_SIZE       DsdtLen;
++  CSM_U64        FadtGpa;
++  CSM_U64        MadtGpa;
++  CSM_U64        HpetGpa;
++  CSM_U64        SratGpa;
++  CSM_U64        RsdtGpa;
++  CSM_U64        XsdtGpa;
+ 
+   CSM_U8   Facs[64];
+-  CSM_U8   DsdtHdr[36];
+   CSM_U8   Fadt[244];
+   CSM_U8   Madt[128u + CSM_MAX_VCPUS * 8u];
+   CSM_SIZE MadtLen;
+   CSM_U8   Hpet[56];
+-  CSM_U8   Rsdt[48];
+-  CSM_U8   Xsdt[60];
++  CSM_U8   Srat[48u + CSM_MAX_VCPUS * 16u + 2u * 40u];
++  CSM_SIZE SratLen;
++  CSM_U8   Rsdt[52];
++  CSM_U8   Xsdt[68];
+   CSM_U8   Rsdp[36];
+   CSM_U32  FadtFlags;
+-  CSM_U8   DsdtSum;
+-  CSM_SIZE I;
+ 
+   if (!M) {
+     return;
+@@ -429,20 +606,11 @@
+   Facs[32] = 1;  // Version 1
+   CsmPhysWrite (M, FacsGpa, (CSM_U32)sizeof (Facs), Facs);
+ 
+-  // 2. DSDT (precompiled AML from AuroraCsmDsdtAml.h, placed in ACPI Reclaim)
++  // 2. DSDT (precompiled AML + optional 64-bit PCI _CRS QWordMemory window above High RAM)
+   DsdtGpa = CSM_ALIGN_UP (ReclaimCur, 16ULL);
+-  CsmPhysWrite (M, DsdtGpa, (CSM_U32)sizeof (gAuroraCsmDsdtAml), gAuroraCsmDsdtAml);
+-  // Verify and enforce exact checksum on DSDT
+-  DsdtSum = 0;
+-  for (I = 0; I < sizeof (gAuroraCsmDsdtAml); I++) {
+-    if (I != 9) {
+-      DsdtSum = (CSM_U8)(DsdtSum + gAuroraCsmDsdtAml[I]);
+-    }
+-  }
+-  CsmCopyMem (DsdtHdr, gAuroraCsmDsdtAml, 36);
+-  DsdtHdr[9] = (CSM_U8)(0u - DsdtSum);
+-  CsmPhysWrite (M, DsdtGpa, 36, DsdtHdr);
+-  ReclaimCur = DsdtGpa + sizeof (gAuroraCsmDsdtAml);
++  DsdtLen = AcpiPrepareDsdt (M, sDsdtBuf, sizeof (sDsdtBuf));
++  CsmPhysWrite (M, DsdtGpa, (CSM_U32)DsdtLen, sDsdtBuf);
++  ReclaimCur = DsdtGpa + (CSM_U64)DsdtLen;
+ 
+   // 3. FADT (FACP, ACPI 2.0 Revision 3, 244 bytes)
+   FadtGpa = CSM_ALIGN_UP (ReclaimCur, 16ULL);
+@@ -585,24 +753,67 @@
+   CsmPhysWrite (M, HpetGpa, (CSM_U32)sizeof (Hpet), Hpet);
+   ReclaimCur = HpetGpa + sizeof (Hpet);
+ 
+-  // 6. RSDT (3 entries: FADT, MADT, HPET -> 36 + 12 = 48 bytes)
++  // 5b. SRAT (System Resource Affinity Table, Revision 2: LAPICs + split Low/High RAM)
++  SratGpa = CSM_ALIGN_UP (ReclaimCur, 16ULL);
++  CsmZeroMem (Srat, sizeof (Srat));
++  SratLen = 36u;
++  CsmWriteLe32 (Srat + SratLen, 1u);                // Reserved (must be 1 per ACPI 2.0+)
++  SratLen += 12u;
++  {
++    CSM_U32  N = (M->NumVcpus >= 1u && M->NumVcpus <= CSM_MAX_VCPUS) ? M->NumVcpus : 1u;
++    for (CSM_U32 CpuIdx = 0u; CpuIdx < N; CpuIdx++) {
++      Srat[SratLen + 0] = 0u;                       // Type 0: Processor Local APIC Affinity
++      Srat[SratLen + 1] = 16u;                      // Length
++      Srat[SratLen + 2] = 0u;                       // Proximity Domain [7:0]
++      Srat[SratLen + 3] = (CSM_U8)CpuIdx;           // APIC ID
++      CsmWriteLe32 (Srat + SratLen + 4, 1u);        // Flags: Enabled
++      SratLen += 16u;
++    }
++  }
++  if (M->LowRamSize > 0ULL) {
++    CSM_U64  LowSpan = CSM_MIN (M->LowRamSize, CSM_GPA_PCI_HOLE_BASE);
++    Srat[SratLen + 0] = 1u;                         // Type 1: Memory Affinity (Low RAM)
++    Srat[SratLen + 1] = 40u;                        // Length
++    CsmWriteLe32 (Srat + SratLen + 2, 0u);          // Proximity Domain 0
++    CsmWriteLe64 (Srat + SratLen + 8, 0ULL);        // Base Address
++    CsmWriteLe64 (Srat + SratLen + 16, LowSpan);    // Length
++    CsmWriteLe32 (Srat + SratLen + 28, 1u);         // Flags: Enabled
++    SratLen += 40u;
++  }
++  if (M->HighRamSize > 0ULL) {
++    Srat[SratLen + 0] = 1u;                         // Type 1: Memory Affinity (High RAM >= 4 GiB)
++    Srat[SratLen + 1] = 40u;                        // Length
++    CsmWriteLe32 (Srat + SratLen + 2, 0u);          // Proximity Domain 0
++    CsmWriteLe64 (Srat + SratLen + 8, CSM_GPA_HIGH_RAM_BASE);
++    CsmWriteLe64 (Srat + SratLen + 16, M->HighRamSize);
++    CsmWriteLe32 (Srat + SratLen + 28, 1u);         // Flags: Enabled
++    SratLen += 40u;
++  }
++  AcpiFillHeader (Srat, "SRAT", (CSM_U32)SratLen, 2, "CSMSRAT ");
++  AcpiFinalizeTable (Srat, SratLen);
++  CsmPhysWrite (M, SratGpa, (CSM_U32)SratLen, Srat);
++  ReclaimCur = SratGpa + (CSM_U64)SratLen;
++
++  // 6. RSDT (4 entries: FADT, MADT, HPET, SRAT -> 36 + 16 = 52 bytes)
+   RsdtGpa = CSM_ALIGN_UP (ReclaimCur, 16ULL);
+   CsmZeroMem (Rsdt, sizeof (Rsdt));
+   AcpiFillHeader (Rsdt, "RSDT", (CSM_U32)sizeof (Rsdt), 1, "CSMRSDT ");
+   CsmWriteLe32 (Rsdt + 36, (CSM_U32)FadtGpa);
+   CsmWriteLe32 (Rsdt + 40, (CSM_U32)MadtGpa);
+   CsmWriteLe32 (Rsdt + 44, (CSM_U32)HpetGpa);
++  CsmWriteLe32 (Rsdt + 48, (CSM_U32)SratGpa);
+   AcpiFinalizeTable (Rsdt, sizeof (Rsdt));
+   CsmPhysWrite (M, RsdtGpa, (CSM_U32)sizeof (Rsdt), Rsdt);
+   ReclaimCur = RsdtGpa + sizeof (Rsdt);
+ 
+-  // 7. XSDT (3 entries: FADT, MADT, HPET -> 36 + 24 = 60 bytes)
++  // 7. XSDT (4 entries: FADT, MADT, HPET, SRAT -> 36 + 32 = 68 bytes)
+   XsdtGpa = CSM_ALIGN_UP (ReclaimCur, 16ULL);
+   CsmZeroMem (Xsdt, sizeof (Xsdt));
+   AcpiFillHeader (Xsdt, "XSDT", (CSM_U32)sizeof (Xsdt), 1, "CSMXSDT ");
+   CsmWriteLe64 (Xsdt + 36, FadtGpa);
+   CsmWriteLe64 (Xsdt + 44, MadtGpa);
+   CsmWriteLe64 (Xsdt + 52, HpetGpa);
++  CsmWriteLe64 (Xsdt + 60, SratGpa);
+   AcpiFinalizeTable (Xsdt, sizeof (Xsdt));
+   CsmPhysWrite (M, XsdtGpa, (CSM_U32)sizeof (Xsdt), Xsdt);
+ 
+--- a/AuroraCsmBios.c
++++ b/AuroraCsmBios.c
+@@ -1689,9 +1689,10 @@
+ BiosBuildE820Map(const CSM_MACHINE *M, BIOS_E820_ENTRY *Entries, CSM_U32 Cap)
+ {
+   CSM_U32 N = 0;
++  CSM_U64 LowCap = CSM_MIN(M->LowRamSize, CSM_GPA_PCI_HOLE_BASE);
+   CSM_U64 FwBase = M->FwReserveBase;
+-  if (FwBase < CSM_GPA_EXT_RAM_BASE) {
+-    FwBase = M->LowRamSize;
++  if (FwBase < CSM_GPA_EXT_RAM_BASE || FwBase > LowCap) {
++    FwBase = LowCap;
+   }
+ 
+   if (N < Cap) {
+@@ -1706,7 +1707,8 @@
+   if (FwBase > CSM_GPA_EXT_RAM_BASE && N < Cap) {
+     Entries[N++] = (BIOS_E820_ENTRY){ CSM_GPA_EXT_RAM_BASE, FwBase - CSM_GPA_EXT_RAM_BASE, 1u };
+   }
+-  if (M->FwReserveBase >= CSM_GPA_EXT_RAM_BASE) {
++  if (M->FwReserveBase >= CSM_GPA_EXT_RAM_BASE &&
++      (M->FwReserveBase + CSM_FW_RESERVE_SIZE) <= LowCap) {
+     if (N < Cap) {
+       Entries[N++] = (BIOS_E820_ENTRY){ M->FwReserveBase + CSM_ACPI_RECLAIM_OFF, CSM_ACPI_RECLAIM_SIZE, 3u };
+     }
+@@ -1726,6 +1728,25 @@
+   return N;
+ }
+ 
++CSM_U32
++CsmBiosGetE820Entry(const CSM_MACHINE *M, CSM_U32 Index,
++                    CSM_U64 *BaseOut, CSM_U64 *LengthOut, CSM_U32 *TypeOut)
++{
++  BIOS_E820_ENTRY Map[16];
++  CSM_U32 Count;
++
++  if (!M) {
++    return 0u;
++  }
++  Count = BiosBuildE820Map(M, Map, 16u);
++  if (Index < Count) {
++    if (BaseOut)   *BaseOut   = Map[Index].Base;
++    if (LengthOut) *LengthOut = Map[Index].Length;
++    if (TypeOut)   *TypeOut   = Map[Index].Type;
++  }
++  return Count;
++}
++
+ // APM calls from INT 15h use a saved AX and IRET flags. The protected-mode
+ // entry is a FAR CALL, so return AX and carry in the live registers instead.
+ // Exchange only the cached battery fields, never do SMC I/O from guest code.
+--- a/AuroraCsmCore.c
++++ b/AuroraCsmCore.c
+@@ -285,6 +285,7 @@
+   if (!M || !HostOps || !RamBuf || !VramBuf || !ScratchBuf) {
+     return CSM_FALSE;
+   }
++  RamSize &= ~0xFFFULL;
+   if (RamSize < 16ULL * 1024ULL * 1024ULL) {
+     return CSM_FALSE;
+   }
+@@ -303,7 +304,8 @@
+   M->BootMode     = BootMode;
+   M->TsoRequested = EnableTso;
+ 
+-  // Partition guest physical RAM around the 3 GiB PCI MMIO hole
++  // Partition guest physical RAM around the 3 GiB PCI MMIO hole (0xC0000000..0xFFFFFFFF).
++  // Low RAM stays strictly in [0 .. 0xC0000000); remaining RAM maps at [0x1_0000_0000 ..).
+   if (RamSize <= CSM_GPA_PCI_HOLE_BASE) {
+     M->LowRamSize  = RamSize;
+     M->HighRamSize = 0ULL;
+@@ -312,6 +314,11 @@
+     M->HighRamSize = RamSize - CSM_GPA_PCI_HOLE_BASE;
+   }
+   M->FwReserveBase = CSM_ALIGN_DOWN(M->LowRamSize - CSM_FW_RESERVE_SIZE, 0x100000ULL);
++  if (M->LowRamSize > CSM_GPA_PCI_HOLE_BASE ||
++      M->FwReserveBase < CSM_GPA_EXT_RAM_BASE ||
++      (M->FwReserveBase + CSM_FW_RESERVE_SIZE) > M->LowRamSize) {
++    return CSM_FALSE;
++  }
+ 
+   // Zero low 1 MiB of guest RAM and 16 MiB VRAM
+   CsmZeroMem(M->Ram, 0x00100000u);
+--- a/AuroraCsmCpu.c
++++ b/AuroraCsmCpu.c
+@@ -719,16 +719,10 @@
+   if (!CsmLinearTranslate(M, Lin, CSM_TRUE, CSM_FALSE, Cpu->Cpl == 3u, &Phys)) {
+     *FaultedOut = CSM_TRUE;
+     return CSM_FALSE;
+-  }
+-  if ((Phys < CSM_GPA_VGA_MEM_BASE && Phys + Size <= M->LowRamSize) ||
+-      (Phys >= CSM_GPA_EXT_RAM_BASE && Phys + Size <= M->LowRamSize)) {
+-    *HostOut = M->Ram + Phys;
+-    *PhysOut = Phys;
+-    return CSM_TRUE;
+   }
+-  if (Phys >= CSM_GPA_HIGH_RAM_BASE &&
+-      (Phys - CSM_GPA_HIGH_RAM_BASE) + Size <= M->HighRamSize) {
+-    *HostOut = M->Ram + M->LowRamSize + (Phys - CSM_GPA_HIGH_RAM_BASE);
++  CSM_U8 *Hp = CsmGpaToHva(M, Phys, (CSM_U64)Size);
++  if (Hp != NULL) {
++    *HostOut = Hp;
+     *PhysOut = Phys;
+     return CSM_TRUE;
+   }
+--- a/AuroraCsmHwMmu.c
++++ b/AuroraCsmHwMmu.c
+@@ -38,16 +38,16 @@
+ #define CSM_HWMMU_EL1 0
+ #endif
+ 
+-// Arena layout per vCPU (12 MiB + 12 KiB = 3075 x 4 KiB pages):
++// Arena layout per vCPU (20 MiB + 12 KiB = 5123 x 4 KiB pages for 4-16 GiB RAM):
+ //   [0 .. 2]          : 3 fixed L0 root pages (ZeroL0, KernL0, UserL0)
+-//   [3 .. 1026]       : 1024-page (4 MiB) Global Kernel PT pool
+-//   [1027 .. 2050]    : 1024-page (4 MiB) Local / User PT pool
+-//   [2051 .. 3074]    : 1024-page (4 MiB) ExTable (524,288 x 8-byte entries)
++//   [3 .. 2050]       : 2048-page (8 MiB) Global Kernel PT pool
++//   [2051 .. 4098]    : 2048-page (8 MiB) Local / User PT pool
++//   [4099 .. 5122]    : 1024-page (4 MiB) ExTable (524,288 x 8-byte entries)
+ #define HWMMU_FIXED_ROOT_PAGES   3u
+-#define HWMMU_GLOBAL_POOL_PAGES  1024u
+-#define HWMMU_LOCAL_POOL_PAGES   1024u
++#define HWMMU_GLOBAL_POOL_PAGES  2048u
++#define HWMMU_LOCAL_POOL_PAGES   2048u
+ #define HWMMU_EXTABLE_PAGES      1024u
+-#define HWMMU_NONGLOBAL_KERN_MAX 4096u
++#define HWMMU_NONGLOBAL_KERN_MAX 8192u
+ #define HWMMU_SHADOW_OFFSET      0xFFFF800000000000ULL
+ 
+ #if CSM_HWMMU_EL1
+@@ -835,7 +835,8 @@
+     CSM_BOOL EffWrite = ((Pde & 2u) != 0u);
+     if (Cpl3 && !EffUser) return CSM_FALSE;
+     if ((Cpu->Cr4 & X86_CR4_PSE) && (Pde & (1u << 7))) {
+-      PhysPage = (CSM_U64)(Pde & 0xFFC00000u) | (GuestVa & 0x3FF000ULL);
++      CSM_U64 HighBits = ((CSM_U64)((Pde >> 13) & 0xFFu)) << 32;
++      PhysPage = HighBits | (CSM_U64)(Pde & 0xFFC00000u) | (GuestVa & 0x3FF000ULL);
+       IsGlobal = Cr4Pge && ((Pde & (1u << 8)) != 0u);
+       IsDirty  = ((Pde & (1u << 6)) != 0u);
+       IsLarge  = CSM_TRUE;
+@@ -920,9 +921,10 @@
+     CSM_U64 Phys2M   = PhysPage & ~0x1FFFFFULL;
+     if (Shadow2M != 0xFFFFFFFFFFE00000ULL && Shadow2M != 0xFFFF7FFFFFE00000ULL &&
+         Phys2M >= 0x200000ULL &&
+-        ((Phys2M + 0x200000ULL <= M->LowRamSize) ||
++        ((Phys2M < M->LowRamSize && (M->LowRamSize - Phys2M) >= 0x200000ULL) ||
+          (Phys2M >= CSM_GPA_HIGH_RAM_BASE &&
+-          (Phys2M - CSM_GPA_HIGH_RAM_BASE) + 0x200000ULL <= M->HighRamSize))) {
++          (Phys2M - CSM_GPA_HIGH_RAM_BASE) < M->HighRamSize &&
++          (M->HighRamSize - (Phys2M - CSM_GPA_HIGH_RAM_BASE)) >= 0x200000ULL))) {
+       CSM_U8 *HostPtr2M = CsmPhysGetRamPagePtr(M, Phys2M);
+       CSM_U64 HostPa2M  = (CSM_U64)(CSM_SIZE)HostPtr2M;
+       if (HostPtr2M != NULL && (HostPa2M & 0x1FFFFFULL) == 0ULL && !HasCodeIn2M(M, Phys2M)) {
+@@ -1217,6 +1219,8 @@
+   }
+   if (!VerifyIdentityMap1to1(M->Host.HwMmuVecPage) ||
+       !VerifyIdentityMap1to1(M->Ram) ||
++      (M->RamSize >= 4096ULL && !VerifyIdentityMap1to1(M->Ram + M->RamSize - 4096ULL)) ||
++      (M->HighRamSize > 0ULL && !VerifyIdentityMap1to1(M->Ram + M->LowRamSize)) ||
+       (M->Vram != NULL && !VerifyIdentityMap1to1(M->Vram)) ||
+       !VerifyIdentityMap1to1(M->Host.HwMmuArena[VcpuId])) {
+     return CSM_FALSE; // Shadow PA == VA requires 1:1 identity-mapped UEFI RAM
+--- a/AuroraCsmMachine.h
++++ b/AuroraCsmMachine.h
+@@ -48,6 +48,8 @@
+ #define CSM_GPA_HPET_BASE      0xFED00000ULL  // HPET MMIO
+ #define CSM_GPA_LAPIC_BASE     0xFEE00000ULL  // Local APIC MMIO
+ #define CSM_GPA_HIGH_RAM_BASE  0x100000000ULL // Above-4 GiB RAM
++#define CSM_GUEST_RAM_DEFAULT_MIB  4096u      // Default highmem guest RAM (4 GiB)
++#define CSM_GUEST_RAM_MAX_MIB      16384u     // Maximum supported guest RAM (16 GiB)
+ 
+ // Reserved top-of-low-RAM region for ACPI Reclaim, ACPI NVS, and x86 UEFI runtime
+ #define CSM_FW_RESERVE_SIZE    0x00400000ULL  // 4 MiB reserved at top of low RAM
+@@ -1063,45 +1065,57 @@
+           (CSM_U8)(1u << (Bit & 7u))) != 0;
+ }
+ 
+-// Returns direct pointer into M->Ram if the entire 4 KiB page at PhysPage
+-// is backed by plain writable RAM (not VGA, VgaRom, BiosRom, or MMIO).
+-static inline CSM_U8 *CsmPhysGetRamPagePtr(const CSM_MACHINE *M, CSM_U64 PhysPage) {
+-  if (!M->Ram) {
++// Overflow-safe 64-bit GPA -> HVA translator for plain writable guest RAM.
++// Maps [0..0xA0000), [0xC8000..0xF0000), [0x100000..LowRamSize), and
++// [0x1_0000_0000..0x1_0000_0000 + HighRamSize), rejecting VGA/ROM holes,
++// the 32-bit PCI MMIO hole [0xC0000000..0xFFFFFFFF], boundary straddlers,
++// and out-of-bounds GPAs.
++static inline CSM_U8 *CsmGpaToHva(const CSM_MACHINE *M, CSM_U64 Gpa, CSM_U64 Len) {
++  if (!M || !M->Ram || Len == 0ULL) {
+     return NULL;
+   }
+-  if (PhysPage < CSM_GPA_VGA_MEM_BASE) {
+-    if (PhysPage + 4096ULL <= M->LowRamSize) {
+-      return M->Ram + PhysPage;
++  if (Gpa < CSM_GPA_VGA_MEM_BASE) {
++    CSM_U64 Limit = CSM_MIN(CSM_GPA_VGA_MEM_BASE, M->LowRamSize);
++    if (Gpa < Limit && Len <= (Limit - Gpa)) {
++      return M->Ram + Gpa;
+     }
+     return NULL;
+   }
+-  if (PhysPage < (CSM_GPA_VGAROM_BASE + CSM_GPA_VGAROM_SIZE)) {
++  if (Gpa < (CSM_GPA_VGAROM_BASE + CSM_GPA_VGAROM_SIZE)) {
+     return NULL;
+   }
+-  if (PhysPage < CSM_GPA_BIOS_BASE) {
+-    if (PhysPage + 4096ULL <= M->LowRamSize) {
+-      return M->Ram + PhysPage;
++  if (Gpa < CSM_GPA_BIOS_BASE) {
++    CSM_U64 Limit = CSM_MIN(CSM_GPA_BIOS_BASE, M->LowRamSize);
++    if (Gpa < Limit && Len <= (Limit - Gpa)) {
++      return M->Ram + Gpa;
+     }
+     return NULL;
+   }
+-  if (PhysPage < (CSM_GPA_BIOS_BASE + CSM_GPA_BIOS_SIZE)) {
++  if (Gpa < CSM_GPA_EXT_RAM_BASE) {
+     return NULL;
+   }
+-  if (PhysPage < M->LowRamSize) {
+-    if (PhysPage + 4096ULL <= M->LowRamSize) {
+-      return M->Ram + PhysPage;
++  if (Gpa < M->LowRamSize) {
++    if (Len <= (M->LowRamSize - Gpa)) {
++      return M->Ram + Gpa;
+     }
+     return NULL;
+   }
+-  if (PhysPage >= CSM_GPA_HIGH_RAM_BASE) {
+-    CSM_U64 HighOff = PhysPage - CSM_GPA_HIGH_RAM_BASE;
+-    if (HighOff < M->HighRamSize && (M->HighRamSize - HighOff) >= 4096ULL) {
+-      return M->Ram + M->LowRamSize + HighOff;
+-    }
++  if (Gpa < CSM_GPA_HIGH_RAM_BASE) {
++    return NULL;
+   }
++  CSM_U64 HighOff = Gpa - CSM_GPA_HIGH_RAM_BASE;
++  if (HighOff < M->HighRamSize && Len <= (M->HighRamSize - HighOff)) {
++    return M->Ram + M->LowRamSize + HighOff;
++  }
+   return NULL;
+ }
+ 
++// Returns direct pointer into M->Ram if the entire 4 KiB page at PhysPage
++// is backed by plain writable RAM (not VGA, VgaRom, BiosRom, or MMIO).
++static inline CSM_U8 *CsmPhysGetRamPagePtr(const CSM_MACHINE *M, CSM_U64 PhysPage) {
++  return CsmGpaToHva(M, PhysPage, 4096ULL);
++}
++
+ CSM_SIZE CsmHwMmuRequiredArenaBytes(void);
+ CSM_BOOL CsmHwMmuInitForVcpu(CSM_MACHINE *M, CSM_U32 VcpuId, CSM_U64 **ExTableOut, CSM_U32 *ExCapOut);
+ void     CsmHwMmuDestroyForVcpu(CSM_MACHINE *M, CSM_U32 VcpuId);
+@@ -1179,6 +1193,8 @@
+ CSM_BOOL CsmBiosPrepareBoot(CSM_MACHINE *M);
+ CSM_BOOL CsmBiosPreparePxeBoot(CSM_MACHINE *M, const CSM_U8 *NbpBuf, CSM_U32 NbpLen);
+ void     CsmBiosHypercall(CSM_MACHINE *M, CSM_U32 ServiceId);
++CSM_U32  CsmBiosGetE820Entry(const CSM_MACHINE *M, CSM_U32 Index,
++                             CSM_U64 *BaseOut, CSM_U64 *LengthOut, CSM_U32 *TypeOut);
+ 
+ CSM_BOOL CsmUefiDetectBootable(CSM_MACHINE *M, CSM_BOOL *HasX64, CSM_BOOL *HasIa32);
+ CSM_BOOL CsmUefiPrepareBoot(CSM_MACHINE *M, CSM_BOOL Boot64Bit);
+--- a/AuroraCsmMmu.c
++++ b/AuroraCsmMmu.c
+@@ -374,7 +374,10 @@
+   }
+ 
+   CSM_U64 StartPage = PhysAddr & ~0xFFFULL;
+-  CSM_U64 EndPage   = (PhysAddr + (CSM_U64)Len - 1ULL) & ~0xFFFULL;
++  CSM_U64 EndAddr   = ((CSM_U64)(Len - 1u) > (~0ULL - PhysAddr))
++                      ? ~0ULL
++                      : (PhysAddr + (CSM_U64)(Len - 1u));
++  CSM_U64 EndPage   = EndAddr & ~0xFFFULL;
+   CSM_CPU_STATE *Cpu = CsmCurCpu(M);
+ 
+   for (CSM_U64 Page = StartPage; ; Page += 4096ULL) {
+@@ -1054,8 +1057,9 @@
+ }
+ 
+ CSM_U8 CsmPhysRead8(CSM_MACHINE *M, CSM_U64 PhysAddr) {
+-  if (CSM_LIKELY(M->Ram && PhysAddr >= CSM_GPA_EXT_RAM_BASE && PhysAddr < M->LowRamSize)) {
+-    CSM_U8 V = __atomic_load_n((const volatile CSM_U8 *)(M->Ram + PhysAddr), __ATOMIC_RELAXED);
++  CSM_U8 *P = CsmGpaToHva(M, PhysAddr, 1ULL);
++  if (CSM_LIKELY(P != NULL)) {
++    CSM_U8 V = __atomic_load_n((const volatile CSM_U8 *)P, __ATOMIC_RELAXED);
+     CsmTsoBarrierAfterLoad(M, CsmCurCpu(M));
+     return V;
+   }
+@@ -1065,10 +1069,10 @@
+ }
+ 
+ CSM_U16 CsmPhysRead16(CSM_MACHINE *M, CSM_U64 PhysAddr) {
+-  if (CSM_LIKELY(M->Ram && PhysAddr >= CSM_GPA_EXT_RAM_BASE &&
+-                 PhysAddr < M->LowRamSize && (M->LowRamSize - PhysAddr) >= 2ULL)) {
++  CSM_U8 *P = CsmGpaToHva(M, PhysAddr, 2ULL);
++  if (CSM_LIKELY(P != NULL)) {
+     CSM_U16 V;
+-    CsmRamLoad(M, CsmCurCpu(M), &V, M->Ram + PhysAddr, 2u);
++    CsmRamLoad(M, CsmCurCpu(M), &V, P, 2u);
+     return V;
+   }
+   CSM_U8 Buf[2] = { 0xFFu, 0xFFu };
+@@ -1077,10 +1081,10 @@
+ }
+ 
+ CSM_U32 CsmPhysRead32(CSM_MACHINE *M, CSM_U64 PhysAddr) {
+-  if (CSM_LIKELY(M->Ram && PhysAddr >= CSM_GPA_EXT_RAM_BASE &&
+-                 PhysAddr < M->LowRamSize && (M->LowRamSize - PhysAddr) >= 4ULL)) {
++  CSM_U8 *P = CsmGpaToHva(M, PhysAddr, 4ULL);
++  if (CSM_LIKELY(P != NULL)) {
+     CSM_U32 V;
+-    CsmRamLoad(M, CsmCurCpu(M), &V, M->Ram + PhysAddr, 4u);
++    CsmRamLoad(M, CsmCurCpu(M), &V, P, 4u);
+     return V;
+   }
+   CSM_U8 Buf[4] = { 0xFFu, 0xFFu, 0xFFu, 0xFFu };
+@@ -1089,10 +1093,10 @@
+ }
+ 
+ CSM_U64 CsmPhysRead64(CSM_MACHINE *M, CSM_U64 PhysAddr) {
+-  if (CSM_LIKELY(M->Ram && PhysAddr >= CSM_GPA_EXT_RAM_BASE &&
+-                 PhysAddr < M->LowRamSize && (M->LowRamSize - PhysAddr) >= 8ULL)) {
++  CSM_U8 *P = CsmGpaToHva(M, PhysAddr, 8ULL);
++  if (CSM_LIKELY(P != NULL)) {
+     CSM_U64 V;
+-    CsmRamLoad(M, CsmCurCpu(M), &V, M->Ram + PhysAddr, 8u);
++    CsmRamLoad(M, CsmCurCpu(M), &V, P, 8u);
+     return V;
+   }
+   CSM_U8 Buf[8] = { 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu };
+@@ -1101,9 +1105,10 @@
+ }
+ 
+ void CsmPhysWrite8(CSM_MACHINE *M, CSM_U64 PhysAddr, CSM_U8 Val) {
+-  if (CSM_LIKELY(M->Ram && PhysAddr >= CSM_GPA_EXT_RAM_BASE && PhysAddr < M->LowRamSize)) {
++  CSM_U8 *P = CsmGpaToHva(M, PhysAddr, 1ULL);
++  if (CSM_LIKELY(P != NULL)) {
+     CsmTsoBarrierBeforeStore(M, CsmCurCpu(M));
+-    __atomic_store_n((volatile CSM_U8 *)(M->Ram + PhysAddr), Val, __ATOMIC_RELAXED);
++    __atomic_store_n((volatile CSM_U8 *)P, Val, __ATOMIC_RELAXED);
+     CsmSmcNotifyWrite(M, PhysAddr, 1u);
+     return;
+   }
+@@ -1111,9 +1116,9 @@
+ }
+ 
+ void CsmPhysWrite16(CSM_MACHINE *M, CSM_U64 PhysAddr, CSM_U16 Val) {
+-  if (CSM_LIKELY(M->Ram && PhysAddr >= CSM_GPA_EXT_RAM_BASE &&
+-                 PhysAddr < M->LowRamSize && (M->LowRamSize - PhysAddr) >= 2ULL)) {
+-    CsmRamStore(M, CsmCurCpu(M), M->Ram + PhysAddr, &Val, 2u);
++  CSM_U8 *P = CsmGpaToHva(M, PhysAddr, 2ULL);
++  if (CSM_LIKELY(P != NULL)) {
++    CsmRamStore(M, CsmCurCpu(M), P, &Val, 2u);
+     CsmSmcNotifyWrite(M, PhysAddr, 2u);
+     return;
+   }
+@@ -1123,9 +1128,9 @@
+ }
+ 
+ void CsmPhysWrite32(CSM_MACHINE *M, CSM_U64 PhysAddr, CSM_U32 Val) {
+-  if (CSM_LIKELY(M->Ram && PhysAddr >= CSM_GPA_EXT_RAM_BASE &&
+-                 PhysAddr < M->LowRamSize && (M->LowRamSize - PhysAddr) >= 4ULL)) {
+-    CsmRamStore(M, CsmCurCpu(M), M->Ram + PhysAddr, &Val, 4u);
++  CSM_U8 *P = CsmGpaToHva(M, PhysAddr, 4ULL);
++  if (CSM_LIKELY(P != NULL)) {
++    CsmRamStore(M, CsmCurCpu(M), P, &Val, 4u);
+     CsmSmcNotifyWrite(M, PhysAddr, 4u);
+     return;
+   }
+@@ -1135,9 +1140,9 @@
+ }
+ 
+ void CsmPhysWrite64(CSM_MACHINE *M, CSM_U64 PhysAddr, CSM_U64 Val) {
+-  if (CSM_LIKELY(M->Ram && PhysAddr >= CSM_GPA_EXT_RAM_BASE &&
+-                 PhysAddr < M->LowRamSize && (M->LowRamSize - PhysAddr) >= 8ULL)) {
+-    CsmRamStore(M, CsmCurCpu(M), M->Ram + PhysAddr, &Val, 8u);
++  CSM_U8 *P = CsmGpaToHva(M, PhysAddr, 8ULL);
++  if (CSM_LIKELY(P != NULL)) {
++    CsmRamStore(M, CsmCurCpu(M), P, &Val, 8u);
+     CsmSmcNotifyWrite(M, PhysAddr, 8u);
+     return;
+   }
+@@ -1294,20 +1299,10 @@
+ }
+ 
+ static inline CSM_U8 *CsmPhysRamEntryPtr(CSM_MACHINE *M, CSM_U64 PhysAddr, CSM_U64 Size) {
+-  if (!M || !M->Ram || (PhysAddr & (Size - 1ULL)) != 0ULL) {
++  if (!M || Size == 0ULL || (PhysAddr & (Size - 1ULL)) != 0ULL) {
+     return NULL;
+   }
+-  if (PhysAddr + Size <= M->LowRamSize &&
+-      (PhysAddr + Size <= CSM_GPA_VGA_MEM_BASE ||
+-       (PhysAddr >= (CSM_GPA_VGAROM_BASE + CSM_GPA_VGAROM_SIZE) && PhysAddr + Size <= CSM_GPA_BIOS_BASE) ||
+-       PhysAddr >= CSM_GPA_EXT_RAM_BASE)) {
+-    return M->Ram + PhysAddr;
+-  }
+-  if (PhysAddr >= CSM_GPA_HIGH_RAM_BASE &&
+-      (PhysAddr - CSM_GPA_HIGH_RAM_BASE) + Size <= M->HighRamSize) {
+-    return M->Ram + M->LowRamSize + (PhysAddr - CSM_GPA_HIGH_RAM_BASE);
+-  }
+-  return NULL;
++  return CsmGpaToHva(M, PhysAddr, Size);
+ }
+ 
+ static inline CSM_U64 CsmPhysReadPte64(CSM_MACHINE *M, CSM_U64 PhysAddr) {
+--- a/AuroraCsmUefiHost.c
++++ b/AuroraCsmUefiHost.c
+@@ -2943,7 +2943,7 @@
+     if (Cfg.CsmVcpuCount == 1u || Cfg.CsmVcpuCount == 2u || Cfg.CsmVcpuCount == 4u) {
+       *ReqVcpus = (UINT32)Cfg.CsmVcpuCount;
+     }
+-    if (Cfg.CsmRamMiB >= 256u && Cfg.CsmRamMiB <= 4096u) {
++    if (Cfg.CsmRamMiB >= 256u && Cfg.CsmRamMiB <= CSM_GUEST_RAM_MAX_MIB) {
+       *RamMiB = Cfg.CsmRamMiB;
+     }
+     CopyMem (IsoName, Cfg.CsmIsoName, 63u);
+@@ -3014,7 +3014,7 @@
+     H->TsoActive ? "HW-TSO" : "DMB",
+     WantHwMmu ? "EL1" : "SoftTLB"
+     );
+-  Info.RamKiB = (UINT32)(RamBytes / 1024ULL);
++  Info.RamKiB = ((RamBytes / 1024ULL) > 0xFFFFFFFFULL) ? 0xFFFFFFFFu : (UINT32)(RamBytes / 1024ULL);
+   AsciiSPrint (Info.PrimaryMaster, sizeof (Info.PrimaryMaster), "%a",
+                H->BootFromUsbHdd ? "USB BlockIo HDD" : "64MB Virtual SATA");
+   AsciiSPrint (Info.PrimarySlave, sizeof (Info.PrimarySlave), "%a", ModeStr);
+@@ -3081,7 +3081,8 @@
+   UINT64                 RamBytes = 0;
+   UINTN                  ScratchBytes = 16u * 1024u * 1024u + CsmJitContextBytes () +
+                                           GXP_NCPU * ALIGN_VALUE (sizeof (CSM_AP_VCPU), EFI_PAGE_SIZE);
+-  UINT32                 TryMiB[5];
++  UINT32                 TryMiB[6];
++  UINTN                  TryCount = 0;
+   UINTN                  I;
+   CSM_EXIT_REASON        ExitReason;
+ 
+@@ -3154,8 +3155,18 @@
+                    &H->CsmBootDeviceOrder, &H->CsmNicEnable, &H->CsmPxeEnable,
+                    &H->CsmAudioEnable, &H->CsmUsbEnable, &H->ExternalUsbBoot,
+                    &H->FullHeightScale);
++#ifndef G7_GUEST_RAM_MIB
++#define G7_GUEST_RAM_MIB CSM_GUEST_RAM_DEFAULT_MIB
++#endif
+   BootMode = CSM_BOOT_LEGACY_BIOS;
+-  ReqRamMiB = 2048u;
++  if (ReqRamMiB < G7_GUEST_RAM_MIB) {
++    ReqRamMiB = G7_GUEST_RAM_MIB;
++  }
++  if (ReqRamMiB > CSM_GUEST_RAM_MAX_MIB) {
++    ReqRamMiB = CSM_GUEST_RAM_MAX_MIB;
++  }
++  // Size ScratchBuf with explicit SMC CodePageBmp headroom for up to 16 GiB RAM.
++  ScratchBytes += ((UINTN)ReqRamMiB * 32u) + (1u * 1024u * 1024u);
+   // This profile requires a separate trampoline slot for each worker.
+   ReqVcpus = MIN (GXP_NCPU, EFI_PAGE_SIZE / sizeof (UEFI_AP_BOOT_BLOCK));
+   WantHwMmu = TRUE;
+@@ -3361,13 +3372,18 @@
+   // VRAM, Scratch & 64 MiB virtual SATA HDD
+   EFI_PHYSICAL_ADDRESS  RamAllocAddr  = 0;
+   UINT64                RamAllocBytes = 0;
+-  // Glass7 NT6. Never retry with more memory than requested.
+-  TryMiB[0] = ReqRamMiB;
+-  TryMiB[1] = 1536u;
+-  TryMiB[2] = 512u;
+-  TryMiB[3] = 384u;
+-  TryMiB[4] = 256u;
+-  for (I = 0; I < 2u; I++) {
++  // Glass7 HighMem: configurable 4096 / 8192 / 16384 MiB guest RAM with
++  // strictly non-increasing fallback ladder (never retry with more than requested).
++  {
++    STATIC CONST UINT32  kFallbackMiB[] = { 16384u, 8192u, 4096u, 2048u, 1536u };
++    TryMiB[TryCount++] = ReqRamMiB;
++    for (UINTN k = 0; k < ARRAY_SIZE (kFallbackMiB) && TryCount < ARRAY_SIZE (TryMiB); k++) {
++      if (kFallbackMiB[k] < ReqRamMiB) {
++        TryMiB[TryCount++] = kFallbackMiB[k];
++      }
++    }
++  }
++  for (I = 0; I < TryCount; I++) {
+     UINT64  Want = (UINT64)TryMiB[I] * 1024ULL * 1024ULL;
+     if (!EFI_ERROR (gBS->AllocatePages (AllocateAnyPages, EfiBootServicesData,
+                                         EFI_SIZE_TO_PAGES (Want + 0x200000ULL), &RamAllocAddr))) {

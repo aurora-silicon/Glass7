@@ -327,6 +327,59 @@ static uint32_t g72m_evict_one_lru(void)
     return G7_2D_OK;
 }
 
+/* Idle-GPU ascending-offset in-place pool compaction (matches g7_2d_submit.c). */
+static void g72m_compact_pool(void)
+{
+    uint8_t order[G7_2D_MAX_SURFACES];
+    uint32_t cnt = 0u;
+    uint32_t cursor = 0u;
+    uint8_t *pool_base = (uint8_t *)g_2d_mtl_pool.contents;
+
+    for (uint32_t i = 0u; i < G7_2D_MAX_SURFACES; ++i) {
+        if (g_2d_mtl.surfaces[i].in_use && g_2d_mtl.surfaces[i].resident) {
+            uint32_t start = g_2d_mtl.surfaces[i].pool_page_start;
+            uint32_t j = cnt;
+            while (j > 0u &&
+                   g_2d_mtl.surfaces[order[j - 1u]].pool_page_start > start) {
+                order[j] = order[j - 1u];
+                j--;
+            }
+            order[j] = (uint8_t)i;
+            cnt++;
+        }
+    }
+
+    for (uint32_t i = 0u; i < cnt; ++i) {
+        struct g72m_surface_slot *s = &g_2d_mtl.surfaces[order[i]];
+        if (s->pool_page_start > cursor) {
+            uint64_t bytes = g72m_surf_byte_size(s->height, s->pitch);
+            if (!s->cpu_dirty && bytes > 0u) {
+                memmove(pool_base + (size_t)cursor * (size_t)G72M_PAGE_SIZE,
+                        pool_base + (size_t)s->pool_page_start * (size_t)G72M_PAGE_SIZE,
+                        (size_t)bytes);
+            }
+            s->pool_page_start = cursor;
+        }
+        cursor += s->pool_page_count;
+    }
+
+    for (uint32_t i = 0u; i < cursor; ++i)
+        g_2d_mtl.pool_page_used[i] = 1u;
+    for (uint32_t i = cursor; i < G72M_POOL_PAGES; ++i)
+        g_2d_mtl.pool_page_used[i] = 0u;
+    g_2d_mtl.pool_pages_used = cursor;
+}
+
+static uint32_t g72m_count_resident_surfaces(void)
+{
+    uint32_t cnt = 0u;
+    for (uint32_t i = 0u; i < G7_2D_MAX_SURFACES; ++i) {
+        if (g_2d_mtl.surfaces[i].in_use && g_2d_mtl.surfaces[i].resident)
+            cnt++;
+    }
+    return cnt;
+}
+
 static uint32_t g72m_ensure_resident(uint32_t slot_idx, int need_upload_if_dirty)
 {
     struct g72m_surface_slot *s = &g_2d_mtl.surfaces[slot_idx];
@@ -334,10 +387,36 @@ static uint32_t g72m_ensure_resident(uint32_t slot_idx, int need_upload_if_dirty
 
     if (!s->resident) {
         uint32_t start = 0u;
+        int compacted = 0;
         while (!g72m_pool_find_run(need_pages, &start)) {
-            uint32_t err = g72m_evict_one_lru();
-            if (err != G7_2D_OK)
-                return err;
+            uint32_t free_pages = G72M_POOL_PAGES - g_2d_mtl.pool_pages_used;
+            uint32_t compact_thresh = need_pages + (need_pages >> 1u) + 128u;
+            /* Avoid thrashing synchronous full-pool memmoves near saturation:
+             * only compact proactively when fragmented free space has clear
+             * headroom and at least 2 resident surfaces; otherwise evict LRU. */
+            if (!compacted &&
+                free_pages >= compact_thresh &&
+                g72m_count_resident_surfaces() >= 2u) {
+                g72m_compact_pool();
+                compacted = 1;
+                continue;
+            }
+            {
+                uint32_t prev_err = g_2d_mtl.last_err;
+                uint32_t err = g72m_evict_one_lru();
+                if (err != G7_2D_OK) {
+                    /* Last-resort compaction if all remaining surfaces are pinned
+                     * but fragmented free pages can still satisfy need_pages. */
+                    if (err == G7_2D_ERR_POOL_FULL && !compacted && free_pages >= need_pages) {
+                        g_2d_mtl.last_err = prev_err;
+                        g72m_compact_pool();
+                        compacted = 1;
+                        continue;
+                    }
+                    return err;
+                }
+                compacted = 0;
+            }
         }
         g72m_pool_mark_pages(start, need_pages, 1u);
         s->pool_page_start = start;
@@ -1451,6 +1530,33 @@ uint32_t g7_metal_2d_sync(uint32_t sync_op, uint32_t sync_arg,
                           const void *desc_page, uint32_t desc_bytes)
 {
     return g7_2d_metal_sync(sync_op, sync_arg, desc_page, desc_bytes);
+}
+
+/* Shared-surface coherency handoff for Render3D v2 <-> Accel2D compositing.
+ * Returns 0 cleanly if surf_id is not yet resident/registered in Accel2D
+ * (guest RAM/VRAM is already authoritative), or -1 on fatal/readback error. */
+int g7_metal_2d_sync_shared_surface(uint32_t surf_id, uint32_t to_cpu)
+{
+    if (surf_id == 0u)
+        return 0;
+    if (g_2d_mtl.faulted)
+        return -1;
+    if (!g_2d_mtl.initialized || g_2d_mtl.closed)
+        return 0;
+    int slot = g72m_find_surface_slot(surf_id);
+    if (slot < 0)
+        return 0;
+    if (to_cpu != 0u) {
+        uint32_t err = g72m_readback_surface((uint32_t)slot);
+        if (err != G7_2D_OK)
+            return -1;
+        g_2d_mtl.sync_ops++;
+        return 0;
+    }
+    g_2d_mtl.surfaces[slot].cpu_dirty = 1u;
+    g_2d_mtl.surfaces[slot].gpu_dirty = 0u;
+    g_2d_mtl.sync_ops++;
+    return 0;
 }
 
 uint32_t g7_metal_2d_is_faulted(void)
