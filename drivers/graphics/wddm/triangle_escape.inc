@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT
- * RAM-only V2. Post returns after the doorbell is accepted. Collect is
+ * RAM-only V3. Post returns after the doorbell is accepted. Collect is
  * a separate escape, with the caller's fence and process checked before
  * reading or releasing a slot. Never hold the MMIO lock during a wait. */
 #include "triangle.h"
@@ -19,7 +19,7 @@ static NTSTATUS G7Escape(IN_CONST_HANDLE hAdapter, IN_CONST_PDXGKARG_ESCAPE e) {
     G7_TRI_COMMAND cmd = *(const G7_TRI_COMMAND *)e->pPrivateDriverData;
     if (cmd.magic != G7_TRI_ID) return STATUS_INVALID_PARAMETER;
     if (submit) {
-        if (cmd.sequence || !cmd.count || cmd.count > G7_TRI_BATCH || (cmd.color >> 24) != 255u)
+        if (!G7_TRI_PROGRAM_OK(&cmd) || cmd.sequence || !cmd.count || cmd.count > G7_TRI_BATCH || (cmd.color >> 24) != 255u)
             return STATUS_INVALID_PARAMETER;
         for (UINT i = 0; i < cmd.count * 3u; ++i)
             if (!G7_TRI_XY_OK(cmd.xy[i])) return STATUS_INVALID_PARAMETER;
@@ -33,12 +33,17 @@ static NTSTATUS G7Escape(IN_CONST_HANDLE hAdapter, IN_CONST_PDXGKARG_ESCAPE e) {
         if (InterlockedCompareExchange(&a->triLock, 1, 0) == 0) {
             NTSTATUS result = STATUS_NOT_SUPPORTED;
             if (TRI_READ(G7_TRI_BASE) == G7_TRI_ID) {
-                if (submit) {
+                if (submit && cmd.program && TRI_READ(G7_TRI_PROGRAM) != cmd.program) {
+                    result = STATUS_NOT_SUPPORTED;
+                } else if (submit) {
                     UINT next = TRI_READ(G7_TRI_REQUEST) + 1u;
                     result = STATUS_DEVICE_BUSY;
                     if (next && next <= G7_TRI_MAX_FENCES && TRI_READ(G7_TRI_AVAILABLE) >= cmd.count) {
                         TRI_WRITE(G7_TRI_COUNT, cmd.count);
                         TRI_WRITE(G7_TRI_COLOR, cmd.color);
+                        TRI_WRITE(G7_TRI_PROGRAM, cmd.program);
+                        TRI_WRITE(G7_TRI_DIFFUSE, cmd.diffuse);
+                        TRI_WRITE(G7_TRI_ADD, cmd.add);
                         for (UINT i = 0; i < cmd.count * 3u; ++i)
                             TRI_WRITE(G7_TRI_XY + i * 4u, cmd.xy[i]);
                         TRI_WRITE(G7_TRI_REQUEST, next);

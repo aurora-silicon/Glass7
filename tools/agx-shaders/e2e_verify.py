@@ -686,8 +686,11 @@ def run_e2e(
     # Cross-check exact tools/d3dprobe math via independent SM 2.0 evaluator!
     vs_eval = pkg.evaluate_d3d9_program(
         d3dprobe_vs,
-        inputs={"POSITION0": (-0.5, 0.5, 0.0, 1.0), "COLOR0": (0.125, 0.25, 0.50, 1.0)},
+        inputs={"POSITION0": (-1.0, 1.0, 0.0, 1.0), "COLOR0": (0.125, 0.25, 0.50, 1.0)},
+        consts={0: (0.5, 0.5, 1.0, 1.0)},
     )
+    if vs_eval["oPos"] != (-0.5, 0.5, 0.0, 1.0):
+        raise RuntimeError("d3dprobe vertex scale was lost")
     ps_eval = pkg.evaluate_d3d9_program(
         d3dprobe_ps,
         inputs={"COLOR0": vs_eval["oD0"]},

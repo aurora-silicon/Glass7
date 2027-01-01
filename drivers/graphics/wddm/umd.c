@@ -111,6 +111,7 @@ void *memmove(void *dst, const void *src, size_t n) {
 #include "umd_caps.inc"
 #ifdef G7_LAB_PS20
 #include "umd_ps.inc"
+#include "umd_vs.inc"
 #include "umd_depth.inc"
 #endif
 #include "umd_resource.inc"
@@ -127,6 +128,7 @@ static HRESULT APIENTRY G7UmdUnsupSetPixelShaderConstI(HANDLE h, CONST D3DDDIARG
 static HRESULT APIENTRY G7UmdUnsupSetPixelShaderConstB(HANDLE h, CONST D3DDDIARG_SETPIXELSHADERCONSTB *a, CONST BOOL *b) {
     (void)h; (void)a; (void)b; return D3DDDIERR_NOTAVAILABLE;
 }
+#ifndef G7_LAB_PS20
 static HRESULT APIENTRY G7UmdUnsupCreateVertexShaderFunc(HANDLE h, D3DDDIARG_CREATEVERTEXSHADERFUNC *a, CONST UINT *b) {
     (void)h; (void)a; (void)b; return D3DDDIERR_NOTAVAILABLE;
 }
@@ -136,12 +138,15 @@ static HRESULT APIENTRY G7UmdUnsupDeleteVertexShaderFunc(HANDLE h, HANDLE a) {
 static HRESULT APIENTRY G7UmdUnsupSetVertexShaderConst(HANDLE h, CONST D3DDDIARG_SETVERTEXSHADERCONST *a, CONST VOID *b) {
     (void)h; (void)a; (void)b; return D3DDDIERR_NOTAVAILABLE;
 }
+#endif
 static HRESULT APIENTRY G7UmdUnsupSetVertexShaderConstI(HANDLE h, CONST D3DDDIARG_SETVERTEXSHADERCONSTI *a, CONST INT *b) {
     (void)h; (void)a; (void)b; return D3DDDIERR_NOTAVAILABLE;
 }
+#ifndef G7_LAB_PS20
 static HRESULT APIENTRY G7UmdUnsupSetVertexShaderConstB(HANDLE h, CONST D3DDDIARG_SETVERTEXSHADERCONSTB *a, CONST BOOL *b) {
     (void)h; (void)a; (void)b; return D3DDDIERR_NOTAVAILABLE;
 }
+#endif
 static HRESULT APIENTRY G7UmdUnsupDrawRectPatch(HANDLE h, CONST D3DDDIARG_DRAWRECTPATCH *a, CONST D3DDDIRECTPATCH_INFO *b, CONST FLOAT *c) {
     (void)h; (void)a; (void)b; (void)c; return D3DDDIERR_NOTAVAILABLE;
 }
@@ -157,6 +162,7 @@ static HRESULT APIENTRY G7UmdUnsupUpdatePalette(HANDLE h, CONST D3DDDIARG_UPDATE
 static HRESULT APIENTRY G7UmdUnsupSetPalette(HANDLE h, CONST D3DDDIARG_SETPALETTE *a) {
     (void)h; (void)a; return D3DDDIERR_NOTAVAILABLE;
 }
+#ifndef G7_LAB_PS20
 static HRESULT APIENTRY G7UmdUnsupMultiplyTransform(HANDLE h, CONST D3DDDIARG_MULTIPLYTRANSFORM *a) {
     (void)h; (void)a; return D3DDDIERR_NOTAVAILABLE;
 }
@@ -166,6 +172,7 @@ static HRESULT APIENTRY G7UmdUnsupSetTransform(HANDLE h, CONST D3DDDIARG_SETTRAN
 static HRESULT APIENTRY G7UmdUnsupSetMaterial(HANDLE h, CONST D3DDDIARG_SETMATERIAL *a) {
     (void)h; (void)a; return D3DDDIERR_NOTAVAILABLE;
 }
+#endif
 static HRESULT APIENTRY G7UmdUnsupSetLight(HANDLE h, CONST D3DDDIARG_SETLIGHT *a, CONST D3DDDI_LIGHT *b) {
     (void)h; (void)a; (void)b; return D3DDDIERR_NOTAVAILABLE;
 }
@@ -339,6 +346,10 @@ static HRESULT APIENTRY G7UmdDestroyDevice(HANDLE hDevice) {
         (void)G7UmdDestroyResource(hDevice, (HANDLE)dev->resources);
     while (dev->shaders)
         (void)G7UmdDeletePixelShader(hDevice, (HANDLE)dev->shaders);
+#ifdef G7_LAB_PS20
+    while (dev->vshaders)
+        (void)G7UmdDeleteVertexShaderFunc(hDevice, (HANDLE)dev->vshaders);
+#endif
     while (dev->vdecls)
         (void)G7UmdDeleteVertexShaderDecl(hDevice, (HANDLE)dev->vdecls);
     while (dev->queries)
@@ -430,12 +441,21 @@ static HRESULT APIENTRY G7UmdCreateDevice(HANDLE hAdapter, D3DDDIARG_CREATEDEVIC
     f->pfnClear = G7UmdClear;
     f->pfnUpdatePalette = G7UmdUnsupUpdatePalette;
     f->pfnSetPalette = G7UmdUnsupSetPalette;
+#ifdef G7_LAB_PS20
+    f->pfnSetVertexShaderConst = G7UmdSetVertexShaderConst;
+    f->pfnMultiplyTransform = G7UmdMultiplyTransform;
+    f->pfnSetTransform = G7UmdSetTransform;
+    f->pfnSetViewport = G7UmdSetViewport;
+    f->pfnSetZRange = G7UmdSetZRange;
+    f->pfnSetMaterial = G7UmdSetMaterial;
+#else
     f->pfnSetVertexShaderConst = G7UmdUnsupSetVertexShaderConst;
     f->pfnMultiplyTransform = G7UmdUnsupMultiplyTransform;
     f->pfnSetTransform = G7UmdUnsupSetTransform;
     f->pfnSetViewport = G7UmdSetViewport;
     f->pfnSetZRange = G7UmdSetZRange;
     f->pfnSetMaterial = G7UmdUnsupSetMaterial;
+#endif
     f->pfnSetLight = G7UmdUnsupSetLight;
     f->pfnCreateLight = G7UmdUnsupCreateLight;
     f->pfnDestroyLight = G7UmdUnsupDestroyLight;
@@ -448,14 +468,23 @@ static HRESULT APIENTRY G7UmdCreateDevice(HANDLE hAdapter, D3DDDIARG_CREATEDEVIC
     f->pfnSetDisplayMode = G7UmdSetDisplayMode;
     f->pfnPresent = G7UmdPresent;
     f->pfnFlush = G7UmdFlush;
+#ifdef G7_LAB_PS20
+    f->pfnCreateVertexShaderFunc = G7UmdCreateVertexShaderFunc;
+    f->pfnDeleteVertexShaderFunc = G7UmdDeleteVertexShaderFunc;
+#else
     f->pfnCreateVertexShaderFunc = G7UmdUnsupCreateVertexShaderFunc;
     f->pfnDeleteVertexShaderFunc = G7UmdUnsupDeleteVertexShaderFunc;
+#endif
     f->pfnSetVertexShaderFunc = G7UmdSetVertexShaderFunc;
     f->pfnCreateVertexShaderDecl = G7UmdCreateVertexShaderDecl;
     f->pfnDeleteVertexShaderDecl = G7UmdDeleteVertexShaderDecl;
     f->pfnSetVertexShaderDecl = G7UmdSetVertexShaderDecl;
     f->pfnSetVertexShaderConstI = G7UmdUnsupSetVertexShaderConstI;
+#ifdef G7_LAB_PS20
+    f->pfnSetVertexShaderConstB = G7UmdSetVertexShaderConstB;
+#else
     f->pfnSetVertexShaderConstB = G7UmdUnsupSetVertexShaderConstB;
+#endif
     f->pfnSetScissorRect = G7UmdSetScissorRect;
     f->pfnSetStreamSource = G7UmdSetStreamSource;
     f->pfnSetStreamSourceFreq = G7UmdSetStreamSourceFreq;

@@ -673,6 +673,12 @@ int g7_agx_run_selftest(void)
     g7_agx_log("render-init", (uint32_t)rc, st.verified_pages, (uint32_t)st.last_upstream_status);
     if (rc || pool.fault || st.verified_pages != G7R_TOTAL_USER_PAGES) return -5;
 
+#ifdef G7_PINNED_SM2
+    triangle_data = b.data_cpu;
+    triangle_uniforms(0, 0);
+    for (unsigned i = 0; i < 3u; i++) v[i].pos_bits[1] ^= 0x80000000u;
+    g7_agx_log("sm2-ready", 0x45a7c745u, 0x82959365u, 0x47845f2eu);
+#endif
     volatile const uint32_t *out = b.color_cpu;
     for (unsigned pass = 0; pass < 2u; pass++) {
         uint32_t fg = pass ? UINT32_C(0xff0000ff) : UINT32_C(0xffff0000);

@@ -12,7 +12,7 @@ def require(condition, detail):
         raise ValueError(detail)
 
 
-def triangle_evidence(lines, log, physical, require_queue=False):
+def triangle_evidence(lines, log, physical, require_queue=False, require_sm2=False):
     """Match each D3DCHECK result to independently recorded host completions."""
     if physical:
         # Firmware writes the three g7_agx_log arguments in hex. The
@@ -106,6 +106,47 @@ def triangle_evidence(lines, log, physical, require_queue=False):
     for seq, (actual, ref) in enumerate(zip(events, expected), 1):
         require(actual == (seq, *ref), f"GPU coverage mismatch on draw {seq}")
 
+    # This is the only batch that takes unscaled vertices and unshaded
+    # colors. Check the input record as well as the independent full-mask
+    # and color comparison above. The Metal stand-in cannot certify AGX.
+    sm2 = {}
+    if require_sm2:
+        seq = len(events) - 1
+        # The two triangles must span *all* of clip space on input.
+        # Screen-space vertices sent after an earlier CPU multiply fail here.
+        xy_hash = 2166136261
+        for x, y in ((-1, 1), (1, 1), (1, -1), (-1, 1), (1, -1), (-1, -1)):
+            packed = (x + 1) * 1024 | ((y + 1) * 1024 << 16)
+            xy_hash = ((xy_hash ^ packed) * 16777619) & 0xffffffff
+        require(queue and events[-2][1:] == triangle(pink, 32, 32, 64, None),
+                "missing SM2 output batch")
+        if physical:
+            ready = b"[G7AGX] sm2-ready 45A7C745 82959365 47845F2E"
+            inputs = b"[G7AGX] sm2-input "
+            input_record = inputs + f"{seq:X} 6 {xy_hash:X}".encode()
+            marker = b"[G7AGX] sm2-draw "
+            record = marker + f"{seq:X} 204080 C04000".encode()
+            require(log.count(b"[G7AGX] sm2-ready ") == 1 and ready in log
+                    and log.index(ready) < log.index(b"[G7AGX] render-pass "),
+                    "missing pinned shader initialization")
+            require(re.search(rb"\[G7AGX\] tri-result FFDF8080 1000 [0-9A-F]+\r?\n" +
+                              re.escape(record) + rb"\r?\n", log), "SM2 readback mismatch")
+        else:
+            inputs = b"[G7INPUT] "
+            input_record = inputs + f"fence={seq} vertices=6 xy={xy_hash:08x}".encode()
+            marker = b"[G7SM2] "
+            record = marker + f"fence={seq} diffuse=00204080 add=00c04000".encode()
+        require(log.count(inputs) == 1 and input_record in log.splitlines(),
+                "unexpected pre-transform vertex data")
+        require(log.count(marker) == 1 and record in log.splitlines(),
+                "missing or duplicated native SM2 draw")
+        for key, expected_value in (("fence", str(seq)), ("mask", f"0x{events[-2][3]:08X}")):
+            prefix = f"d3d9_shader_{key}="
+            require([line for line in lines if line.startswith(prefix)] == [prefix + expected_value],
+                    f"shader {key} differs between Windows and host")
+        sm2["sm2"] = dict(sequence=seq, input_xy=f"{xy_hash:08X}", pixels=events[-2][2], mask=f"{events[-2][3]:08X}",
+                          color="FFDF8080", native_agx=physical)
+
     results = {}
     for api, seq in (("d3d9", 1), ("d3d9ex", 2)):
         prefix = f"D3DCHECK {api}_native "
@@ -120,10 +161,12 @@ def triangle_evidence(lines, log, physical, require_queue=False):
                 f"{api} coverage or host completion mismatch")
         results[api] = dict(sequence=int(s), color=c, pixels=int(n), mask=h)
     return dict(renderer="g15c-ta-fs" if physical else "host-metal",
-                verified_draws=len(events), draws=results, **({"queue": queue} if queue else {}))
+                verified_draws=len(events), draws=results, **sm2, **({"queue": queue} if queue else {}))
 
 
-def check(guest, bench=None, board=None, previous=None, *, native=False, require_queue=False, combined=False):
+def check(guest, bench=None, board=None, previous=None, *, native=False, require_queue=False,
+          combined=False, require_sm2=False):
+    require_queue = require_queue or require_sm2
     native = native or require_queue or combined
     raw = guest.read_bytes()
     lines = [line.strip() for line in raw.decode("ascii").splitlines()]
@@ -263,6 +306,22 @@ def check(guest, bench=None, board=None, previous=None, *, native=False, require
             created = [hr("d3d9_" + stage + "_hr") for stage in ("vdecl", "vs", "ps")]
             details["shader_verified"] = (details["passed"] and details["d3d9_shader"]["passed"]
                                           and created == ["0x00000000"] * 3 and flag("d3d9_shader_ok"))
+        caps = [line for line in lines if line.startswith("D3DCHECK d3d9_caps ")]
+        vp = [row for row in lines if row.startswith(("D3DCHECK d3d9_dev ", "D3DCHECK d3d9ex_dev "))]
+        # G7D3D also flags the g7umd.dll name as a software renderer,
+        # even when both probes explicitly obtain HWVP. Keep that separate
+        # heuristic intact. Require no software VP retries in either probe.
+        if any(line.startswith("d3d9_shader_branches=") for line in lines):
+            details["static_branches"] = number("d3d9_shader_branches")
+        details["hwvp_verified"] = (
+            len(vp) == 2 and all(row.startswith(f"D3DCHECK {api}_dev hw_hr=0x00000000 ")
+                                 and " sw_hr=0xFFFFFFFF ok=1 vp=hw" in row
+                                 for row, api in zip(vp, ("d3d9", "d3d9ex"))) and
+            details["shader_verified"]
+            and details.get("static_branches") == 2
+            and details["d3d9_dev_sw_hr"] == details["d3d9ex_dev_sw_hr"] == "0xFFFFFFFF"
+            and details["d3d9_dev_hw_hr"] == details["d3d9ex_dev_hw_hr"] == "0x00000000"
+            and len(caps) == 1 and " hwrast=1 hwtnl=1 vs=2.0 ps=2.0 " in caps[0])
         if any(line.startswith("d3d9_linear_") for line in lines):
             details["linear_verified"] = (details["passed"] and hr("d3d9_linear_hr") == "0x00000000"
                                           and number("d3d9_linear_px_match") == 7)
@@ -306,8 +365,10 @@ def check(guest, bench=None, board=None, previous=None, *, native=False, require
         require(board, "combined mode requires a physical RAM receipt")
     if native:
         require(board or bench, "native results require a board or Metal log")
-        result["triangles"] = triangle_evidence(lines, data, bool(board), require_queue or combined)
+        result["triangles"] = triangle_evidence(lines, data, bool(board), require_queue or combined, require_sm2)
         result["passed"] &= result.get("direct3d", {}).get("shader_verified", False)
+        if require_sm2:
+            result["passed"] &= result.get("direct3d", {}).get("hwvp_verified", False)
     return result
 
 
@@ -324,12 +385,16 @@ if __name__ == "__main__":
                         help="require all ten native masks and both Windows draw receipts")
     parser.add_argument("--require-d3d", action="store_true",
                         help="also require system D3D9 and 9Ex drawing on the WDDM adapter")
+    parser.add_argument("--require-hwvp", action="store_true",
+                        help="require HWVP on both HAL devices, SM2 readback and both static branch results")
+    parser.add_argument("--require-sm2", action="store_true",
+                        help="also require matching Metal or physical G15C shader job and coverage")
     parser.add_argument("--require-shader", action="store_true",
                         help="also require shader creation, rendering, readback and presentation")
     parser.add_argument("--require-aero", action="store_true",
                         help="also require D3D, shader pixels, composition and visible glass")
     parser.add_argument("--require-queue", action="store_true",
-                        help="require a verified V2 native queue run")
+                        help="require verified batched native queue submissions")
     parser.add_argument("--require-combined", action="store_true",
                         help="require physical GPU queue and verified desktop conversion in the same boot")
     parser.add_argument("--require-stress", action="store_true",
@@ -340,7 +405,10 @@ if __name__ == "__main__":
         parser.error("--board and --previous must be supplied together")
     try:
         result = check(args.guest, args.bench, args.board, args.previous, native=args.require_native,
-                       require_queue=args.require_queue, combined=args.require_combined)
+                       require_queue=args.require_queue, combined=args.require_combined,
+                       require_sm2=args.require_sm2)
+        if args.require_hwvp:
+            result["passed"] &= result.get("direct3d", {}).get("hwvp_verified", False)
         if args.require_d3d or args.require_shader or args.require_aero:
             result["passed"] &= result.get("direct3d", {}).get("passed", False)
         if args.require_depth:

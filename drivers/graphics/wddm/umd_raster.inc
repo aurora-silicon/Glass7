@@ -1,5 +1,42 @@
 /* Software fixed-function D3D9 rasterizer, pipeline state, queries, and state blocks. */
 
+#ifdef G7_LAB_PS20
+static void umd_matrix_identity(D3DMATRIX *m) {
+    umd_zero(m, sizeof(*m));
+    m->_11 = 1.0f;
+    m->_22 = 1.0f;
+    m->_33 = 1.0f;
+    m->_44 = 1.0f;
+}
+
+static void umd_matrix_mul(const D3DMATRIX *a, const D3DMATRIX *b, D3DMATRIX *out) {
+    D3DMATRIX r;
+    for (UINT row = 0u; row < 4u; row++) {
+        for (UINT col = 0u; col < 4u; col++) {
+            r.m[row][col] = a->m[row][0] * b->m[0][col] +
+                            a->m[row][1] * b->m[1][col] +
+                            a->m[row][2] * b->m[2][col] +
+                            a->m[row][3] * b->m[3][col];
+        }
+    }
+    *out = r;
+}
+
+static void umd_vec4_mul_matrix(const FLOAT v[4], const D3DMATRIX *m, FLOAT out[4]) {
+    FLOAT r[4];
+    for (UINT col = 0u; col < 4u; col++) {
+        r[col] = v[0] * m->m[0][col] +
+                 v[1] * m->m[1][col] +
+                 v[2] * m->m[2][col] +
+                 v[3] * m->m[3][col];
+    }
+    out[0] = r[0];
+    out[1] = r[1];
+    out[2] = r[2];
+    out[3] = r[3];
+}
+#endif
+
 static void g7_umd_init_state(G7_PIPELINE_STATE *st) {
     umd_zero(st, sizeof(*st));
 
@@ -8,6 +45,11 @@ static void g7_umd_init_state(G7_PIPELINE_STATE *st) {
     st->rs[D3DDDIRS_SHADEMODE] = D3DSHADE_GOURAUD;
 #ifdef G7_LAB_PS20
     st->rs[D3DDDIRS_ZWRITEENABLE] = TRUE;
+    st->rs[D3DDDIRS_CLIPPING] = TRUE;
+    st->rs[D3DDDIRS_LIGHTING] = TRUE;
+    umd_matrix_identity(&st->world);
+    umd_matrix_identity(&st->view);
+    umd_matrix_identity(&st->proj);
 #else
     st->rs[D3DDDIRS_ZWRITEENABLE] = FALSE;
 #endif
@@ -273,6 +315,26 @@ static HRESULT APIENTRY G7UmdCreateVertexShaderDecl(HANDLE hDevice,
     vd->magic = G7_MAGIC_VDECL;
     vd->count = pData->NumVertexElements;
     for (UINT i = 0u; i < pData->NumVertexElements; i++) {
+#ifdef G7_LAB_PS20
+        if (pElements[i].Stream == 0xFFu && pElements[i].Type == D3DDECLTYPE_UNUSED) {
+            vd->count = i;
+            break;
+        }
+        if (pElements[i].Method != D3DDECLMETHOD_DEFAULT) {
+            umd_free(vd);
+            return D3DDDIERR_NOTAVAILABLE;
+        }
+        if (pElements[i].Type != D3DDECLTYPE_FLOAT1 &&
+            pElements[i].Type != D3DDECLTYPE_FLOAT2 &&
+            pElements[i].Type != D3DDECLTYPE_FLOAT3 &&
+            pElements[i].Type != D3DDECLTYPE_FLOAT4 &&
+            pElements[i].Type != D3DDECLTYPE_D3DCOLOR &&
+            pElements[i].Type != D3DDECLTYPE_SHORT2 &&
+            pElements[i].Type != D3DDECLTYPE_SHORT4) {
+            umd_free(vd);
+            return D3DDDIERR_NOTAVAILABLE;
+        }
+#endif
         if (pElements[i].Stream >= G7_MAX_STREAMS) {
             umd_free(vd);
             return D3DDDIERR_NOTAVAILABLE;
@@ -349,12 +411,165 @@ static HRESULT APIENTRY G7UmdDeleteVertexShaderDecl(HANDLE hDevice, HANDLE hShad
     return D3DDDIERR_INVALIDHANDLE;
 }
 
+#ifdef G7_LAB_PS20
+static HRESULT APIENTRY G7UmdCreateVertexShaderFunc(HANDLE hDevice,
+                                                    D3DDDIARG_CREATEVERTEXSHADERFUNC *pData,
+                                                    CONST UINT *pCode) {
+    G7_DEVICE *dev = umd_get_device(hDevice);
+    if (!dev || !pData || !pCode || !pData->Size || (pData->Size % sizeof(UINT)) != 0u)
+        return E_INVALIDARG;
+    if (pData->Size > UMD_VS_MAX_WORDS * sizeof(UINT))
+        return D3DDDIERR_NOTAVAILABLE;
+
+    G7_VERTEX_SHADER *vs = (G7_VERTEX_SHADER *)umd_alloc(sizeof(*vs) + pData->Size);
+    if (!vs)
+        return E_OUTOFMEMORY;
+
+    vs->magic = G7_MAGIC_VSHADER;
+    vs->words = pData->Size / sizeof(UINT);
+    umd_copy(vs->code, pCode, pData->Size);
+    if (!umd_vs_validate_and_parse(vs)) {
+        vs->magic = 0u;
+        umd_free(vs);
+        return D3DDDIERR_NOTAVAILABLE;
+    }
+
+    vs->next = dev->vshaders;
+    dev->vshaders = vs;
+    pData->ShaderHandle = (HANDLE)vs;
+    return S_OK;
+}
+
+static HRESULT APIENTRY G7UmdDeleteVertexShaderFunc(HANDLE hDevice, HANDLE hShader) {
+    G7_DEVICE *dev = umd_get_device(hDevice);
+    if (!dev)
+        return E_INVALIDARG;
+    if (!hShader)
+        return S_OK;
+
+    G7_VERTEX_SHADER **pp = &dev->vshaders;
+    while (*pp) {
+        if ((HANDLE)(*pp) == hShader && (*pp)->magic == G7_MAGIC_VSHADER) {
+            G7_VERTEX_SHADER *vs = *pp;
+            *pp = vs->next;
+            if (dev->state.vs == vs)
+                dev->state.vs = NULL;
+            for (G7_STATEBLOCK *sb = dev->stateblocks; sb; sb = sb->next) {
+                if (sb->state.vs == vs)
+                    sb->state.vs = NULL;
+            }
+            vs->magic = 0u;
+            umd_free(vs);
+            return S_OK;
+        }
+        pp = &(*pp)->next;
+    }
+    return D3DDDIERR_INVALIDHANDLE;
+}
+
+static HRESULT APIENTRY G7UmdSetVertexShaderFunc(HANDLE hDevice, HANDLE hShader) {
+    G7_DEVICE *dev = umd_get_device(hDevice);
+    if (!dev)
+        return E_INVALIDARG;
+    if (!hShader) {
+        umd_edit_state(dev)->vs = NULL;
+        return S_OK;
+    }
+    G7_VERTEX_SHADER *vs = umd_find_vshader(dev, hShader);
+    if (!vs)
+        return D3DDDIERR_INVALIDHANDLE;
+    umd_edit_state(dev)->vs = vs;
+    return S_OK;
+}
+
+static HRESULT APIENTRY G7UmdSetVertexShaderConst(HANDLE hDevice,
+                                                  CONST D3DDDIARG_SETVERTEXSHADERCONST *pData,
+                                                  CONST VOID *pValues) {
+    G7_DEVICE *dev = umd_get_device(hDevice);
+    if (!dev || !pData)
+        return E_INVALIDARG;
+    if (pData->Count == 0u)
+        return (pData->Register <= G7_MAX_VS_CONSTS) ? S_OK : E_INVALIDARG;
+    if (!pValues || pData->Register >= G7_MAX_VS_CONSTS ||
+        pData->Count > G7_MAX_VS_CONSTS - pData->Register)
+        return E_INVALIDARG;
+    G7_PIPELINE_STATE *st = umd_edit_state(dev);
+    umd_copy(st->vs_constants[pData->Register], pValues,
+             (SIZE_T)pData->Count * sizeof(st->vs_constants[0]));
+    return S_OK;
+}
+
+static HRESULT APIENTRY G7UmdSetVertexShaderConstB(HANDLE hDevice,
+                                                   CONST D3DDDIARG_SETVERTEXSHADERCONSTB *data,
+                                                   CONST BOOL *values) {
+    G7_DEVICE *dev = umd_get_device(hDevice);
+    if (!dev || !data || data->Register > 16 || data->Count > 16 - data->Register ||
+        (data->Count && !values)) return E_INVALIDARG;
+    if (data->Count)
+        umd_copy(&umd_edit_state(dev)->vs_bool[data->Register], values, data->Count * sizeof(BOOL));
+    return S_OK;
+}
+
+static HRESULT APIENTRY G7UmdSetTransform(HANDLE hDevice, CONST D3DDDIARG_SETTRANSFORM *pData) {
+    G7_DEVICE *dev = umd_get_device(hDevice);
+    if (!dev || !pData)
+        return E_INVALIDARG;
+    G7_PIPELINE_STATE *st = umd_edit_state(dev);
+    if (pData->TransformType == D3DTS_WORLD) {
+        st->world = pData->Matrix;
+        return S_OK;
+    }
+    if (pData->TransformType == D3DTS_VIEW) {
+        st->view = pData->Matrix;
+        return S_OK;
+    }
+    if (pData->TransformType == D3DTS_PROJECTION) {
+        st->proj = pData->Matrix;
+        return S_OK;
+    }
+    if (pData->TransformType >= D3DTS_TEXTURE0 && pData->TransformType <= D3DTS_TEXTURE7)
+        return S_OK;
+    return D3DDDIERR_NOTAVAILABLE;
+}
+
+static HRESULT APIENTRY G7UmdMultiplyTransform(HANDLE hDevice,
+                                               CONST D3DDDIARG_MULTIPLYTRANSFORM *pData) {
+    G7_DEVICE *dev = umd_get_device(hDevice);
+    if (!dev || !pData)
+        return E_INVALIDARG;
+    G7_PIPELINE_STATE *st = umd_edit_state(dev);
+    if (pData->TransformType == D3DTS_WORLD) {
+        umd_matrix_mul(&pData->Matrix, &st->world, &st->world);
+        return S_OK;
+    }
+    if (pData->TransformType == D3DTS_VIEW) {
+        umd_matrix_mul(&pData->Matrix, &st->view, &st->view);
+        return S_OK;
+    }
+    if (pData->TransformType == D3DTS_PROJECTION) {
+        umd_matrix_mul(&pData->Matrix, &st->proj, &st->proj);
+        return S_OK;
+    }
+    if (pData->TransformType >= D3DTS_TEXTURE0 && pData->TransformType <= D3DTS_TEXTURE7)
+        return S_OK;
+    return D3DDDIERR_NOTAVAILABLE;
+}
+
+static HRESULT APIENTRY G7UmdSetMaterial(HANDLE hDevice, CONST D3DDDIARG_SETMATERIAL *pData) {
+    G7_DEVICE *dev = umd_get_device(hDevice);
+    if (!dev || !pData)
+        return E_INVALIDARG;
+    umd_edit_state(dev)->material = *pData;
+    return S_OK;
+}
+#else
 static HRESULT APIENTRY G7UmdSetVertexShaderFunc(HANDLE hDevice, HANDLE hShader) {
     if (!umd_get_device(hDevice))
         return E_INVALIDARG;
     /* No programmable vertex shaders supported (VS 0.0). */
     return hShader ? D3DDDIERR_INVALIDHANDLE : S_OK;
 }
+#endif
 
 static HRESULT APIENTRY G7UmdCreatePixelShader(HANDLE hDevice,
         D3DDDIARG_CREATEPIXELSHADER *data, CONST UINT *code) {
@@ -531,6 +746,9 @@ typedef struct {
     FLOAT r, g, b, a;
     FLOAT u, v, fog;
     FLOAT u1, v1;
+#ifdef G7_LAB_PS20
+    FLOAT   clip_x, clip_y, clip_z, clip_w;
+#endif
 } G7_SW_VERT;
 
 typedef struct {
@@ -549,12 +767,127 @@ typedef struct {
         UINT stream, offset;
         UCHAR type;
     } tex[G7_TEXTURE_INPUTS];
+#ifdef G7_LAB_PS20
+    BOOLEAN is_clip_space;
+    BOOLEAN use_vs;
+    struct {
+        BOOLEAN present;
+        UINT    stream;
+        UINT    offset;
+        UCHAR   type;
+    } vs_in[G7_MAX_VS_INPUTS];
+    BOOLEAN defer_sm2;
+#endif
 } G7_VLAYOUT;
+
+#ifdef G7_LAB_PS20
+static BOOLEAN umd_build_fvf_elems(UINT fvf, G7_VDECL_ELEM out[G7_MAX_VDECL_ELEMENTS],
+                                   UINT *out_count) {
+    UINT pos_mode = fvf & D3DFVF_POSITION_MASK;
+    UINT count = 0u;
+    UINT off = 0u;
+
+    if (pos_mode == D3DFVF_XYZRHW) {
+        out[count++] = (G7_VDECL_ELEM){ 0u, off, D3DDECLTYPE_FLOAT4, D3DDECLUSAGE_POSITIONT, 0u, 0u };
+        off += 16u;
+    } else if (pos_mode == D3DFVF_XYZ) {
+        out[count++] = (G7_VDECL_ELEM){ 0u, off, D3DDECLTYPE_FLOAT3, D3DDECLUSAGE_POSITION, 0u, 0u };
+        off += 12u;
+    } else if (pos_mode == D3DFVF_XYZW) {
+        out[count++] = (G7_VDECL_ELEM){ 0u, off, D3DDECLTYPE_FLOAT4, D3DDECLUSAGE_POSITION, 0u, 0u };
+        off += 16u;
+    } else {
+        return FALSE;
+    }
+
+    if (fvf & D3DFVF_NORMAL) {
+        if (count >= G7_MAX_VDECL_ELEMENTS) return FALSE;
+        out[count++] = (G7_VDECL_ELEM){ 0u, off, D3DDECLTYPE_FLOAT3, D3DDECLUSAGE_NORMAL, 0u, 0u };
+        off += 12u;
+    }
+    if (fvf & D3DFVF_PSIZE) {
+        if (count >= G7_MAX_VDECL_ELEMENTS) return FALSE;
+        out[count++] = (G7_VDECL_ELEM){ 0u, off, D3DDECLTYPE_FLOAT1, D3DDECLUSAGE_PSIZE, 0u, 0u };
+        off += 4u;
+    }
+    if (fvf & D3DFVF_DIFFUSE) {
+        if (count >= G7_MAX_VDECL_ELEMENTS) return FALSE;
+        out[count++] = (G7_VDECL_ELEM){ 0u, off, D3DDECLTYPE_D3DCOLOR, D3DDECLUSAGE_COLOR, 0u, 0u };
+        off += 4u;
+    }
+    if (fvf & D3DFVF_SPECULAR) {
+        if (count >= G7_MAX_VDECL_ELEMENTS) return FALSE;
+        out[count++] = (G7_VDECL_ELEM){ 0u, off, D3DDECLTYPE_D3DCOLOR, D3DDECLUSAGE_COLOR, 1u, 0u };
+        off += 4u;
+    }
+    if (fvf & G7_D3DFVF_FOG) {
+        if (count >= G7_MAX_VDECL_ELEMENTS) return FALSE;
+        out[count++] = (G7_VDECL_ELEM){ 0u, off, D3DDECLTYPE_FLOAT1, D3DDECLUSAGE_FOG, 0u, 0u };
+        off += 4u;
+    }
+
+    UINT tex_cnt = (fvf & D3DFVF_TEXCOUNT_MASK) >> D3DFVF_TEXCOUNT_SHIFT;
+    if (tex_cnt > 8u)
+        return FALSE;
+    for (UINT i = 0u; i < tex_cnt; i++) {
+        if (count >= G7_MAX_VDECL_ELEMENTS) return FALSE;
+        UINT fmt = (fvf >> (16u + 2u * i)) & 3u;
+        UCHAR dt = (fmt == D3DFVF_TEXTUREFORMAT1) ? D3DDECLTYPE_FLOAT1 :
+                   (fmt == D3DFVF_TEXTUREFORMAT3) ? D3DDECLTYPE_FLOAT3 :
+                   (fmt == D3DFVF_TEXTUREFORMAT4) ? D3DDECLTYPE_FLOAT4 :
+                                                    D3DDECLTYPE_FLOAT2;
+        out[count++] = (G7_VDECL_ELEM){ 0u, off, dt, D3DDECLUSAGE_TEXCOORD, (UCHAR)i, 0u };
+        off += (1u + (UINT)(dt - D3DDECLTYPE_FLOAT1)) * sizeof(FLOAT);
+    }
+
+    *out_count = count;
+    return TRUE;
+}
+#endif
 
 static BOOLEAN umd_resolve_vlayout(const G7_PIPELINE_STATE *st, G7_VLAYOUT *out) {
     umd_zero(out, sizeof(*out));
+#ifdef G7_LAB_PS20
+    if (st->vs) {
+        G7_VDECL_ELEM fvf_elems[G7_MAX_VDECL_ELEMENTS];
+        const G7_VDECL_ELEM *elems = NULL;
+        UINT elem_count = 0u;
+        if (st->vdecl) {
+            elems = st->vdecl->elems;
+            elem_count = st->vdecl->count;
+        } else if (st->use_fvf) {
+            if (!umd_build_fvf_elems(st->fvf, fvf_elems, &elem_count))
+                return FALSE;
+            elems = fvf_elems;
+        } else {
+            return FALSE;
+        }
+
+        const G7_VERTEX_SHADER *vs = st->vs;
+        out->use_vs = TRUE;
+        out->is_clip_space = TRUE;
+        for (UINT r = 0u; r < G7_MAX_VS_INPUTS; r++) {
+            if (!vs->dcls[r].present)
+                continue;
+            for (UINT i = 0u; i < elem_count; i++) {
+                if (elems[i].usage == vs->dcls[r].usage &&
+                    elems[i].usage_index == vs->dcls[r].usage_index) {
+                    out->vs_in[r].present = TRUE;
+                    out->vs_in[r].stream = elems[i].stream;
+                    out->vs_in[r].offset = elems[i].offset;
+                    out->vs_in[r].type = elems[i].type;
+                    break;
+                }
+            }
+        }
+        return TRUE;
+    }
+#endif
     if (st->vdecl) {
         const G7_VDECL *vd = st->vdecl;
+#ifdef G7_LAB_PS20
+        BOOLEAN has_post = FALSE;
+#endif
         for (UINT i = 0u; i < vd->count; i++) {
             const G7_VDECL_ELEM *e = &vd->elems[i];
             if (e->usage == D3DDECLUSAGE_POSITIONT && e->usage_index == 0u) {
@@ -565,6 +898,21 @@ static BOOLEAN umd_resolve_vlayout(const G7_PIPELINE_STATE *st, G7_VLAYOUT *out)
                 out->pos_stream = e->stream;
                 out->pos_offset = e->offset;
                 out->pos_type = e->type;
+#ifdef G7_LAB_PS20
+                has_post = TRUE;
+                out->is_clip_space = FALSE;
+#endif
+#ifdef G7_LAB_PS20
+            } else if (!has_post && e->usage == D3DDECLUSAGE_POSITION && e->usage_index == 0u) {
+                if (e->type != D3DDECLTYPE_FLOAT4 && e->type != D3DDECLTYPE_FLOAT3 &&
+                    e->type != D3DDECLTYPE_FLOAT2)
+                    return FALSE;
+                out->has_pos = TRUE;
+                out->pos_stream = e->stream;
+                out->pos_offset = e->offset;
+                out->pos_type = e->type;
+                out->is_clip_space = TRUE;
+#endif
             } else if (e->usage == D3DDECLUSAGE_COLOR && e->usage_index == 0u) {
                 if (e->type == D3DDECLTYPE_D3DCOLOR || e->type == D3DDECLTYPE_FLOAT4 ||
                     e->type == D3DDECLTYPE_FLOAT3) {
@@ -582,24 +930,48 @@ static BOOLEAN umd_resolve_vlayout(const G7_PIPELINE_STATE *st, G7_VLAYOUT *out)
             } else if (e->usage == D3DDECLUSAGE_TEXCOORD && e->usage_index < G7_TEXTURE_INPUTS) {
                 if (e->type == D3DDECLTYPE_FLOAT2 || e->type == D3DDECLTYPE_FLOAT3 ||
                     e->type == D3DDECLTYPE_FLOAT4 || e->type == D3DDECLTYPE_FLOAT1) {
-                    UINT i = e->usage_index;
-                    if (out->tex[i].present) return FALSE;
-                    out->tex[i].present = TRUE;
-                    out->tex[i].stream = e->stream;
-                    out->tex[i].offset = e->offset;
-                    out->tex[i].type = e->type;
+                    UINT ti = e->usage_index;
+                    if (out->tex[ti].present) return FALSE;
+                    out->tex[ti].present = TRUE;
+                    out->tex[ti].stream = e->stream;
+                    out->tex[ti].offset = e->offset;
+                    out->tex[ti].type = e->type;
                 }
             }
         }
         return out->has_pos;
     }
 
-    if (st->use_fvf && (st->fvf & D3DFVF_POSITION_MASK) == D3DFVF_XYZRHW) {
-        UINT off = 16u;
-        out->has_pos = TRUE;
-        out->pos_stream = 0u;
-        out->pos_offset = 0u;
-        out->pos_type = D3DDECLTYPE_FLOAT4;
+    if (st->use_fvf) {
+        UINT pos_mode = st->fvf & D3DFVF_POSITION_MASK;
+        UINT off = 0u;
+        if (pos_mode == D3DFVF_XYZRHW) {
+            out->has_pos = TRUE;
+            out->pos_stream = 0u;
+            out->pos_offset = 0u;
+            out->pos_type = D3DDECLTYPE_FLOAT4;
+            off = 16u;
+#ifdef G7_LAB_PS20
+        } else if (pos_mode == D3DFVF_XYZ) {
+            out->has_pos = TRUE;
+            out->pos_stream = 0u;
+            out->pos_offset = 0u;
+            out->pos_type = D3DDECLTYPE_FLOAT3;
+            out->is_clip_space = TRUE;
+            off = 12u;
+        } else if (pos_mode == D3DFVF_XYZW) {
+            out->has_pos = TRUE;
+            out->pos_stream = 0u;
+            out->pos_offset = 0u;
+            out->pos_type = D3DDECLTYPE_FLOAT4;
+            out->is_clip_space = TRUE;
+            off = 16u;
+#endif
+        } else {
+            return FALSE;
+        }
+        if (st->fvf & D3DFVF_NORMAL)
+            off += 12u;
         if (st->fvf & D3DFVF_PSIZE)
             off += 4u;
         if (st->fvf & D3DFVF_DIFFUSE) {
@@ -641,6 +1013,10 @@ static UINT umd_decl_type_size(UCHAR type) {
     case D3DDECLTYPE_FLOAT3:   return 12u;
     case D3DDECLTYPE_FLOAT4:   return 16u;
     case D3DDECLTYPE_D3DCOLOR: return 4u;
+#ifdef G7_LAB_PS20
+    case D3DDECLTYPE_SHORT2:   return 4u;
+    case D3DDECLTYPE_SHORT4:   return 8u;
+#endif
     default:                   return 0u;
     }
 }
@@ -666,6 +1042,60 @@ static BOOLEAN umd_stream_ptr(const G7_PIPELINE_STATE *st, UINT stream_idx,
     return TRUE;
 }
 
+#ifdef G7_LAB_PS20
+static BOOLEAN umd_fetch_elem_float4(const G7_PIPELINE_STATE *st, UINT stream_idx,
+                                     UINT elem_offset, UCHAR type,
+                                     INT64 base_stream0_bytes, INT64 vert_idx,
+                                     FLOAT out[4]) {
+    UINT stride = (stream_idx < G7_MAX_STREAMS) ? st->streams[stream_idx].stride : 0u;
+    UINT sz = umd_decl_type_size(type);
+    if (stride == 0u || sz == 0u)
+        return FALSE;
+    INT64 boff = (stream_idx == 0u ? base_stream0_bytes : 0) +
+                 vert_idx * (INT64)stride + (INT64)elem_offset;
+    const UINT8 *p = NULL;
+    if (!umd_stream_ptr(st, stream_idx, boff, sz, &p))
+        return FALSE;
+
+    out[0] = 0.0f; out[1] = 0.0f; out[2] = 0.0f; out[3] = 1.0f;
+    switch (type) {
+    case D3DDECLTYPE_FLOAT1:
+    case D3DDECLTYPE_FLOAT2:
+    case D3DDECLTYPE_FLOAT3:
+    case D3DDECLTYPE_FLOAT4:
+        umd_copy(out, p, sz);
+        return TRUE;
+    case D3DDECLTYPE_D3DCOLOR: {
+        UINT32 argb = 0u;
+        umd_copy(&argb, p, 4u);
+        out[0] = (FLOAT)((argb >> 16u) & 0xFFu) * (1.0f / 255.0f);
+        out[1] = (FLOAT)((argb >>  8u) & 0xFFu) * (1.0f / 255.0f);
+        out[2] = (FLOAT)( argb         & 0xFFu) * (1.0f / 255.0f);
+        out[3] = (FLOAT)((argb >> 24u) & 0xFFu) * (1.0f / 255.0f);
+        return TRUE;
+    }
+    case D3DDECLTYPE_SHORT2: {
+        INT16 s[2] = { 0, 0 };
+        umd_copy(s, p, 4u);
+        out[0] = (FLOAT)s[0];
+        out[1] = (FLOAT)s[1];
+        return TRUE;
+    }
+    case D3DDECLTYPE_SHORT4: {
+        INT16 s[4] = { 0, 0, 0, 0 };
+        umd_copy(s, p, 8u);
+        out[0] = (FLOAT)s[0];
+        out[1] = (FLOAT)s[1];
+        out[2] = (FLOAT)s[2];
+        out[3] = (FLOAT)s[3];
+        return TRUE;
+    }
+    default:
+        return FALSE;
+    }
+}
+#endif
+
 static FLOAT umd_clamp01(FLOAT v) {
     if (v < 0.0f) return 0.0f;
     if (v > 1.0f) return 1.0f;
@@ -686,8 +1116,62 @@ static BOOLEAN umd_fetch_vertex(const G7_PIPELINE_STATE *st, const G7_VLAYOUT *v
     out->g = 1.0f;
     out->b = 1.0f;
     out->a = 1.0f;
+    out->fog = 1.0f;
 
-    /* PositionT */
+#ifdef G7_LAB_PS20
+    if (vl->use_vs) {
+        if (!st->vs)
+            return FALSE;
+        FLOAT vs_in[G7_MAX_VS_INPUTS][4];
+        for (UINT r = 0u; r < G7_MAX_VS_INPUTS; r++) {
+            vs_in[r][0] = 0.0f;
+            vs_in[r][1] = 0.0f;
+            vs_in[r][2] = 0.0f;
+            vs_in[r][3] = 1.0f;
+            if (vl->vs_in[r].present) {
+                if (!umd_fetch_elem_float4(st, vl->vs_in[r].stream, vl->vs_in[r].offset,
+                                           vl->vs_in[r].type, base_stream0_bytes, vert_idx,
+                                           vs_in[r]))
+                    return FALSE;
+            }
+        }
+
+        /* For the pinned pair, retain the actual v0 and v1 register values.
+         * Let the GPU perform the MUL. The fallback consumes this same
+         * snapshot if hardware submission fails, without rereading streams. */
+        if (vl->defer_sm2) {
+            out->clip_x = vs_in[0][0];
+            out->clip_y = vs_in[0][1];
+            out->clip_z = vs_in[0][2];
+            out->clip_w = vs_in[0][3];
+            out->r = vs_in[1][0];
+            out->g = vs_in[1][1];
+            out->b = vs_in[1][2];
+            out->a = vs_in[1][3];
+            return TRUE;
+        }
+        G7_VS_OUT vs_out;
+        if (!umd_vs_execute(st->vs, st->vs_constants, st->vs_bool, vs_in, &vs_out))
+            return FALSE;
+
+        out->clip_x = vs_out.pos[0];
+        out->clip_y = vs_out.pos[1];
+        out->clip_z = vs_out.pos[2];
+        out->clip_w = vs_out.pos[3];
+        out->r = umd_clamp01(vs_out.color[0]);
+        out->g = umd_clamp01(vs_out.color[1]);
+        out->b = umd_clamp01(vs_out.color[2]);
+        out->a = umd_clamp01(vs_out.color[3]);
+        out->u = vs_out.tex0[0];
+        out->v = vs_out.tex0[1];
+        out->u1 = vs_out.tex1[0];
+        out->v1 = vs_out.tex1[1];
+        out->fog = umd_clamp01(vs_out.fog);
+        return TRUE;
+    }
+#endif
+
+    /* PositionT (screen space) or untransformed fixed-function POSITION (clip space under PS20). */
     {
         UINT s = vl->pos_stream;
         UINT stride = st->streams[s].stride;
@@ -700,10 +1184,24 @@ static BOOLEAN umd_fetch_vertex(const G7_PIPELINE_STATE *st, const G7_VLAYOUT *v
             return FALSE;
         FLOAT tmp[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
         umd_copy(tmp, p, umd_decl_type_size(vl->pos_type));
-        out->x = tmp[0];
-        out->y = tmp[1];
-        out->z = tmp[2];
-        out->rhw = (vl->pos_type == D3DDECLTYPE_FLOAT4 && tmp[3] != 0.0f) ? tmp[3] : 1.0f;
+#ifdef G7_LAB_PS20
+        if (vl->is_clip_space) {
+            FLOAT wpos[4], vpos[4], cpos[4];
+            umd_vec4_mul_matrix(tmp, &st->world, wpos);
+            umd_vec4_mul_matrix(wpos, &st->view, vpos);
+            umd_vec4_mul_matrix(vpos, &st->proj, cpos);
+            out->clip_x = cpos[0];
+            out->clip_y = cpos[1];
+            out->clip_z = cpos[2];
+            out->clip_w = cpos[3];
+        } else
+#endif
+        {
+            out->x = tmp[0];
+            out->y = tmp[1];
+            out->z = tmp[2];
+            out->rhw = (vl->pos_type == D3DDECLTYPE_FLOAT4 && tmp[3] != 0.0f) ? tmp[3] : 1.0f;
+        }
     }
 
     /* Diffuse color */
@@ -734,7 +1232,6 @@ static BOOLEAN umd_fetch_vertex(const G7_PIPELINE_STATE *st, const G7_VLAYOUT *v
         }
     }
 
-    out->fog = 1.0f;
     if (vl->has_fog) {
         UINT s = vl->fog_stream;
         UINT stride = st->streams[s].stride;
@@ -1618,6 +2115,18 @@ static void umd_raster_triangle(const G7_RASTER_CTX *rc, const G7_PIPELINE_STATE
     FLOAT max_yf = v0.y > v1.y ? v0.y : v1.y;
     if (v2.y > max_yf) max_yf = v2.y;
 
+    FLOAT cl = (FLOAT)rc->clip.left;
+    FLOAT ct = (FLOAT)rc->clip.top;
+    FLOAT cr = (FLOAT)rc->clip.right;
+    FLOAT cb = (FLOAT)rc->clip.bottom;
+    if (!(min_xf < cr) || !(max_xf >= cl - 1.0f) ||
+        !(min_yf < cb) || !(max_yf >= ct - 1.0f))
+        return;
+    if (min_xf < cl) min_xf = cl;
+    if (max_xf > cr) max_xf = cr;
+    if (min_yf < ct) min_yf = ct;
+    if (max_yf > cb) max_yf = cb;
+
     LONG min_x = (LONG)umd_floor_to_int(min_xf);
     LONG max_x = (LONG)umd_floor_to_int(max_xf) + 1;
     LONG min_y = (LONG)umd_floor_to_int(min_yf);
@@ -1809,13 +2318,237 @@ static void umd_raster_triangle(const G7_RASTER_CTX *rc, const G7_PIPELINE_STATE
 
 #ifdef G7_LAB_PS20
 #include "umd_triangle.inc"
+
+typedef struct {
+    FLOAT x, y, w, h, min_z, max_z;
+} G7_VIEWPORT;
+
+typedef struct {
+    FLOAT clip_x, clip_y, clip_z, clip_w;
+    FLOAT r, g, b, a;
+    FLOAT u, v, fog, u1, v1;
+} G7_CLIP_VERT;
+
+static UINT umd_clip_outcode(FLOAT cx, FLOAT cy, FLOAT cz, FLOAT cw) {
+    if (!umd_is_finite_f(cx) || !umd_is_finite_f(cy) ||
+        !umd_is_finite_f(cz) || !umd_is_finite_f(cw))
+        return 0x80u;
+    UINT oc = 0u;
+    if (cz < 0.0f)  oc |= 0x01u;
+    if (cz > cw)    oc |= 0x02u;
+    if (cx < -cw)   oc |= 0x04u;
+    if (cx > cw)    oc |= 0x08u;
+    if (cy < -cw)   oc |= 0x10u;
+    if (cy > cw)    oc |= 0x20u;
+    if (cw <= 0.0f) oc |= 0x40u;
+    return oc;
+}
+
+static FLOAT umd_clip_plane_dist(UINT plane, const G7_CLIP_VERT *v) {
+    switch (plane) {
+    case 0u: return v->clip_z;               /* near:   z >= 0 */
+    case 1u: return v->clip_w - v->clip_z;   /* far:    z <= w */
+    case 2u: return v->clip_w + v->clip_x;   /* left:   x >= -w */
+    case 3u: return v->clip_w - v->clip_x;   /* right:  x <= w */
+    case 4u: return v->clip_w + v->clip_y;   /* bottom: y >= -w */
+    default: return v->clip_w - v->clip_y;   /* top:    y <= w */
+    }
+}
+
+static G7_CLIP_VERT umd_clip_lerp(const G7_CLIP_VERT *a, const G7_CLIP_VERT *b, FLOAT t) {
+    G7_CLIP_VERT o;
+    o.clip_x = a->clip_x + (b->clip_x - a->clip_x) * t;
+    o.clip_y = a->clip_y + (b->clip_y - a->clip_y) * t;
+    o.clip_z = a->clip_z + (b->clip_z - a->clip_z) * t;
+    o.clip_w = a->clip_w + (b->clip_w - a->clip_w) * t;
+    o.r   = a->r   + (b->r   - a->r)   * t;
+    o.g   = a->g   + (b->g   - a->g)   * t;
+    o.b   = a->b   + (b->b   - a->b)   * t;
+    o.a   = a->a   + (b->a   - a->a)   * t;
+    o.u   = a->u   + (b->u   - a->u)   * t;
+    o.v   = a->v   + (b->v   - a->v)   * t;
+    o.fog = a->fog + (b->fog - a->fog) * t;
+    o.u1  = a->u1  + (b->u1  - a->u1)  * t;
+    o.v1  = a->v1  + (b->v1  - a->v1)  * t;
+    return o;
+}
+
+static BOOLEAN umd_viewport_transform(const G7_VIEWPORT *vp, G7_SW_VERT *v) {
+    if (!umd_is_finite_f(v->clip_x) || !umd_is_finite_f(v->clip_y) ||
+        !umd_is_finite_f(v->clip_z) || !umd_is_finite_f(v->clip_w) ||
+        !(v->clip_w > 1e-30f))
+        return FALSE;
+    FLOAT inv_w = 1.0f / v->clip_w;
+    FLOAT ndc_x = v->clip_x * inv_w;
+    FLOAT ndc_y = v->clip_y * inv_w;
+    FLOAT ndc_z = v->clip_z * inv_w;
+    if (!umd_is_finite_f(ndc_x) || !umd_is_finite_f(ndc_y) || !umd_is_finite_f(ndc_z))
+        return FALSE;
+    /* Direct3D 9 screen-space pixel centers lie at integer (px, py) -> [-0.5, W - 0.5]. */
+    v->x = vp->x + (ndc_x + 1.0f) * (0.5f * vp->w) - 0.5f;
+    v->y = vp->y + (1.0f - ndc_y) * (0.5f * vp->h) - 0.5f;
+    v->z = vp->min_z + ndc_z * (vp->max_z - vp->min_z);
+    v->rhw = inv_w;
+    return TRUE;
+}
+
+static void umd_clip_vert_to_sw(const G7_CLIP_VERT *c, G7_SW_VERT *out) {
+    umd_zero(out, sizeof(*out));
+    out->clip_x = c->clip_x;
+    out->clip_y = c->clip_y;
+    out->clip_z = c->clip_z;
+    out->clip_w = c->clip_w;
+    out->r = c->r;
+    out->g = c->g;
+    out->b = c->b;
+    out->a = c->a;
+    out->u = c->u;
+    out->v = c->v;
+    out->fog = c->fog;
+    out->u1 = c->u1;
+    out->v1 = c->v1;
+}
+
+static void umd_clip_and_raster_point(const G7_RASTER_CTX *rc, const G7_PIPELINE_STATE *st,
+                                      const G7_VIEWPORT *vp, const G7_SW_VERT *v_in) {
+    UINT oc = umd_clip_outcode(v_in->clip_x, v_in->clip_y, v_in->clip_z, v_in->clip_w);
+    if ((oc & 0x80u) != 0u)
+        return;
+    if (st->rs[D3DDDIRS_CLIPPING] && oc != 0u)
+        return;
+    G7_SW_VERT v = *v_in;
+    if (umd_viewport_transform(vp, &v))
+        umd_raster_point(rc, st, &v);
+}
+
+static void umd_clip_and_raster_line(const G7_RASTER_CTX *rc, const G7_PIPELINE_STATE *st,
+                                     const G7_VIEWPORT *vp, const G7_SW_VERT v_in[2]) {
+    UINT oc0 = umd_clip_outcode(v_in[0].clip_x, v_in[0].clip_y, v_in[0].clip_z, v_in[0].clip_w);
+    UINT oc1 = umd_clip_outcode(v_in[1].clip_x, v_in[1].clip_y, v_in[1].clip_z, v_in[1].clip_w);
+    if (((oc0 | oc1) & 0x80u) != 0u)
+        return;
+    if (st->rs[D3DDDIRS_CLIPPING]) {
+        if ((oc0 & oc1) != 0u)
+            return;
+        G7_CLIP_VERT c0 = { v_in[0].clip_x, v_in[0].clip_y, v_in[0].clip_z, v_in[0].clip_w,
+                            v_in[0].r, v_in[0].g, v_in[0].b, v_in[0].a,
+                            v_in[0].u, v_in[0].v, v_in[0].fog, v_in[0].u1, v_in[0].v1 };
+        G7_CLIP_VERT c1 = { v_in[1].clip_x, v_in[1].clip_y, v_in[1].clip_z, v_in[1].clip_w,
+                            v_in[1].r, v_in[1].g, v_in[1].b, v_in[1].a,
+                            v_in[1].u, v_in[1].v, v_in[1].fog, v_in[1].u1, v_in[1].v1 };
+        FLOAT t0 = 0.0f, t1 = 1.0f;
+        for (UINT plane = 0u; plane < 6u; plane++) {
+            FLOAT d0 = umd_clip_plane_dist(plane, &c0);
+            FLOAT d1 = umd_clip_plane_dist(plane, &c1);
+            if (d0 < 0.0f && d1 < 0.0f)
+                return;
+            if (d0 >= 0.0f && d1 >= 0.0f)
+                continue;
+            FLOAT denom = d0 - d1;
+            if (denom == 0.0f)
+                return;
+            FLOAT t = d0 / denom;
+            if (d0 < 0.0f) {
+                if (t > t0) t0 = t;
+            } else {
+                if (t < t1) t1 = t;
+            }
+            if (t0 > t1)
+                return;
+        }
+        G7_CLIP_VERT p0 = umd_clip_lerp(&c0, &c1, t0);
+        G7_CLIP_VERT p1 = umd_clip_lerp(&c0, &c1, t1);
+        G7_SW_VERT s0, s1;
+        umd_clip_vert_to_sw(&p0, &s0);
+        umd_clip_vert_to_sw(&p1, &s1);
+        if (umd_viewport_transform(vp, &s0) && umd_viewport_transform(vp, &s1))
+            umd_raster_line(rc, st, &s0, &s1);
+        return;
+    }
+    G7_SW_VERT s0 = v_in[0], s1 = v_in[1];
+    if (umd_viewport_transform(vp, &s0) && umd_viewport_transform(vp, &s1))
+        umd_raster_line(rc, st, &s0, &s1);
+}
+
+static void umd_clip_and_raster_triangle(const G7_RASTER_CTX *rc, const G7_PIPELINE_STATE *st,
+                                         const G7_VIEWPORT *vp, const G7_SW_VERT v_in[3]) {
+    G7_CLIP_VERT buf_a[10], buf_b[10];
+    G7_CLIP_VERT *src = buf_a;
+    G7_CLIP_VERT *dst = buf_b;
+    UINT count = 3u;
+    for (UINT i = 0u; i < 3u; i++) {
+        src[i].clip_x = v_in[i].clip_x;
+        src[i].clip_y = v_in[i].clip_y;
+        src[i].clip_z = v_in[i].clip_z;
+        src[i].clip_w = v_in[i].clip_w;
+        src[i].r = v_in[i].r;
+        src[i].g = v_in[i].g;
+        src[i].b = v_in[i].b;
+        src[i].a = v_in[i].a;
+        src[i].u = v_in[i].u;
+        src[i].v = v_in[i].v;
+        src[i].fog = v_in[i].fog;
+        src[i].u1 = v_in[i].u1;
+        src[i].v1 = v_in[i].v1;
+    }
+
+    for (UINT plane = 0u; plane < 6u && count >= 3u; plane++) {
+        UINT out_cnt = 0u;
+        const G7_CLIP_VERT *prev = &src[count - 1u];
+        FLOAT prev_d = umd_clip_plane_dist(plane, prev);
+        BOOLEAN prev_in = (prev_d >= 0.0f) ? TRUE : FALSE;
+
+        for (UINT i = 0u; i < count; i++) {
+            const G7_CLIP_VERT *curr = &src[i];
+            FLOAT curr_d = umd_clip_plane_dist(plane, curr);
+            BOOLEAN curr_in = (curr_d >= 0.0f) ? TRUE : FALSE;
+
+            if (curr_in != prev_in) {
+                FLOAT denom = prev_d - curr_d;
+                if (denom != 0.0f && out_cnt < 10u) {
+                    FLOAT t = prev_d / denom;
+                    if (t < 0.0f) t = 0.0f;
+                    if (t > 1.0f) t = 1.0f;
+                    dst[out_cnt++] = umd_clip_lerp(prev, curr, t);
+                }
+            }
+            if (curr_in && out_cnt < 10u)
+                dst[out_cnt++] = *curr;
+
+            prev = curr;
+            prev_d = curr_d;
+            prev_in = curr_in;
+        }
+
+        G7_CLIP_VERT *tmp = src;
+        src = dst;
+        dst = tmp;
+        count = out_cnt;
+    }
+
+    if (count < 3u)
+        return;
+
+    G7_SW_VERT v0;
+    umd_clip_vert_to_sw(&src[0], &v0);
+    if (!umd_viewport_transform(vp, &v0))
+        return;
+
+    for (UINT i = 1u; i + 1u < count; i++) {
+        G7_SW_VERT v1, v2;
+        umd_clip_vert_to_sw(&src[i], &v1);
+        umd_clip_vert_to_sw(&src[i + 1u], &v2);
+        if (umd_viewport_transform(vp, &v1) && umd_viewport_transform(vp, &v2))
+            umd_raster_triangle(rc, st, v0, v1, v2);
+    }
+}
 #endif
 
 static HRESULT umd_draw_common(G7_DEVICE *dev, D3DPRIMITIVETYPE prim_type,
                                UINT prim_count, INT64 base_stream0_bytes,
                                BOOLEAN indexed, const VOID *idx_ptr, UINT idx_stride,
                                UINT idx_byte_limit, UINT start_idx_bytes,
-                               INT64 non_indexed_start_vert) {
+                               INT64 non_indexed_start_vert, INT64 base_vertex) {
     if (prim_count == 0u)
         return S_OK;
     if (!dev->rt0 || dev->rt0_sub >= dev->rt0->surf_count)
@@ -1826,6 +2559,9 @@ static HRESULT umd_draw_common(G7_DEVICE *dev, D3DPRIMITIVETYPE prim_type,
     UINT z_enable = dev->state.rs[D3DDDIRS_ZENABLE];
     if (z_enable != D3DZB_FALSE && z_enable != D3DZB_TRUE)
         return D3DDDIERR_NOTAVAILABLE;
+    if (dev->state.rs[D3DDDIRS_CLIPPLANEENABLE] != 0u ||
+        dev->state.rs[D3DDDIRS_POINTSPRITEENABLE] != 0u)
+        return D3DDDIERR_NOTAVAILABLE;
 #else
     if (dev->state.rs[D3DDDIRS_ZENABLE] != D3DZB_FALSE)
         return D3DDDIERR_NOTAVAILABLE;
@@ -1835,6 +2571,23 @@ static HRESULT umd_draw_common(G7_DEVICE *dev, D3DPRIMITIVETYPE prim_type,
     G7_VLAYOUT vl;
     if (!umd_resolve_vlayout(&dev->state, &vl))
         return D3DDDIERR_NOTAVAILABLE;
+
+#ifdef G7_LAB_PS20
+    if (!vl.use_vs && vl.is_clip_space) {
+        if (dev->state.rs[D3DDDIRS_LIGHTING] != 0u ||
+            dev->state.rs[D3DDDIRS_VERTEXBLEND] != D3DVBF_DISABLE ||
+            dev->state.rs[D3DDDIRS_INDEXEDVERTEXBLENDENABLE] != 0u ||
+            (dev->state.rs[D3DDDIRS_FOGENABLE] != 0u &&
+             dev->state.rs[D3DDDIRS_FOGVERTEXMODE] != D3DFOG_NONE))
+            return D3DDDIERR_NOTAVAILABLE;
+        for (UINT s = 0u; s < G7_TEXTURE_INPUTS; s++) {
+            if (!dev->state.ps && dev->state.tss[s][D3DDDITSS_COLOROP] == D3DTOP_DISABLE)
+                break;
+            if (dev->state.tss[s][D3DDDITSS_TEXTURETRANSFORMFLAGS] != D3DTTFF_DISABLE)
+                return D3DDDIERR_NOTAVAILABLE;
+        }
+    }
+#endif
 
     G7_MAPPED_SUBRES rt_map;
     HRESULT hr = umd_map_subres(dev, dev->rt0, dev->rt0_sub, FALSE, FALSE, &rt_map);
@@ -1871,6 +2624,20 @@ static HRESULT umd_draw_common(G7_DEVICE *dev, D3DPRIMITIVETYPE prim_type,
     }
 
 #ifdef G7_LAB_PS20
+    G7_VIEWPORT vp_xform;
+    if (dev->state.has_viewport) {
+        vp_xform.x = (FLOAT)dev->state.viewport.X;
+        vp_xform.y = (FLOAT)dev->state.viewport.Y;
+        vp_xform.w = (FLOAT)dev->state.viewport.Width;
+        vp_xform.h = (FLOAT)dev->state.viewport.Height;
+    } else {
+        vp_xform.x = 0.0f;
+        vp_xform.y = 0.0f;
+        vp_xform.w = (FLOAT)rt_map.width;
+        vp_xform.h = (FLOAT)rt_map.height;
+    }
+    vp_xform.min_z = dev->state.min_z;
+    vp_xform.max_z = dev->state.max_z;
     G7_MAPPED_SUBRES ds_map = {0};
 #endif
     G7_MAPPED_SUBRES maps[G7_TEXTURE_INPUTS] = {0};
@@ -1943,6 +2710,9 @@ static HRESULT umd_draw_common(G7_DEVICE *dev, D3DPRIMITIVETYPE prim_type,
     hr = S_OK;
 #ifdef G7_LAB_PS20
     G7_RUNS *queue = NULL;
+    vl.defer_sm2 = vl.use_vs && !rc.use_z && !rc.use_stencil &&
+                   (prim_type == D3DPT_TRIANGLELIST || prim_type == D3DPT_TRIANGLESTRIP ||
+                    prim_type == D3DPT_TRIANGLEFAN) && umd_sm2_pair(&dev->state, &rc);
 #endif
     for (UINT p = 0u; p < prim_count; p++) {
         UINT local_idx[3] = { 0u, 0u, 0u };
@@ -2002,11 +2772,11 @@ static HRESULT umd_draw_common(G7_DEVICE *dev, D3DPRIMITIVETYPE prim_type,
                 if (idx_stride == 2u) {
                     UINT16 i16 = 0u;
                     umd_copy(&i16, ip, 2u);
-                    vi = (INT64)i16;
+                    vi = base_vertex + (INT64)i16;
                 } else {
                     UINT32 i32 = 0u;
                     umd_copy(&i32, ip, 4u);
-                    vi = (INT64)i32;
+                    vi = base_vertex + (INT64)i32;
                 }
             } else {
                 vi = non_indexed_start_vert + (INT64)local_idx[k];
@@ -2018,6 +2788,49 @@ static HRESULT umd_draw_common(G7_DEVICE *dev, D3DPRIMITIVETYPE prim_type,
         }
         if (FAILED(hr))
             break;
+
+#ifdef G7_LAB_PS20
+        if (vl.is_clip_space) {
+            if (vl.defer_sm2) {
+                if (umd_queue_triangle(dev, &rc, &queue, v)) continue;
+                umd_finish_runs(dev, &rc, queue);
+                for (UINT i = 0; i < 3; ++i) umd_sm2_fallback(&v[i]);
+            }
+            if (n_emit == 1u) {
+                umd_clip_and_raster_point(&rc, &dev->state, &vp_xform, &v[0]);
+            } else if (n_emit == 2u) {
+                umd_clip_and_raster_line(&rc, &dev->state, &vp_xform, v);
+            } else {
+                UINT oc0 = umd_clip_outcode(v[0].clip_x, v[0].clip_y, v[0].clip_z, v[0].clip_w);
+                UINT oc1 = umd_clip_outcode(v[1].clip_x, v[1].clip_y, v[1].clip_z, v[1].clip_w);
+                UINT oc2 = umd_clip_outcode(v[2].clip_x, v[2].clip_y, v[2].clip_z, v[2].clip_w);
+                if (((oc0 | oc1 | oc2) & 0x80u) != 0u)
+                    continue;
+                if (dev->state.rs[D3DDDIRS_CLIPPING] && (oc0 & oc1 & oc2) != 0u)
+                    continue;
+                if ((oc0 | oc1 | oc2) == 0u) {
+                    if (!umd_viewport_transform(&vp_xform, &v[0]) ||
+                        !umd_viewport_transform(&vp_xform, &v[1]) ||
+                        !umd_viewport_transform(&vp_xform, &v[2]))
+                        continue;
+                    if (!vl.use_vs && !rc.use_z && !rc.use_stencil && umd_queue_triangle(dev, &rc, &queue, v))
+                        continue;
+                    umd_finish_runs(dev, &rc, queue);
+                    umd_raster_triangle(&rc, &dev->state, v[0], v[1], v[2]);
+                } else {
+                    umd_finish_runs(dev, &rc, queue);
+                    if (dev->state.rs[D3DDDIRS_CLIPPING]) {
+                        umd_clip_and_raster_triangle(&rc, &dev->state, &vp_xform, v);
+                    } else if (umd_viewport_transform(&vp_xform, &v[0]) &&
+                               umd_viewport_transform(&vp_xform, &v[1]) &&
+                               umd_viewport_transform(&vp_xform, &v[2])) {
+                        umd_raster_triangle(&rc, &dev->state, v[0], v[1], v[2]);
+                    }
+                }
+            }
+            continue;
+        }
+#endif
 
         if (n_emit == 1u)
             umd_raster_point(&rc, &dev->state, &v[0]);
@@ -2053,7 +2866,7 @@ static HRESULT APIENTRY G7UmdDrawPrimitive(HANDLE hDevice,
     if (!dev || !pData)
         return E_INVALIDARG;
     return umd_draw_common(dev, pData->PrimitiveType, pData->PrimitiveCount,
-                           0, FALSE, NULL, 0u, 0u, 0u, (INT64)pData->VStart);
+                           0, FALSE, NULL, 0u, 0u, 0u, (INT64)pData->VStart, 0);
 }
 
 static HRESULT APIENTRY G7UmdDrawPrimitive2(HANDLE hDevice,
@@ -2062,7 +2875,7 @@ static HRESULT APIENTRY G7UmdDrawPrimitive2(HANDLE hDevice,
     if (!dev || !pData)
         return E_INVALIDARG;
     return umd_draw_common(dev, pData->PrimitiveType, pData->PrimitiveCount,
-                           (INT64)pData->FirstVertexOffset, FALSE, NULL, 0u, 0u, 0u, 0);
+                           (INT64)pData->FirstVertexOffset, FALSE, NULL, 0u, 0u, 0u, 0, 0);
 }
 
 static HRESULT APIENTRY G7UmdDrawIndexedPrimitive(HANDLE hDevice,
@@ -2083,10 +2896,9 @@ static HRESULT APIENTRY G7UmdDrawIndexedPrimitive(HANDLE hDevice,
     if (!idx_ptr || (stride != 2u && stride != 4u))
         return D3DDDIERR_INVALIDCALL;
 
-    INT64 base_bytes = (INT64)pData->BaseVertexIndex * (INT64)dev->state.streams[0].stride;
     return umd_draw_common(dev, pData->PrimitiveType, pData->PrimitiveCount,
-                           base_bytes, TRUE, idx_ptr, stride, idx_limit,
-                           pData->StartIndex * stride, 0);
+                           0, TRUE, idx_ptr, stride, idx_limit,
+                           pData->StartIndex * stride, 0, (INT64)pData->BaseVertexIndex);
 }
 
 static HRESULT APIENTRY G7UmdDrawIndexedPrimitive2(HANDLE hDevice,
@@ -2103,7 +2915,7 @@ static HRESULT APIENTRY G7UmdDrawIndexedPrimitive2(HANDLE hDevice,
 
     return umd_draw_common(dev, pData->PrimitiveType, pData->PrimitiveCount,
                            (INT64)pData->BaseVertexOffset, TRUE, pIndexBuffer,
-                           IndicesSize, 0u, pData->StartIndexOffset, 0);
+                           IndicesSize, 0u, pData->StartIndexOffset, 0, 0);
 }
 
 /* ---- Event Queries ---- */
@@ -2186,7 +2998,7 @@ static HRESULT APIENTRY G7UmdStateSet(HANDLE hDevice, D3DDDIARG_STATESET *pData)
             return E_OUTOFMEMORY;
         sb->magic = G7_MAGIC_STATEBLOCK;
         sb->type = pData->StateBlockType;
-        sb->state = dev->state;
+        umd_copy(&sb->state, &dev->state, sizeof(dev->state));
         sb->next = dev->stateblocks;
         dev->stateblocks = sb;
         pData->hStateSet = (HANDLE)sb;
@@ -2204,14 +3016,14 @@ static HRESULT APIENTRY G7UmdStateSet(HANDLE hDevice, D3DDDIARG_STATESET *pData)
         G7_STATEBLOCK *sb = umd_find_stateblock(dev, pData->hStateSet);
         if (!sb)
             return D3DDDIERR_INVALIDHANDLE;
-        sb->state = dev->state;
+        umd_copy(&sb->state, &dev->state, sizeof(dev->state));
         return S_OK;
     }
     case G7_STATESET_EXECUTE: {
         G7_STATEBLOCK *sb = umd_find_stateblock(dev, pData->hStateSet);
         if (!sb)
             return D3DDDIERR_INVALIDHANDLE;
-        dev->state = sb->state;
+        umd_copy(&dev->state, &sb->state, sizeof(dev->state));
         return S_OK;
     }
     case G7_STATESET_DELETE: {

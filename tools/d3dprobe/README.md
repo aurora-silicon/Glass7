@@ -118,6 +118,12 @@ are ever logged.
   `d3d9_ps_hr`, `d3d9_shader_draw_hr`, `d3d9_shader_readback_hr`,
   `d3d9_shader_px_match` (`0..2`), `d3d9_shader_px_ok`,
   `d3d9_shader_present_hr`, `d3d9_shader_ok`, `d3d9_hal_ok`.
+  The [SM2 trial](../../firmware/agx/SHADER_TRIAL.md) also reports
+  `d3d9_shader_fence` and `d3d9_shader_mask` from the loaded Glass7
+  driver, then checks both arms of a separate conditional VS with
+  `d3d9_shader_branches`. The driver identity heuristic still classifies
+  g7umd as a software renderer. Use the two VP mode fields for device
+  creation and match the fence and mask with the host for GPU execution.
 - **Direct3D 9Ex**: `d3d9ex_obj_hr`, `d3d9ex_obj_ok`, `d3d9ex_adapters`,
   `d3d9ex_luid_hr`, `d3d9ex_luid_ok`, `d3d9ex_luid_match_kmt`, `d3d9ex_mode_hr`,
   `d3d9ex_dev_hw_hr`, `d3d9ex_dev_sw_hr`, `d3d9ex_dev_ok`, `d3d9ex_vp_mode`,

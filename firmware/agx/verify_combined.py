@@ -191,7 +191,7 @@ def step_host_combined_e2e(
         str(core / "agxw_g15_job.c"),
         str(agx_sub / "drm-shim/asahi_agx3b_stream_validator.c"),
         str(agx_sub / "drm-shim/asahi_g15s_stream_gate.c"),
-        str(render_shaders / "agx3b_disasm.c"),
+        str(work / "render-shaders" / "agx3b_disasm.c"),
         str(mesa_cache / "libg7_aurora_agx.a"),
         "-lm",
         "-o", str(bin_path),
@@ -364,10 +364,16 @@ def step_prepare_and_pair_e2e(
         "--trial-timing", "--live-status", "--adaptive-cooling",
         "--agx-present", str(glass_repo), str(present_shaders),
     ])
+    # The legacy triangle-only profile has no constant upload path.
+    legacy_render = render_shaders
+    if (render_shaders / "shader_program.json").is_file():
+        if audit_comb_a.get("sm2_bundle_sha256") != sha256((render_shaders / "g7_render_bundle.h").read_bytes()).hexdigest():
+            raise RuntimeError("missing pinned SM2 bundle in combined audit")
+        legacy_render = work / "render-shaders"
     out_tri = work / "prep-triangle"
     audit_tri = run_prepare(out_tri, [
         "--trial-timing", "--trial-console", "--adaptive-cooling", "--wddm-irq",
-        "--agx-triangle", str(glass_repo), str(render_shaders),
+        "--agx-triangle", str(glass_repo), str(legacy_render),
     ])
     if audit_p_ram.get("combined") or audit_p_ram.get("native_triangles"):
         raise RuntimeError("Mode 4 present-RAM metadata regressed")

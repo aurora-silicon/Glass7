@@ -621,6 +621,7 @@ def build_agx_library(
     mode: str,
     shader_dir: Path | None,
     render_shader_dir: Path | None = None,
+    sm2_pin: str | None = None,
     work_dir: Path,
     overlay_dir: Path,
     tools: dict[str, str],
@@ -649,6 +650,8 @@ def build_agx_library(
             fail("combined mode requires both compiled present and render shaders")
         shutil.copyfile(shader_dir / "g7_present_bundle.h", inc_work / "g7_present_bundle.h")
         shutil.copyfile(render_shader_dir / "g7_render_bundle.h", inc_work / "g7_render_bundle.h")
+    if sm2_pin and (mode != "combined" or sha256_file(inc_work / "g7_render_bundle.h") != sm2_pin):
+        fail("SM2 requires the pinned combined render bundle")
 
     base_inc = [
         HERE / "include/freestanding",
@@ -715,7 +718,8 @@ def build_agx_library(
     )
     compile_one(
         HERE / "host/g7_agx_platform.c",
-        ("-march=armv8.5-a", f"-DG7_AGX_MODE={mode_id}"),
+        ("-march=armv8.5-a", f"-DG7_AGX_MODE={mode_id}",
+         *(("-DG7_PINNED_SM2=1",) if sm2_pin else ())),
     )
 
     for rel in LIBC_SOURCES:

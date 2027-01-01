@@ -8,6 +8,10 @@ owns a fixed 128×128 offscreen target. The Windows driver expands a lossless
 two-color readback into the locked render target. The rest of the pipeline
 still uses the software implementation.
 
+For hardware vertex processing and a compiled D3D9 shader pair, use the
+[combined SM2 profile](SHADER_TRIAL.md). The legacy triangle-only bundle
+does not advertise the SM2 mailbox operation.
+
 ## Failure modes and proof
 
 * A nonmatching board, firmware, bundle, or missing power session must leave

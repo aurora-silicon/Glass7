@@ -110,16 +110,17 @@ static const G7_PX_EXPECT g_ff_expect[G7D3D_FF_SAMPLES] = {
     {  84u, 48u, 0x10u, 0x20u, 0x30u }  /* right triangle exterior in same bbox */
 };
 
-/* Clip-space centered quad [-0.5, +0.5] -> pixels [32..96, 32..96] */
+/* Clip-space centered quad [-1, +1] scaled by VS c0 -> pixels [32..96, 32..96] */
 static const G7_SH_VERTEX g_sh_verts[6] = {
-    { -0.5f,  0.5f, 0.0f, 1.0f, 0.125f, 0.25f, 0.50f, 1.0f },
-    {  0.5f,  0.5f, 0.0f, 1.0f, 0.125f, 0.25f, 0.50f, 1.0f },
-    {  0.5f, -0.5f, 0.0f, 1.0f, 0.125f, 0.25f, 0.50f, 1.0f },
-    { -0.5f,  0.5f, 0.0f, 1.0f, 0.125f, 0.25f, 0.50f, 1.0f },
-    {  0.5f, -0.5f, 0.0f, 1.0f, 0.125f, 0.25f, 0.50f, 1.0f },
-    { -0.5f, -0.5f, 0.0f, 1.0f, 0.125f, 0.25f, 0.50f, 1.0f }
+    { -1.0f,  1.0f, 0.0f, 1.0f, 0.125f, 0.25f, 0.50f, 1.0f },
+    {  1.0f,  1.0f, 0.0f, 1.0f, 0.125f, 0.25f, 0.50f, 1.0f },
+    {  1.0f, -1.0f, 0.0f, 1.0f, 0.125f, 0.25f, 0.50f, 1.0f },
+    { -1.0f,  1.0f, 0.0f, 1.0f, 0.125f, 0.25f, 0.50f, 1.0f },
+    {  1.0f, -1.0f, 0.0f, 1.0f, 0.125f, 0.25f, 0.50f, 1.0f },
+    { -1.0f, -1.0f, 0.0f, 1.0f, 0.125f, 0.25f, 0.50f, 1.0f }
 };
 
+static const float g_sh_vs_c0[4] = { 0.5f, 0.5f, 1.0f, 1.0f };
 static const float g_sh_ps_c0[4] = { 0.75f, 0.25f, 0.0f, 0.0f };
 
 static const G7_PX_EXPECT g_sh_expect[G7D3D_SH_SAMPLES] = {
@@ -405,6 +406,9 @@ typedef struct {
     uint32_t d3d9_shader_px_ok;
     uint32_t d3d9_shader_present_hr;
     uint32_t d3d9_shader_ok;
+    uint32_t d3d9_shader_fence;
+    uint32_t d3d9_shader_mask;
+    uint32_t d3d9_shader_branches;
     uint32_t linear_hr, linear_match;
     uint32_t d3d9_depth_zcmp_caps;
     uint32_t d3d9_depth_stencil_caps;
@@ -1940,6 +1944,51 @@ done:
 #undef G7_DS_STEP
 }
 
+/* vs_2_0 requires one static branch level. Run both sides with the
+ * same PS, declaration and constants as the pinned program. This distinct
+ * VS must use the driver fallback without submitting a native batch. */
+static uint32_t check_vertex_branches(IDirect3DDevice9 *dev) {
+    static const DWORD code[] = {
+        0xFFFE0200u,
+        0x0200001Fu, 0x80000000u, 0x900F0000u, /* dcl_position v0 */
+        0x0200001Fu, 0x8000000Au, 0x900F0001u, /* dcl_color v1 */
+        0x01000028u, 0xE0E40800u,              /* if b0 */
+        0x03000005u, 0xC00F0000u, 0x90E40000u, 0xA0E40000u, /* mul oPos,v0,c0 */
+        0x0000002Au,                           /* else */
+        0x02000001u, 0xC00F0000u, 0x90E40000u, /* mov oPos,v0 */
+        0x0000002Bu,                           /* endif */
+        0x02000001u, 0xD00F0000u, 0x90E40001u, /* mov oD0,v1 */
+        0x0000FFFFu
+    };
+    IDirect3DVertexShader9 *vs = NULL;
+    uint32_t passes = 0;
+    HRESULT hr = IDirect3DDevice9_CreateVertexShader(dev, code, &vs);
+    if (FAILED(hr) || !vs) return 0;
+    hr = IDirect3DDevice9_SetVertexShader(dev, vs);
+    for (BOOL scale = FALSE; scale <= TRUE && SUCCEEDED(hr); ++scale) {
+        G7_PX_EXPECT expected[] = {g_sh_expect[0], g_sh_expect[1]};
+        uint32_t match = 0;
+        if (!scale) {
+            expected[1] = expected[0];
+            expected[1].x = expected[1].y = 8u;
+        }
+        hr = IDirect3DDevice9_SetVertexShaderConstantB(dev, 0, &scale, 1);
+        if (SUCCEEDED(hr)) hr = IDirect3DDevice9_Clear(dev, 0, NULL, D3DCLEAR_TARGET,
+                                                       G7D3D_SH_BG_ARGB, 1.0f, 0);
+        if (SUCCEEDED(hr)) hr = IDirect3DDevice9_BeginScene(dev);
+        if (SUCCEEDED(hr)) {
+            HRESULT draw = IDirect3DDevice9_DrawPrimitiveUP(dev, D3DPT_TRIANGLELIST, 2,
+                                                            g_sh_verts, sizeof(G7_SH_VERTEX));
+            hr = IDirect3DDevice9_EndScene(dev);
+            if (FAILED(draw)) hr = draw;
+        }
+        if (SUCCEEDED(hr)) hr = verify_backbuffer_pixels(dev, expected, 2, NULL, &match);
+        if (SUCCEEDED(hr) && match == 2) ++passes;
+    }
+    IDirect3DVertexShader9_Release(vs);
+    return passes;
+}
+
 static void run_d3d9_device_tests(IDirect3DDevice9 *dev) {
     HRESULT hr;
 
@@ -2012,6 +2061,7 @@ static void run_d3d9_device_tests(IDirect3DDevice9 *dev) {
                 if (SUCCEEDED(hr)) hr = IDirect3DDevice9_SetVertexDeclaration(dev, vdecl);
                 if (SUCCEEDED(hr)) hr = IDirect3DDevice9_SetVertexShader(dev, vs);
                 if (SUCCEEDED(hr)) hr = IDirect3DDevice9_SetPixelShader(dev, ps);
+                if (SUCCEEDED(hr)) hr = IDirect3DDevice9_SetVertexShaderConstantF(dev, 0, g_sh_vs_c0, 1);
                 if (SUCCEEDED(hr)) hr = IDirect3DDevice9_SetPixelShaderConstantF(dev, 0, g_sh_ps_c0, 1);
                 if (SUCCEEDED(hr)) {
                     hr = IDirect3DDevice9_BeginScene(dev);
@@ -2034,9 +2084,25 @@ static void run_d3d9_device_tests(IDirect3DDevice9 *dev) {
 
                     hr = IDirect3DDevice9_Present(dev, NULL, NULL, NULL, NULL);
                     g_ctx.rep.d3d9_shader_present_hr = (uint32_t)hr;
+                    /* Match the exact shader batch observed by this process
+                     * to the firmware retirement, even if the CPU fallback
+                     * happened to produce identical pixels. */
+                    typedef void (WINAPI *ReadTriangle)(UINT *);
+                    ReadTriangle read_triangle = NULL;
+                    load_proc(GetModuleHandleW(L"g7umd.dll"), "G7ReadTriangle", &read_triangle);
+                    if (read_triangle) {
+                        UINT info[5] = { 0xFFFFFFFFu, 0, 0, 0, 0 };
+                        read_triangle(info);
+                        if (info[0] == S_OK && info[3] == 4096u) {
+                            g_ctx.rep.d3d9_shader_fence = info[1];
+                            g_ctx.rep.d3d9_shader_mask = info[4];
+                        }
+                    }
                     pump_messages();
 
                     g_ctx.rep.d3d9_shader_ok = (g_ctx.rep.d3d9_shader_px_ok && hr == S_OK) ? 1u : 0u;
+                    if (g_ctx.rep.d3d9_shader_ok && g_ctx.rep.d3d9_vp_mode == G7D3D_VP_HW)
+                        g_ctx.rep.d3d9_shader_branches = check_vertex_branches(dev);
                 }
 
                 IDirect3DDevice9_SetVertexShader(dev, NULL);
@@ -2515,6 +2581,9 @@ static void format_report(void) {
     kv_u32("d3d9_shader_px_ok", r->d3d9_shader_px_ok);
     kv_hex("d3d9_shader_present_hr", r->d3d9_shader_present_hr);
     kv_u32("d3d9_shader_ok", r->d3d9_shader_ok);
+    kv_u32("d3d9_shader_fence", r->d3d9_shader_fence);
+    kv_hex("d3d9_shader_mask", r->d3d9_shader_mask);
+    kv_u32("d3d9_shader_branches", r->d3d9_shader_branches);
     if (g_ctx.opts.require_linear) {
         kv_hex("d3d9_linear_hr", r->linear_hr);
         kv_u32("d3d9_linear_px_match", r->linear_match);

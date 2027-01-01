@@ -15,6 +15,32 @@ HERE = Path(__file__).resolve().parent
 BUNDLE_SHA256 = "df8f91d0ef26444fa0f332198c21bed1f707fcabd046f1964244c7ec0cce803d"
 RENDER_BUNDLE_SHA256 = "a3aba01911e4ff51965ab5bc719f9027c39ec58eeef646bd359452615bd9b373"
 
+# Exact offline translation of the G7D3D SM2 pair. Never load guest-provided code.
+SM2_BUNDLE_SHA256 = "45a7c74587dfe365f93516cca1b0f8edf285095f698191260295553b53121699"
+SM2_VS_SHA256 = "829593654cebf38446642dd0fe6e9ab8707d67c0337d143bb1526e5a82855428"
+SM2_PS_SHA256 = "47845f2eebea353abad6091551bdeec1c2b563672d24799ccd71f3d91e8a03c2"
+
+
+def verify_sm2(directory):
+    header = directory / "g7_render_bundle.h"
+    manifest = directory / "shader_program.json"
+    for path in (header, manifest):
+        if path.is_symlink() or not path.is_file():
+            agx.fail(f"expected regular SM2 artifact: {path}")
+    receipt = json.loads(manifest.read_text())
+    pair = receipt["d3d9"]
+    if (agx.sha256_file(header) != SM2_BUNDLE_SHA256 or
+            receipt["outputs"][header.name] != SM2_BUNDLE_SHA256 or
+            receipt["schema"] != "glass7.agx.d3d9-shader-cache.v1" or
+            receipt["chip"] != "G15C" or receipt["isa_encoding"] != "AGX3B" or
+            receipt["options"] != dict(point_clamp=False, resident_sampler_mask=0, y_flip=True) or
+            pair["vertex_stride_bytes"] != 32 or
+            pair["vs_const_gpu_va"] != "0x4000000400" or pair["ps_const_gpu_va"] != "0x4000000600" or
+            pair["vs"]["sha256"] != SM2_VS_SHA256 or pair["ps"]["sha256"] != SM2_PS_SHA256):
+        agx.fail("unqualified SM2 render program")
+    return receipt
+
+
 INERT_AGX_CAP = (
     "STATIC\n"
     "BOOLEAN\n"
@@ -255,11 +281,15 @@ def compose_desktop(source, output, glass, shaders, render_shaders=None, *, tria
     host = HERE.parent / "host"
     includes = [host / "G7AgxHost.inc"]
     render_receipt = None
+    sm2 = combined and (render_shaders / "shader_program.json").exists()
     if combined:
         receipt = verify_bundle(shaders)
-        render_receipt = agx.verify_shader_dir(render_shaders)
-        if agx.sha256_file(render_shaders / "g7_render_bundle.h") != RENDER_BUNDLE_SHA256:
-            agx.fail("unqualified triangle shader bundle")
+        if sm2:
+            render_receipt = verify_sm2(render_shaders)
+        else:
+            render_receipt = agx.verify_shader_dir(render_shaders)
+            if agx.sha256_file(render_shaders / "g7_render_bundle.h") != RENDER_BUNDLE_SHA256:
+                agx.fail("unqualified triangle shader bundle")
         subprocess.run(["git", "apply", host / "triangle.patch"], cwd=overlay, check=True)
         includes.extend([
             HERE / "g7_present.h",
@@ -284,12 +314,16 @@ def compose_desktop(source, output, glass, shaders, render_shaders=None, *, tria
         includes.append(HERE / "G7PresentBench.inc")
     for path in includes:
         shutil.copyfile(path, overlay / path.name)
+    if sm2:
+        queue = overlay / "G7Triangle.inc"
+        queue.write_text("#define G7_PINNED_SM2 1\n" + queue.read_text())
     lib_mode = "combined" if combined else ("triangle" if triangle else "present")
     with tempfile.TemporaryDirectory(dir=output) as tmp:
         lib, probe, inputs = agx.build_agx_library(
             glass_root=glass.resolve(), mode=lib_mode,
             shader_dir=shaders,
             render_shader_dir=render_shaders if combined else None,
+            sm2_pin=SM2_BUNDLE_SHA256 if sm2 else None,
             work_dir=Path(tmp), overlay_dir=overlay, tools=agx.resolve_tools())
     audit = dict(
         target="j516c",
@@ -308,6 +342,8 @@ def compose_desktop(source, output, glass, shaders, render_shaders=None, *, tria
         audit["desktop_present"] = True
         audit["native_triangles"] = True
         audit["render_shader"] = render_receipt
+        if sm2:
+            audit["sm2_bundle_sha256"] = SM2_BUNDLE_SHA256
     elif triangle:
         audit["native_triangles"] = True
     (output / "desktop.json").write_text(json.dumps(audit, indent=2) + "\n")

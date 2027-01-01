@@ -999,6 +999,10 @@ static int test_bundle_e2e(const char *label, const char *g7sb_path,
     vs_consts[4][1] = f32_to_bits(1.0f);
     vs_consts[4][2] = f32_to_bits(1.0f);
     vs_consts[4][3] = f32_to_bits(1.0f);
+    if (strcmp(label, "d3dprobe_sm20") == 0) {
+        vs_consts[0][0] = vs_consts[0][1] = f32_to_bits(0.5f);
+        vs_consts[0][2] = vs_consts[0][3] = f32_to_bits(1.0f);
+    }
     /* Exact tools/d3dprobe g_sh_ps_c0 = {0.75, 0.25, 0.0, 0.0} */
     ps_consts[0][0] = f32_to_bits(0.75f);
     ps_consts[0][1] = f32_to_bits(0.25f);
@@ -1020,12 +1024,12 @@ static int test_bundle_e2e(const char *label, const char *g7sb_path,
     /* 5. Submit exact tools/d3dprobe 128x128 clip-space quad draw! */
     struct g7_render_vertex verts[6];
     const float qpos[6][4] = {
-        {-0.5f,  0.5f, 0.0f, 1.0f},
-        { 0.5f,  0.5f, 0.0f, 1.0f},
-        { 0.5f, -0.5f, 0.0f, 1.0f},
-        {-0.5f,  0.5f, 0.0f, 1.0f},
-        { 0.5f, -0.5f, 0.0f, 1.0f},
-        {-0.5f, -0.5f, 0.0f, 1.0f},
+        {-1.0f,  1.0f, 0.0f, 1.0f},
+        { 1.0f,  1.0f, 0.0f, 1.0f},
+        { 1.0f, -1.0f, 0.0f, 1.0f},
+        {-1.0f,  1.0f, 0.0f, 1.0f},
+        { 1.0f, -1.0f, 0.0f, 1.0f},
+        {-1.0f, -1.0f, 0.0f, 1.0f},
     };
     for (unsigned i = 0u; i < 6u; ++i) {
         verts[i].pos_bits[0] = f32_to_bits(qpos[i][0]);
@@ -1139,7 +1143,7 @@ static int test_negative_c_checks(const char *d3dprobe_g7sb_path,
             "C validator rejected real d3dprobe PS");
     REQUIRE(g7s_d3d9_validate_linkage(&vs_sum, &ps_sum) == G7S_OK,
             "C linkage validator rejected real d3dprobe VS+PS");
-    REQUIRE(vs_sum.runtime_const_mask == 0u && ps_sum.runtime_const_mask == 1u,
+    REQUIRE(vs_sum.runtime_const_mask == 1u && ps_sum.runtime_const_mask == 1u,
             "unexpected d3dprobe runtime const masks in C validator");
     free(vs_raw);
     free(ps_raw);

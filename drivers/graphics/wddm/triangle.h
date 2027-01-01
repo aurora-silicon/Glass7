@@ -1,9 +1,12 @@
 /* SPDX-License-Identifier: MIT
- * V2 firmware-owned queue. XY stores x | y << 16 in 1/16-pixel units.
+ * V3 firmware-owned queue. XY stores x | y << 16 in 1/16-pixel units
+ * for flat draws. The SM2 program takes untransformed clip coordinates
+ * encoded as (coord + 1) * 1024 and two RGB triplets in units of 1/256.
+ * It has fixed z=0, w=1, A=1, VS scale=(1/2,1/2,1,1) and PS bias A=0.
  * All offsets are in the private 4 KiB DISPI BAR. No addresses cross it. */
 #ifndef G7_TRIANGLE_H
 #define G7_TRIANGLE_H
-#define G7_TRI_ID          0x47375432u
+#define G7_TRI_ID          0x47375433u
 #define G7_TRI_EDGE        128u
 #define G7_TRI_WORDS       512u
 #define G7_TRI_BASE        0x640u
@@ -15,6 +18,10 @@
 #define G7_TRI_SELECT      0x658u
 #define G7_TRI_RELEASE     0x65cu
 #define G7_TRI_AVAILABLE   0x660u
+#define G7_TRI_PROGRAM     0x664u
+#define G7_TRI_DIFFUSE     0x668u
+#define G7_TRI_ADD         0x66cu
+#define G7_TRI_SM2         1u
 #define G7_TRI_XY          0x680u
 #define G7_TRI_PRESENT     0x740u
 #define G7_TRI_READBACK    0x800u
@@ -32,7 +39,20 @@
 #define G7_TRI_XY_OK(v)    (((v) & 65535u) <= 2048u && ((v) >> 16) <= 2048u)
 typedef struct {
     unsigned int magic, color, count, sequence, xy[3 * G7_TRI_BATCH];
+    unsigned int program, diffuse, add;
 } G7_TRI_COMMAND;
+/* Receipt for the raw, ordered vertex stream after command validation.
+ * Keep this independent of the GPU output mask and its checksum. */
+static inline unsigned int g7_tri_input_hash(const G7_TRI_COMMAND *cmd)
+{
+    unsigned int h = 2166136261u;
+    for (unsigned int i = 0; i < 3u * cmd->count; ++i)
+        h = (h ^ cmd->xy[i]) * 16777619u;
+    return h;
+}
+#define G7_TRI_PROGRAM_OK(c) \
+    ((c)->program == G7_TRI_SM2 ? (((c)->diffuse | (c)->add) >> 24) == 0u : \
+     ((c)->program | (c)->diffuse | (c)->add) == 0u)
 typedef struct {
     G7_TRI_COMMAND cmd;
     unsigned int mask[G7_TRI_WORDS];

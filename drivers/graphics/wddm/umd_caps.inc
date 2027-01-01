@@ -93,7 +93,7 @@ static void g7_umd_fill_d3d9_caps(D3DCAPS9 *c) {
     c->PresentationIntervals = D3DPRESENT_INTERVAL_ONE | D3DPRESENT_INTERVAL_IMMEDIATE;
     c->CursorCaps = 0u;
 
-    /* Software-rasterized D3D9 HAL path: SW vertex processing only (no HW T&L, no pure device). */
+    /* Baseline D3D9 HAL. The PS20 lab profile extends these caps below. */
     c->DevCaps = D3DDEVCAPS_EXECUTESYSTEMMEMORY |
                  D3DDEVCAPS_TLVERTEXSYSTEMMEMORY |
                  D3DDEVCAPS_TEXTURESYSTEMMEMORY |
@@ -195,18 +195,31 @@ static void g7_umd_fill_d3d9_caps(D3DCAPS9 *c) {
     c->MaxStreams = G7_MAX_STREAMS;
     c->MaxStreamStride = 256u;
 
-    /* The Windows runtime performs software vertex processing. */
+    /* The regular build relies on Windows software vertex processing. */
     c->VertexShaderVersion = D3DVS_VERSION(0u, 0u);
     c->MaxVertexShaderConst = 0u;
 #ifdef G7_LAB_PS20
-    /* Only enable in the dedicated shader lab. The interpreter rejects
-       unsupported programs at creation and has two 2D texture inputs.
+    /* Only enable in the dedicated PS20 shader lab. Both the bounded vs_2_0
+       and ps_2_0 interpreters reject unsupported programs at creation; HW
+       vertex processing is enabled for bounded transformed draws (vs_2_0
+       and unlit fixed-function world/view/projection) without claiming
+       PUREDEVICE, fixed-function lighting, user clip planes, vertex blending,
+       nested or dynamic flow control, relative addressing, or vertex textures.
        Linear filtering is implemented for supported 2D XRGB/ARGB textures;
        depth/stencil testing (D24S8/D24X8/D16/D16_LOCKABLE), depth bias,
        two-sided stencil, perspective-correct interpolation, separate alpha
        blend, and blend factor are genuinely implemented in software.
-       W-buffer, mip, anisotropic, cube, volume, vertex-texture, multi-stage,
-       HW vertex processing, and StretchRect linear filter caps remain disabled. */
+       W-buffer, mip, anisotropic, cube, volume, vertex-texture, and
+       StretchRect linear filter caps remain disabled. */
+    c->DevCaps |= D3DDEVCAPS_HWTRANSFORMANDLIGHT;
+    c->FVFCaps = 2u | D3DFVFCAPS_DONOTSTRIPELEMENTS;
+    c->VertexShaderVersion = D3DVS_VERSION(2u, 0u);
+    c->MaxVertexShaderConst = G7_MAX_VS_CONSTS;
+    c->VS20Caps.Caps = 0u;
+    c->VS20Caps.DynamicFlowControlDepth = D3DVS20_MIN_DYNAMICFLOWCONTROLDEPTH;
+    c->VS20Caps.NumTemps = D3DVS20_MIN_NUMTEMPS;
+    c->VS20Caps.StaticFlowControlDepth = D3DVS20_MIN_STATICFLOWCONTROLDEPTH;
+    c->MaxVShaderInstructionsExecuted = 256u;
     c->PrimitiveMiscCaps |= G7_D3DPMISCCAPS_FOGINFVF |
                             D3DPMISCCAPS_MASKZ |
                             D3DPMISCCAPS_SEPARATEALPHABLEND;

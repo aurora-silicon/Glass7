@@ -7,6 +7,7 @@
 
 #include <stdint.h>
 
+#ifndef G7D3D_PROGRAMS_ONLY
 /* Exit codes */
 #define G7D3D_EXIT_PASS         0
 #define G7D3D_EXIT_FAIL         1
@@ -98,15 +99,17 @@
 #define G7D3D_WP_CAPTION        1
 #define G7D3D_CS_ACTIVE         1
 
+#endif /* !G7D3D_PROGRAMS_ONLY */
+
 /* Pre-assembled D3D9 SM 2.0 vertex shader bytecode (vs_2_0):
  *   vs_2_0
  *   dcl_position v0
  *   dcl_color v1
- *   mov oPos, v0
+ *   mul oPos, v0, c0
  *   mov oD0, v1
  *   end
  */
-static const uint32_t g7d3d_vs20_bytecode[14] = {
+static const uint32_t g7d3d_vs20_bytecode[15] = {
     0xFFFE0200u, /* vs_2_0 */
     0x0200001Fu, /* dcl (len=2) */
     0x80000000u, /*   usage=D3DDECLUSAGE_POSITION(0), index=0 */
@@ -114,9 +117,10 @@ static const uint32_t g7d3d_vs20_bytecode[14] = {
     0x0200001Fu, /* dcl (len=2) */
     0x8000000Au, /*   usage=D3DDECLUSAGE_COLOR(10), index=0 */
     0x900F0001u, /*   v1.xyzw */
-    0x02000001u, /* mov (len=2) */
-    0xC00F0000u, /*   oPos.xyzw (D3DSPR_RASTOUT=4, reg=0) */
-    0x90E40000u, /*   v0.xyzw (noswizzle) */
+    0x03000005u, /* mul (len=3) */
+    0xC00F0000u, /*   oPos.xyzw */
+    0x90E40000u, /*   v0.xyzw */
+    0xA0E40000u, /*   c0.xyzw */
     0x02000001u, /* mov (len=2) */
     0xD00F0000u, /*   oD0.xyzw (D3DSPR_ATTROUT=5, reg=0) */
     0x90E40001u, /*   v1.xyzw (noswizzle) */
@@ -147,6 +151,7 @@ static const uint32_t g7d3d_ps20_bytecode[12] = {
     0x0000FFFFu  /* end */
 };
 
+#ifndef G7D3D_PROGRAMS_ONLY
 /* WDDM D3DKMT kernel thunk ABI definitions (Windows Vista / 7 / 8.1 x64) */
 #define G7_KMTQAITYPE_UMDRIVERNAME   1u
 #define G7_KMTQAITYPE_GETSEGMENTSIZE 3u
@@ -205,4 +210,5 @@ G7D3D_STATIC_ASSERT(d3dkmt_seg_size,
 G7D3D_STATIC_ASSERT(d3dkmt_umd_size,
     sizeof(G7_D3DKMT_UMDFILENAMEINFO) == 524);
 
+#endif /* !G7D3D_PROGRAMS_ONLY */
 #endif /* G7D3D_ABI_H */

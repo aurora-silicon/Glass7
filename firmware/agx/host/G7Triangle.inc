@@ -12,6 +12,9 @@ G7TriangleRegister (CSM_MACHINE *M, CSM_U32 Off, CSM_BOOL Write, CSM_U32 Value)
   if (Status == G7_TRI_FAULT) return 0;
   if (!Write) {
     if (Off == G7_TRI_BASE) return G7_TRI_ID;
+#if defined(G7_PINNED_SM2) || defined(AURORA_CSM_HOST)
+    if (Off == G7_TRI_PROGRAM) return G7_TRI_SM2;
+#endif
     if (Off == G7_TRI_REQUEST) return Q->submitted;
     if (Off == G7_TRI_DONE) return Q->retired;
     if (Off == G7_TRI_AVAILABLE)
@@ -34,6 +37,9 @@ G7TriangleRegister (CSM_MACHINE *M, CSM_U32 Off, CSM_BOOL Write, CSM_U32 Value)
       Q->slots[G7_TRI_SLOT(Value)].cmd.sequence == Value)
     Q->slots[G7_TRI_SLOT(Value)].cmd.sequence = 0;
   if (Off == G7_TRI_COLOR) C->color = Value;
+  if (Off == G7_TRI_PROGRAM) C->program = Value;
+  if (Off == G7_TRI_DIFFUSE) C->diffuse = Value;
+  if (Off == G7_TRI_ADD) C->add = Value;
   if (Off == G7_TRI_COUNT) C->count = Value;
   if (Off >= G7_TRI_XY && Off < G7_TRI_XY + sizeof(C->xy))
     C->xy[(Off - G7_TRI_XY) / 4u] = Value;
@@ -42,12 +48,16 @@ G7TriangleRegister (CSM_MACHINE *M, CSM_U32 Off, CSM_BOOL Write, CSM_U32 Value)
       (C->color >> 24) == 255u && !Q->slots[G7_TRI_SLOT(Value)].cmd.sequence) {
     for (CSM_U32 i = 0; i < 3u * C->count; ++i)
       if (!G7_TRI_XY_OK(C->xy[i])) return 0;
+    if (!G7_TRI_PROGRAM_OK(C)) return 0;
+#if !defined(G7_PINNED_SM2) && !defined(AURORA_CSM_HOST)
+    if (C->program) return 0;
+#endif
     C->magic = G7_TRI_ID;
     C->sequence = Value;
     Q->slots[G7_TRI_SLOT(Value)].cmd = *C;
     Q->submitted = Value;
     Q->primitives += C->count;
-    C->count = 0;
+    C->count = C->program = C->diffuse = C->add = 0;
     if (Value - Q->retired > Q->peak) Q->peak = Value - Q->retired;
     if (Status != G7_TRI_BUSY) M->Vga.G7TriangleState = G7_TRI_PENDING;
   }

@@ -11,7 +11,7 @@ default build uses 800×600. The optional J516c profile uses 1728×1117. It uses
 synchronous software paging, and a CPU blitter. The [GDI raster operations](RASTER_FAILURE_MODES.md)
 cover one-to-one blits, fills, color keys and alpha blending. The guest programs DISPI.
 With the G15C presentation profile, the Mac GPU converts and scales the
-resulting framebuffer. The x64 user-mode driver uses Windows software
+resulting framebuffer. The regular x64 user-mode driver uses Windows software
 vertex processing, CPU rasterization, and WDDM presentation for windowed
 D3D9 and D3D9Ex. See the [driver interface](UMD_MINIPORT_INTERFACE.md)
 and [live diagnostics](D3DCHECK.md). A successful HAL device here is
@@ -123,9 +123,11 @@ regular package keeps the fixed-function driver. The shader trial adds
 a bounded CPU interpreter for a subset of ps_2_0. It accepts one diffuse
 color, two 2D samplers, two UV sets and one color target. The lab profile
 also supports private depth and stencil surfaces. Unsupported programs fail
-creation. Windows still performs vertex processing in software. This
-profile is for disposable testing and cannot claim full Shader Model 2
-or Direct3D 10 support.
+creation. The experimental profile also accepts hardware vertex
+processing devices and a subset of vs_2_0. The
+[pinned SM2 trial](../../../firmware/agx/SHADER_TRIAL.md) checks which
+work actually executes on G15C. It requires disposable media. It does
+not implement the full Shader Model 2 or Direct3D 10 API.
 
 The extra probe attempts D3D10CreateDevice1 with BGRA support at feature
 level 9_1 on the DXGI adapter matching KMT. On Windows 7 it also tests

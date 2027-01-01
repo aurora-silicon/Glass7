@@ -82,12 +82,23 @@ _Static_assert(sizeof(FORMATOP) == 20u, "Win7 x64 FORMATOP size");
 
 /* Limits for bounded UMD objects. */
 #define G7_MAX_SUBRESOURCES   16u
+#ifdef G7_LAB_PS20
+/* Win7 validates at least eight vertex streams for vs_2_0. Size all
+ * bindings, range checks and saved state together with the reported cap. */
+#define G7_MAX_STREAMS        8u
+#else
 #define G7_MAX_STREAMS        4u
+#endif
 #define G7_MAX_TEX_STAGES     8u
 #define G7_MAX_VDECL_ELEMENTS 32u
 #define G7_MAX_RENDER_STATES  256u
 #define G7_MAX_TSS_STATES     36u
 #define G7_MAX_BUFFER_BYTES   (32u * 1024u * 1024u)
+#ifdef G7_LAB_PS20
+#define G7_MAX_VS_CONSTS      256u
+#define G7_MAX_VS_INPUTS      16u
+#define G7_MAX_VS_DEFS        32u
+#endif
 
 #define G7_MAGIC_ADAPTER      0x41374755u /* 'UG7A' */
 #define G7_MAGIC_DEVICE       0x44374755u /* 'UG7D' */
@@ -95,6 +106,9 @@ _Static_assert(sizeof(FORMATOP) == 20u, "Win7 x64 FORMATOP size");
 #define G7_MAGIC_VDECL        0x56374755u /* 'UG7V' */
 #define G7_MAGIC_QUERY        0x51374755u /* 'UG7Q' */
 #define G7_MAGIC_STATEBLOCK   0x53374755u /* 'UG7S' */
+#ifdef G7_LAB_PS20
+#define G7_MAGIC_VSHADER      0x53563755u /* 'U7VS' */
+#endif
 
 typedef struct G7_ADAPTER_S    G7_ADAPTER;
 typedef struct G7_DEVICE_S     G7_DEVICE;
@@ -178,9 +192,50 @@ typedef struct G7_PIXEL_SHADER {
     UINT code[];
 } G7_PIXEL_SHADER;
 
+#ifdef G7_LAB_PS20
+#define G7_VS_OUT_POS         (1u << 0u)
+#define G7_VS_OUT_COLOR0      (1u << 1u)
+#define G7_VS_OUT_TEX0        (1u << 2u)
+#define G7_VS_OUT_TEX1        (1u << 3u)
+#define G7_VS_OUT_FOG         (1u << 4u)
+
+typedef struct {
+    UCHAR   usage;
+    UCHAR   usage_index;
+    UCHAR   write_mask;
+    BOOLEAN present;
+} G7_VS_DCL;
+
+typedef struct {
+    UINT  reg;
+    FLOAT val[4];
+} G7_VS_DEF;
+
+typedef struct G7_VERTEX_SHADER {
+    UINT                     magic;
+    struct G7_VERTEX_SHADER *next;
+    UINT                     words;
+    UINT                     dcl_mask;
+    UINT                     def_count;
+    UINT                     output_mask;
+    G7_VS_DCL                dcls[G7_MAX_VS_INPUTS];
+    G7_VS_DEF                defs[G7_MAX_VS_DEFS];
+    UINT                     code[];
+} G7_VERTEX_SHADER;
+#endif
+
 typedef struct {
     G7_PIXEL_SHADER *ps;
     FLOAT            ps_constants[32][4];
+#ifdef G7_LAB_PS20
+    G7_VERTEX_SHADER     *vs;
+    FLOAT                 vs_constants[G7_MAX_VS_CONSTS][4];
+    BOOL                  vs_bool[16];
+    D3DMATRIX             world;
+    D3DMATRIX             view;
+    D3DMATRIX             proj;
+    D3DDDIARG_SETMATERIAL material;
+#endif
     UINT             rs[G7_MAX_RENDER_STATES];
     UINT             tss[G7_MAX_TEX_STAGES][G7_MAX_TSS_STATES];
     G7_RESOURCE     *textures[G7_MAX_TEX_STAGES];
@@ -231,6 +286,9 @@ struct G7_DEVICE_S {
     G7_RESOURCE          *resources;
     G7_VDECL             *vdecls;
     G7_PIXEL_SHADER      *shaders;
+#ifdef G7_LAB_PS20
+    G7_VERTEX_SHADER     *vshaders;
+#endif
     G7_QUERY             *queries;
     G7_STATEBLOCK        *stateblocks;
 };
@@ -332,5 +390,17 @@ static G7_STATEBLOCK *umd_find_stateblock(G7_DEVICE *dev, HANDLE hSb) {
     }
     return NULL;
 }
+
+#ifdef G7_LAB_PS20
+static G7_VERTEX_SHADER *umd_find_vshader(G7_DEVICE *dev, HANDLE hShader) {
+    if (!dev || !hShader)
+        return NULL;
+    for (G7_VERTEX_SHADER *vs = dev->vshaders; vs; vs = vs->next) {
+        if ((HANDLE)vs == hShader && vs->magic == G7_MAGIC_VSHADER)
+            return vs;
+    }
+    return NULL;
+}
+#endif
 
 #endif /* G7_UMD_KMD_H */
