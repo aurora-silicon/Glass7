@@ -219,6 +219,132 @@ static void scanout(ADAPTER *a) {
     if (x)
         dispi(a, 8, x);
 }
+#ifdef G7_LAB_TRIANGLE
+static BOOLEAN g7_aperture_mapped(const ADAPTER *a, UINT64 off, SIZE_T bytes) {
+    if (off < APERTURE_BASE || off > (UINT64)APERTURE_BASE + APERTURE_BYTES)
+        return FALSE;
+    UINT64 rel = off - APERTURE_BASE;
+    if (bytes > APERTURE_BYTES - rel)
+        return FALSE;
+    if (!bytes)
+        return TRUE;
+    UINT first = (UINT)(rel >> PAGE_SHIFT);
+    UINT last = (UINT)((rel + bytes - 1u) >> PAGE_SHIFT);
+    for (UINT p = first; p <= last; p++)
+        if (!a->aperture[p])
+            return FALSE;
+    return TRUE;
+}
+static void g7_aperture_copy_out(const ADAPTER *a, UINT64 off, PUCHAR dst, SIZE_T bytes) {
+    UINT64 rel = off - APERTURE_BASE;
+    SIZE_T done = 0;
+    while (done < bytes) {
+        UINT64 cur = rel + done;
+        UINT page = (UINT)(cur >> PAGE_SHIFT);
+        SIZE_T page_off = (SIZE_T)(cur & (PAGE_SIZE - 1u));
+        SIZE_T chunk = PAGE_SIZE - page_off;
+        if (chunk > bytes - done)
+            chunk = bytes - done;
+        RtlCopyMemory(dst + done, a->aperture[page] + page_off, chunk);
+        done += chunk;
+    }
+}
+static void g7_aperture_copy_in(ADAPTER *a, UINT64 off, const UCHAR *src, SIZE_T bytes) {
+    UINT64 rel = off - APERTURE_BASE;
+    SIZE_T done = 0;
+    while (done < bytes) {
+        UINT64 cur = rel + done;
+        UINT page = (UINT)(cur >> PAGE_SHIFT);
+        SIZE_T page_off = (SIZE_T)(cur & (PAGE_SIZE - 1u));
+        SIZE_T chunk = PAGE_SIZE - page_off;
+        if (chunk > bytes - done)
+            chunk = bytes - done;
+        RtlCopyMemory(a->aperture[page] + page_off, src + done, chunk);
+        done += chunk;
+    }
+}
+static void g7_aperture_copy_within(ADAPTER *a, UINT64 dst_off, UINT64 src_off, SIZE_T bytes) {
+    if (!bytes || dst_off == src_off)
+        return;
+    UINT64 dst_rel = dst_off - APERTURE_BASE;
+    UINT64 src_rel = src_off - APERTURE_BASE;
+    if (dst_rel < src_rel || dst_rel >= src_rel + bytes) {
+        SIZE_T done = 0;
+        while (done < bytes) {
+            UINT64 s_cur = src_rel + done;
+            UINT64 d_cur = dst_rel + done;
+            SIZE_T s_off = (SIZE_T)(s_cur & (PAGE_SIZE - 1u));
+            SIZE_T d_off = (SIZE_T)(d_cur & (PAGE_SIZE - 1u));
+            SIZE_T chunk = bytes - done;
+            if (chunk > PAGE_SIZE - s_off)
+                chunk = PAGE_SIZE - s_off;
+            if (chunk > PAGE_SIZE - d_off)
+                chunk = PAGE_SIZE - d_off;
+            RtlMoveMemory(a->aperture[(UINT)(d_cur >> PAGE_SHIFT)] + d_off,
+                          a->aperture[(UINT)(s_cur >> PAGE_SHIFT)] + s_off, chunk);
+            done += chunk;
+        }
+    } else {
+        SIZE_T rem = bytes;
+        while (rem) {
+            UINT64 s_end = src_rel + rem;
+            UINT64 d_end = dst_rel + rem;
+            SIZE_T s_in = (SIZE_T)(s_end & (PAGE_SIZE - 1u));
+            SIZE_T d_in = (SIZE_T)(d_end & (PAGE_SIZE - 1u));
+            if (!s_in)
+                s_in = PAGE_SIZE;
+            if (!d_in)
+                d_in = PAGE_SIZE;
+            SIZE_T chunk = rem;
+            if (chunk > s_in)
+                chunk = s_in;
+            if (chunk > d_in)
+                chunk = d_in;
+            rem -= chunk;
+            UINT64 s_cur = src_rel + rem;
+            UINT64 d_cur = dst_rel + rem;
+            RtlMoveMemory(
+                a->aperture[(UINT)(d_cur >> PAGE_SHIFT)] + (SIZE_T)(d_cur & (PAGE_SIZE - 1u)),
+                a->aperture[(UINT)(s_cur >> PAGE_SHIFT)] + (SIZE_T)(s_cur & (PAGE_SIZE - 1u)),
+                chunk);
+        }
+    }
+}
+static void g7_aperture_fill(ADAPTER *a, UINT64 off, SIZE_T bytes, ULONG pattern) {
+    UINT64 rel = off - APERTURE_BASE;
+    SIZE_T done = 0;
+    while (done < bytes) {
+        UINT64 cur = rel + done;
+        UINT page = (UINT)(cur >> PAGE_SHIFT);
+        SIZE_T page_off = (SIZE_T)(cur & (PAGE_SIZE - 1u));
+        SIZE_T chunk = PAGE_SIZE - page_off;
+        if (chunk > bytes - done)
+            chunk = bytes - done;
+        ULONG *p = (ULONG *)(a->aperture[page] + page_off);
+        for (SIZE_T i = 0; i < chunk / 4u; i++)
+            p[i] = pattern;
+        done += chunk;
+    }
+}
+static NTSTATUS g7_scanout_aperture(ADAPTER *a, UINT seg2_off) {
+    SIZE_T row_bytes = (SIZE_T)WIDTH * 4u;
+    SIZE_T frame_bytes = row_bytes * (SIZE_T)HEIGHT;
+    if (!a->fb || frame_bytes > a->bytes)
+        return STATUS_INVALID_PARAMETER;
+    if (!g7_aperture_mapped(a, (UINT64)seg2_off, frame_bytes))
+        return STATUS_INVALID_PARAMETER;
+    for (UINT y = 0; y < HEIGHT; y++) {
+        SIZE_T row_off = (SIZE_T)y * row_bytes;
+        g7_aperture_copy_out(a, (UINT64)seg2_off + row_off, a->fb + row_off, row_bytes);
+    }
+    KeMemoryBarrier();
+    a->offset = 0;
+    if (a->mode && a->regs)
+        scanout(a);
+    KeMemoryBarrier();
+    return STATUS_SUCCESS;
+}
+#endif
 static NTSTATUS G7CommitVidPn(IN_CONST_HANDLE ctx, IN_CONST_PDXGKARG_COMMITVIDPN_CONST q) {
     ADAPTER *a = ctx;
     trace("Commit", q->AffectedVidPnSourceId);
@@ -269,6 +395,17 @@ static NTSTATUS G7SetVidPnSourceAddress(IN_CONST_HANDLE ctx,
         return STATUS_INVALID_PARAMETER;
     if (!q->hAllocation)
         return STATUS_SUCCESS;
+#ifdef G7_LAB_TRIANGLE
+    if (q->PrimarySegment == 2) {
+        if (q->PrimaryAddress.HighPart)
+            return STATUS_INVALID_PARAMETER;
+        NTSTATUS s = g7_scanout_aperture(a, q->PrimaryAddress.LowPart);
+        if (!NT_SUCCESS(s))
+            return s;
+        a->vsync_addr = q->PrimaryAddress.LowPart;
+        return STATUS_SUCCESS;
+    }
+#endif
     if (q->PrimarySegment != 1 || q->PrimaryAddress.HighPart ||
         (q->PrimaryAddress.LowPart & 3u) || WIDTH * HEIGHT * 4u > a->bytes ||
         q->PrimaryAddress.LowPart > a->bytes - WIDTH * HEIGHT * 4u)
@@ -276,6 +413,9 @@ static NTSTATUS G7SetVidPnSourceAddress(IN_CONST_HANDLE ctx,
     a->offset = q->PrimaryAddress.LowPart;
     if (a->mode && a->regs)
         scanout(a);
+#ifdef G7_LAB_TRIANGLE
+    a->vsync_addr = q->PrimaryAddress.LowPart;
+#endif
     return STATUS_SUCCESS;
 }
 static NTSTATUS G7SetVidPnSourceVisibility(IN_CONST_HANDLE ctx,
@@ -290,6 +430,32 @@ static NTSTATUS G7SetVidPnSourceVisibility(IN_CONST_HANDLE ctx,
 static NTSTATUS
 G7UpdateActiveVidPnPresentPath(IN_CONST_HANDLE ctx,
                                IN_CONST_PDXGKARG_UPDATEACTIVEVIDPNPRESENTPATH_CONST q) {
+#ifdef G7_LAB_TRIANGLE
+    ADAPTER *a = ctx;
+    if (!a || !q)
+        return STATUS_INVALID_PARAMETER;
+    trace("UpdatePath", q->VidPnPresentPathInfo.VidPnTargetId);
+    if (q->VidPnPresentPathInfo.VidPnTargetId != 0)
+        return STATUS_INVALID_PARAMETER;
+    const D3DKMDT_GAMMA_RAMP *gr = &q->VidPnPresentPathInfo.GammaRamp;
+    switch (gr->Type) {
+    case D3DDDI_GAMMARAMP_UNINITIALIZED:
+        return STATUS_SUCCESS;
+    case D3DDDI_GAMMARAMP_DEFAULT:
+        a->has_gamma = FALSE;
+        RtlZeroMemory(&a->gamma, sizeof(a->gamma));
+        return STATUS_SUCCESS;
+    case D3DDDI_GAMMARAMP_RGB256x3x16:
+        if (gr->DataSize != sizeof(D3DDDI_GAMMA_RAMP_RGB256x3x16) || !gr->Data.pRgb256x3x16)
+            return STATUS_INVALID_PARAMETER;
+        RtlCopyMemory(&a->gamma, gr->Data.pRgb256x3x16, sizeof(a->gamma));
+        a->has_gamma = TRUE;
+        return STATUS_SUCCESS;
+    default:
+        return STATUS_NOT_SUPPORTED;
+    }
+#else
     trace("UpdatePath", q->VidPnPresentPathInfo.VidPnTargetId);
     return q->VidPnPresentPathInfo.VidPnTargetId == 0 ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
+#endif
 }

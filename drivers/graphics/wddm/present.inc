@@ -20,7 +20,11 @@ static BOOLEAN G7InterruptRoutine(IN_CONST_PVOID ctx, IN_ULONG message) {
         DXGKARGCB_NOTIFY_INTERRUPT_DATA n = {0};
         n.InterruptType = DXGK_INTERRUPT_CRTC_VSYNC;
         n.CrtcVsync.VidPnTargetId = 0;
+#ifdef G7_LAB_TRIANGLE
+        n.CrtcVsync.PhysicalAddress.QuadPart = a->vsync_addr;
+#else
         n.CrtcVsync.PhysicalAddress.QuadPart = a->offset;
+#endif
         n.CrtcVsync.PhysicalAdapterMask = 1;
         a->k.DxgkCbNotifyInterrupt(a->k.DeviceHandle, &n);
     }
@@ -53,9 +57,15 @@ static NTSTATUS G7ControlInterrupt(IN_CONST_HANDLE ctx, IN_CONST_DXGK_INTERRUPT_
 typedef struct {
     UINT dst, src, dst_pitch, src_pitch, width, height, color;
     BOOLEAN fill;
+    BOOLEAN force_opaque;
 } BLIT;
+C_ASSERT(sizeof(BLIT) == 32);
 typedef struct {
     UINT count, src_base, dst_base, src_index, dst_index;
+#ifdef G7_LAB_TRIANGLE
+    UINT flip_segment;
+    BOOLEAN flip;
+#endif
     // Empty for ordinary Present and fast copy/fill. Only retain scalar raster
     // parameters, never the original command buffer or its subrectangle array.
     DXGK_RENDERKM_COMMAND raster;
@@ -103,6 +113,10 @@ static NTSTATUS G7RenderKm(IN_CONST_HANDLE ctx, INOUT_PDXGKARG_RENDER q) {
     RECT dr = {0}, sr = {0};
     const RECT *clips = NULL;
     BATCH *batch = q->pDmaBufferPrivateData;
+#ifdef G7_LAB_TRIANGLE
+    batch->flip = FALSE;
+    batch->flip_segment = 0;
+#endif
     DXGK_RENDERKM_COMMAND *raster = &batch->raster;
     RtlZeroMemory(raster, sizeof(*raster));
     raster->OpCode = cmd->OpCode;
@@ -205,6 +219,7 @@ static NTSTATUS G7RenderKm(IN_CONST_HANDLE ctx, INOUT_PDXGKARG_RENDER q) {
         b->width = r->right - r->left;
         b->height = r->bottom - r->top;
         b->fill = !s;
+        b->force_opaque = FALSE;
         b->color = color;
         if (s) {
             INT64 x = (INT64)r->left - dr.left + sr.left, y = (INT64)r->top - dr.top + sr.top;
@@ -222,13 +237,137 @@ static NTSTATUS G7RenderKm(IN_CONST_HANDLE ctx, INOUT_PDXGKARG_RENDER q) {
     q->MultipassOffset += cmd->CommandSize;
     return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
 }
+#ifdef G7_LAB_TRIANGLE
+C_ASSERT(G7_RENDER_MAX_RECTS <= RTL_FIELD_SIZE(BATCH, rects) / sizeof(BLIT));
+static NTSTATUS G7Render(IN_CONST_HANDLE ctx, INOUT_PDXGKARG_RENDER q) {
+    if (!q)
+        return STATUS_INVALID_PARAMETER;
+    trace("Render", q->CommandLength);
+    if (!q->pDmaBufferPrivateData || q->DmaBufferPrivateDataSize < sizeof(BATCH) ||
+        q->DmaSize < 8 || !q->pDmaBuffer || !q->pAllocationList || !q->pCommand ||
+        !q->pPatchLocationListOut || q->PatchLocationListOutSize < 2 || q->MultipassOffset != 0)
+        return STATUS_INVALID_PARAMETER;
+    if (q->CommandLength < sizeof(G7_RENDER_BLT_HDR) ||
+        q->CommandLength > G7_RENDER_CMD_BYTES(G7_RENDER_MAX_RECTS))
+        return STATUS_INVALID_USER_BUFFER;
+    BATCH *batch = q->pDmaBufferPrivateData;
+    G7_RENDER_BLT_HDR hdr = {0};
+    NTSTATUS status = STATUS_SUCCESS;
+    __try {
+        ProbeForRead((PVOID)q->pCommand, q->CommandLength, 4);
+        RtlCopyMemory(&hdr, q->pCommand, sizeof(hdr));
+        if (hdr.magic != G7_RENDER_MAGIC || hdr.opcode != G7_RENDER_OP_BLT ||
+            hdr.rect_count < 1u || hdr.rect_count > G7_RENDER_MAX_RECTS ||
+            q->CommandLength != G7_RENDER_CMD_BYTES(hdr.rect_count)) {
+            status = STATUS_INVALID_USER_BUFFER;
+            __leave;
+        }
+        if (hdr.src_alloc_idx >= q->AllocationListSize ||
+            hdr.dst_alloc_idx >= q->AllocationListSize) {
+            status = STATUS_INVALID_PARAMETER;
+            __leave;
+        }
+        const SURFACE *s = q->pAllocationList[hdr.src_alloc_idx].hDeviceSpecificAllocation;
+        const SURFACE *d = q->pAllocationList[hdr.dst_alloc_idx].hDeviceSpecificAllocation;
+        if (!s || !d) {
+            status = STATUS_INVALID_PARAMETER;
+            __leave;
+        }
+        RtlZeroMemory(&batch->raster, sizeof(batch->raster));
+        batch->flip = FALSE;
+        batch->flip_segment = 0;
+        batch->count = hdr.rect_count;
+        BOOLEAN opaque = (hdr.force_opaque || s->format == D3DDDIFMT_X8R8G8B8 ||
+                          d->format == D3DDDIFMT_X8R8G8B8)
+                             ? TRUE
+                             : FALSE;
+        const UCHAR *rect_base = (const UCHAR *)q->pCommand + sizeof(G7_RENDER_BLT_HDR);
+        for (UINT i = 0; i < hdr.rect_count; i++) {
+            G7_RENDER_BLT_RECT r;
+            RtlCopyMemory(&r, rect_base + (SIZE_T)i * sizeof(G7_RENDER_BLT_RECT), sizeof(r));
+            if (r.width == 0 || r.height == 0 || r.src_x < 0 || r.src_y < 0 || r.dst_x < 0 ||
+                r.dst_y < 0 || (UINT64)r.src_x + r.width > s->width ||
+                (UINT64)r.src_y + r.height > s->height ||
+                (UINT64)r.dst_x + r.width > d->width ||
+                (UINT64)r.dst_y + r.height > d->height) {
+                status = STATUS_INVALID_PARAMETER;
+                __leave;
+            }
+            BLIT *b = batch->rects + i;
+            b->dst = (UINT)r.dst_y * d->pitch + (UINT)r.dst_x * 4u;
+            b->dst_pitch = d->pitch;
+            b->src = (UINT)r.src_y * s->pitch + (UINT)r.src_x * 4u;
+            b->src_pitch = s->pitch;
+            b->width = r.width;
+            b->height = r.height;
+            b->fill = FALSE;
+            b->force_opaque = opaque;
+            b->color = 0;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return STATUS_INVALID_USER_BUFFER;
+    }
+    if (!NT_SUCCESS(status))
+        return status;
+    references(batch, q->pAllocationList, hdr.src_alloc_idx, hdr.dst_alloc_idx, q->pDmaBuffer,
+               &q->pPatchLocationListOut);
+    q->pDmaBuffer = (PUCHAR)q->pDmaBuffer + 8;
+    q->pDmaBufferPrivateData = batch + 1;
+    return STATUS_SUCCESS;
+}
+#endif
 static NTSTATUS G7Present(IN_CONST_HANDLE ctx, INOUT_PDXGKARG_PRESENT p) {
     trace("Present", p->Flags.Value);
+#ifdef G7_LAB_TRIANGLE
+    if ((p->Flags.Value == 4u || p->Flags.Value == 12u) && !p->pDmaBuffer) {
+        if (!p->pAllocationList)
+            return STATUS_INVALID_PARAMETER;
+        const SURFACE *src =
+            p->pAllocationList[DXGK_PRESENT_SOURCE_INDEX].hDeviceSpecificAllocation;
+        if (!src)
+            return STATUS_INVALID_PARAMETER;
+        return STATUS_SUCCESS;
+    }
+#endif
     if (!p->pDmaBufferPrivateData || p->DmaBufferPrivateDataSize < sizeof(BATCH) ||
         p->DmaSize < 8 || !p->pDmaBuffer || !p->pAllocationList)
         return STATUS_INVALID_PARAMETER;
+#ifdef G7_LAB_TRIANGLE
+    if (p->Flags.Value != 1u && p->Flags.Value != 2u && p->Flags.Value != 4u &&
+        p->Flags.Value != 12u)
+        return STATUS_NOT_SUPPORTED;
+    if (p->Flags.Flip) {
+        const DXGK_ALLOCATIONLIST *sl = &p->pAllocationList[DXGK_PRESENT_SOURCE_INDEX];
+        const SURFACE *src = sl->hDeviceSpecificAllocation;
+        if (!src)
+            return STATUS_INVALID_PARAMETER;
+        if (!p->pPatchLocationListOut || p->PatchLocationListOutSize < 1u)
+            return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
+        BATCH *batch = p->pDmaBufferPrivateData;
+        batch->raster.OpCode = 0;
+        batch->count = 0;
+        batch->flip = TRUE;
+        batch->flip_segment = sl->SegmentId;
+        batch->src_index = DXGK_PRESENT_SOURCE_INDEX;
+        batch->dst_index = MAXULONG;
+        batch->src_base = ((sl->SegmentId == 1 || sl->SegmentId == 2) &&
+                           !sl->PhysicalAddress.HighPart)
+                              ? sl->PhysicalAddress.LowPart
+                              : MAXULONG;
+        batch->dst_base = 0;
+        *p->pPatchLocationListOut = (D3DDDI_PATCHLOCATIONLIST){
+            .AllocationIndex = DXGK_PRESENT_SOURCE_INDEX, .SlotId = 0, .PatchOffset = 0};
+        p->pPatchLocationListOut++;
+        ((ULONG *)p->pDmaBuffer)[0] = batch->src_base;
+        ((ULONG *)p->pDmaBuffer)[1] = 0;
+        p->pDmaBuffer = (PUCHAR)p->pDmaBuffer + 8;
+        p->pDmaBufferPrivateData = batch + 1;
+        return STATUS_SUCCESS;
+    }
+#else
     if (p->Flags.Value != 1 && p->Flags.Value != 2)
         return STATUS_NOT_SUPPORTED;
+#endif
     const SURFACE *dst =
         p->pAllocationList[DXGK_PRESENT_DESTINATION_INDEX].hDeviceSpecificAllocation;
     const SURFACE *src =
@@ -246,6 +385,10 @@ static NTSTATUS G7Present(IN_CONST_HANDLE ctx, INOUT_PDXGKARG_PRESENT p) {
         return STATUS_INVALID_PARAMETER;
     batch->raster.OpCode = 0;
     batch->count = 0;
+#ifdef G7_LAB_TRIANGLE
+    batch->flip = FALSE;
+    batch->flip_segment = 0;
+#endif
     UINT i = p->MultipassOffset;
     for (; i < total && batch->count < RTL_NUMBER_OF(batch->rects); i++) {
         RECT r = p->SubRectCnt ? p->pDstSubRects[i] : p->DstRect;
@@ -258,6 +401,7 @@ static NTSTATUS G7Present(IN_CONST_HANDLE ctx, INOUT_PDXGKARG_PRESENT p) {
         b->height = r.bottom - r.top;
         b->width = r.right - r.left;
         b->fill = p->Flags.ColorFill;
+        b->force_opaque = FALSE;
         b->color = p->Color;
         if (src) {
             b->src_pitch = src->pitch;
@@ -285,6 +429,21 @@ static NTSTATUS G7Patch(IN_CONST_HANDLE ctx, IN_CONST_PDXGKARG_PATCH p) {
         p->DmaBufferPrivateDataSize < sizeof(BATCH) || !p->pDmaBuffer || p->DmaBufferSize < 8)
         return STATUS_INVALID_PARAMETER;
     BATCH *b = p->pDmaBufferPrivateData;
+#ifdef G7_LAB_TRIANGLE
+    if (b->flip) {
+        if (b->dst_index != MAXULONG || b->src_index == MAXULONG ||
+            b->src_index >= p->AllocationListSize)
+            return STATUS_INVALID_HANDLE;
+        const DXGK_ALLOCATIONLIST *s = p->pAllocationList + b->src_index;
+        if (s->PhysicalAddress.HighPart || (s->SegmentId != 1 && s->SegmentId != 2))
+            return STATUS_INVALID_PARAMETER;
+        b->flip_segment = s->SegmentId;
+        b->src_base = s->PhysicalAddress.LowPart;
+        ((ULONG *)p->pDmaBuffer)[0] = b->src_base;
+        ((ULONG *)p->pDmaBuffer)[1] = 0;
+        return STATUS_SUCCESS;
+    }
+#endif
     if (b->dst_index >= p->AllocationListSize ||
         (b->src_index != MAXULONG && b->src_index >= p->AllocationListSize))
         return STATUS_INVALID_HANDLE;
@@ -354,7 +513,16 @@ static NTSTATUS blit(ADAPTER *a, const BATCH *batch) {
                 PUCHAR from = row_address(a, src + (UINT64)y * b->src_pitch, row);
                 if (!from)
                     return STATUS_INVALID_PARAMETER;
-                RtlMoveMemory(d, from, row);
+                if (b->force_opaque) {
+                    ULONG *out = (ULONG *)d;
+                    const ULONG *in = (const ULONG *)from;
+                    for (UINT pixel = 0; pixel < b->width; ++pixel) {
+                        UINT x = dst > src ? b->width - 1 - pixel : pixel;
+                        out[x] = in[x] | 0xFF000000u;
+                    }
+                } else {
+                    RtlMoveMemory(d, from, row);
+                }
             }
         }
     }
@@ -399,6 +567,29 @@ static NTSTATUS G7SubmitCommand(IN_CONST_HANDLE ctx, IN_CONST_PDXGKARG_SUBMITCOM
     if (!q->Flags.NullRendering && !q->Flags.Paging) {
         if (!q->pDmaBufferPrivateData || q->DmaBufferPrivateDataSize < sizeof(BATCH))
             return STATUS_NOT_SUPPORTED;
+#ifdef G7_LAB_TRIANGLE
+        const BATCH *batch = q->pDmaBufferPrivateData;
+        if (batch->flip) {
+            UINT src_base = batch->src_base;
+            if (batch->flip_segment == 1) {
+                if ((src_base & 3u) || WIDTH * HEIGHT * 4u > a->bytes ||
+                    src_base > a->bytes - WIDTH * HEIGHT * 4u)
+                    return STATUS_INVALID_PARAMETER;
+                a->offset = src_base;
+                if (a->mode && a->regs)
+                    scanout(a);
+                a->vsync_addr = src_base;
+            } else if (batch->flip_segment == 2) {
+                NTSTATUS s = g7_scanout_aperture(a, src_base);
+                if (!NT_SUCCESS(s))
+                    return s;
+                a->vsync_addr = src_base;
+            } else {
+                return STATUS_INVALID_PARAMETER;
+            }
+            return finish(a, q->SubmissionFenceId, FALSE);
+        }
+#endif
         NTSTATUS s = blit(a, q->pDmaBufferPrivateData);
         if (!NT_SUCCESS(s))
             return s;

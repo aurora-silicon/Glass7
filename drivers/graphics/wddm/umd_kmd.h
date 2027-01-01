@@ -10,6 +10,9 @@
 #include <d3d9types.h>
 #include <d3d9caps.h>
 #include <d3dumddi.h>
+#ifdef G7_LAB_PS20
+#include "render_cmd.h"
+#endif
 
 #if !defined(D3D_UMD_INTERFACE_VERSION) || \
     (D3D_UMD_INTERFACE_VERSION != D3D_UMD_INTERFACE_VERSION_WIN7)
@@ -81,12 +84,16 @@ _Static_assert(sizeof(FORMATOP) == 20u, "Win7 x64 FORMATOP size");
 #define G7_D3DFVF_FOG           0x00002000u
 
 /* Limits for bounded UMD objects. */
-#define G7_MAX_SUBRESOURCES   16u
 #ifdef G7_LAB_PS20
+/* 6 cubemap faces x up to 12 mip levels (2048x2048 down to 1x1) = 72 subresources. */
+#define G7_MAX_SUBRESOURCES   72u
+#define G7_MAX_VOLUME_EXTENT  256u
+#define G7_MAX_VOLUME_BYTES   (96u * 1024u * 1024u)
 /* Win7 validates at least eight vertex streams for vs_2_0. Size all
  * bindings, range checks and saved state together with the reported cap. */
 #define G7_MAX_STREAMS        8u
 #else
+#define G7_MAX_SUBRESOURCES   16u
 #define G7_MAX_STREAMS        4u
 #endif
 #define G7_MAX_TEX_STAGES     8u
@@ -123,6 +130,10 @@ typedef struct {
     UINT          height;
     UINT          pitch;
     UINT          byte_size;
+#ifdef G7_LAB_PS20
+    UINT          depth;
+    UINT          slice_pitch;
+#endif
     VOID         *sys_ptr;       /* Runtime preallocated pSysMem or private UMD heap buffer */
     VOID         *app_ptr;       /* Active pointer when app_locked != 0 */
     UINT          app_locked;
@@ -144,6 +155,10 @@ struct G7_RESOURCE_S {
     BOOLEAN              opened_shared;
     BOOLEAN              is_linear_buffer;
     BOOLEAN              is_depth_stencil;
+#ifdef G7_LAB_PS20
+    BOOLEAN              is_cubemap;
+    BOOLEAN              is_volume;
+#endif
     G7_SUBRES            subs[G7_MAX_SUBRESOURCES];
 };
 
@@ -191,6 +206,7 @@ typedef struct {
 #define G7_VS_OUT_COLOR0      (1u << 1u)
 #define G7_VS_OUT_TEX0        (1u << 2u)
 #define G7_VS_OUT_FOG         (1u << 10u)
+#define G7_VS_OUT_COLOR1      (1u << 11u)
 
 typedef struct {
     UCHAR   usage;
@@ -224,8 +240,11 @@ typedef struct {
     G7_PIXEL_SHADER *ps;
     FLOAT            ps_constants[32][4];
 #ifdef G7_LAB_PS20
+    INT              ps_const_i[16][4];
+    BOOL             ps_bool[16];
     G7_VERTEX_SHADER     *vs;
     FLOAT                 vs_constants[G7_MAX_VS_CONSTS][4];
+    INT                   vs_const_i[16][4];
     BOOL                  vs_bool[16];
     D3DMATRIX             world;
     D3DMATRIX             view;
@@ -269,6 +288,24 @@ struct G7_DEVICE_S {
     HANDLE                hRTDevice;
     D3DDDI_DEVICECALLBACKS cb;
     HANDLE                hContext;
+#ifdef G7_LAB_PS20
+    VOID                     *cmd_buf;
+    UINT                      cmd_buf_size;
+    D3DDDI_ALLOCATIONLIST    *alloc_list;
+    UINT                      alloc_list_size;
+    D3DDDI_PATCHLOCATIONLIST *patch_list;
+    UINT                      patch_list_size;
+    struct {
+        D3DKMT_HANDLE      src_alloc;
+        D3DKMT_HANDLE      dst_alloc;
+        UINT               force_opaque;
+        UINT               rect_count;
+        G7_RENDER_BLT_RECT rects[G7_RENDER_MAX_RECTS];
+    } pending_blts;
+    UINT                      cpu_count;
+    PTP_WORK                  tp_work;
+    VOID *volatile            active_affine_job;
+#endif
     BOOLEAN               in_scene;
     BOOLEAN               recording_sb;
     G7_STATEBLOCK        *active_sb;
@@ -330,6 +367,95 @@ static UINT umd_depth_bpp(D3DDDIFORMAT fmt) {
 
 static BOOLEAN umd_depth_has_stencil(D3DDDIFORMAT fmt) {
     return fmt == D3DDDIFMT_D24S8 ? TRUE : FALSE;
+}
+
+static BOOLEAN umd_is_dxt_format(D3DDDIFORMAT fmt) {
+    return fmt == D3DDDIFMT_DXT1 ||
+           fmt == D3DDDIFMT_DXT2 ||
+           fmt == D3DDDIFMT_DXT3 ||
+           fmt == D3DDDIFMT_DXT4 ||
+           fmt == D3DDDIFMT_DXT5;
+}
+
+static BOOLEAN umd_is_fl91_tex_format(D3DDDIFORMAT fmt) {
+    return fmt == D3DDDIFMT_X8R8G8B8 ||
+           fmt == D3DDDIFMT_A8R8G8B8 ||
+           fmt == D3DDDIFMT_L8 ||
+           fmt == D3DDDIFMT_A8 ||
+           fmt == D3DDDIFMT_V8U8 ||
+           fmt == D3DDDIFMT_Q8W8V8U8 ||
+           fmt == D3DDDIFMT_V16U16 ||
+           umd_is_dxt_format(fmt);
+}
+
+static BOOLEAN umd_format_supports_cube(D3DDDIFORMAT fmt) {
+    return fmt == D3DDDIFMT_X8R8G8B8 ||
+           fmt == D3DDDIFMT_A8R8G8B8 ||
+           fmt == D3DDDIFMT_L8 ||
+           fmt == D3DDDIFMT_Q8W8V8U8 ||
+           umd_is_dxt_format(fmt);
+}
+
+static BOOLEAN umd_format_supports_volume(D3DDDIFORMAT fmt) {
+    return fmt == D3DDDIFMT_X8R8G8B8 ||
+           fmt == D3DDDIFMT_A8R8G8B8 ||
+           fmt == D3DDDIFMT_L8;
+}
+
+static BOOLEAN umd_format_supports_srgb(D3DDDIFORMAT fmt) {
+    return fmt == D3DDDIFMT_X8R8G8B8 ||
+           fmt == D3DDDIFMT_A8R8G8B8 ||
+           umd_is_dxt_format(fmt);
+}
+
+static UINT umd_format_texel_bytes(D3DDDIFORMAT fmt) {
+    switch (fmt) {
+    case D3DDDIFMT_X8R8G8B8:
+    case D3DDDIFMT_A8R8G8B8:
+    case D3DDDIFMT_Q8W8V8U8:
+    case D3DDDIFMT_V16U16:
+        return 4u;
+    case D3DDDIFMT_V8U8:
+        return 2u;
+    case D3DDDIFMT_L8:
+    case D3DDDIFMT_A8:
+        return 1u;
+    default:
+        return 0u;
+    }
+}
+
+static UINT umd_format_block_bytes(D3DDDIFORMAT fmt) {
+    if (fmt == D3DDDIFMT_DXT1)
+        return 8u;
+    if (fmt == D3DDDIFMT_DXT2 || fmt == D3DDDIFMT_DXT3 ||
+        fmt == D3DDDIFMT_DXT4 || fmt == D3DDDIFMT_DXT5)
+        return 16u;
+    return 0u;
+}
+
+static UINT umd_format_row_pitch(D3DDDIFORMAT fmt, UINT width) {
+    if (width == 0u)
+        return 0u;
+    UINT block = umd_format_block_bytes(fmt);
+    if (block != 0u)
+        return ((width + 3u) / 4u) * block;
+    UINT bpp = umd_format_texel_bytes(fmt);
+    if (bpp != 0u)
+        return width * bpp;
+    return 0u;
+}
+
+static UINT umd_format_row_count(D3DDDIFORMAT fmt, UINT height) {
+    if (height == 0u)
+        return 0u;
+    if (umd_is_dxt_format(fmt))
+        return (height + 3u) / 4u;
+    return height;
+}
+
+static UINT64 umd_format_slice_bytes(D3DDDIFORMAT fmt, UINT width, UINT height) {
+    return (UINT64)umd_format_row_pitch(fmt, width) * (UINT64)umd_format_row_count(fmt, height);
 }
 #endif
 

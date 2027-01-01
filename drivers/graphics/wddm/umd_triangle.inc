@@ -65,8 +65,11 @@ static BOOLEAN umd_encode_triangle(G7_DEVICE *dev, const G7_RASTER_CTX *rc,
         st->rs[D3DDDIRS_ZENABLE] != D3DZB_FALSE || st->rs[D3DDDIRS_STENCILENABLE] ||
         st->rs[D3DDDIRS_ALPHABLENDENABLE] || st->rs[D3DDDIRS_ALPHATESTENABLE] ||
         (st->rs[D3DDDIRS_COLORWRITEENABLE] & 15u) != 15u ||
-        rc->rt_width > G7_TRI_EDGE || rc->rt_height > G7_TRI_EDGE ||
-        st->rs[D3DDDIRS_FILLMODE] != D3DFILL_SOLID || st->rs[D3DDDIRS_FOGENABLE])
+        rc->rt_width != G7_TRI_EDGE || rc->rt_height != G7_TRI_EDGE ||
+        st->rs[D3DDDIRS_FILLMODE] != D3DFILL_SOLID || st->rs[D3DDDIRS_FOGENABLE] ||
+        st->rs[D3DDDIRS_SRGBWRITEENABLE] || st->rs[D3DDDIRS_SPECULARENABLE] ||
+        rc->need_specular ||
+        (st->ps && (st->ps->program.info.input_mask & G7_SM2_PS_IN_COLOR1)))
         return FALSE;
     double area = ((double)v[1].x - v[0].x) * ((double)v[2].y - v[0].y) -
                   ((double)v[1].y - v[0].y) * ((double)v[2].x - v[0].x);
@@ -82,14 +85,14 @@ static BOOLEAN umd_encode_triangle(G7_DEVICE *dev, const G7_RASTER_CTX *rc,
     umd_zero(&t, sizeof(t));
     t.magic = G7_TRI_ID;
     if (st->vs) {
-        if (!umd_encode_sm2(rc, v, &t)) return FALSE;
+        if (!rc->sm2_program || !umd_encode_sm2(rc, v, &t)) return FALSE;
         *out = t;
         return TRUE;
     }
     for (UINT i = 0; i < 3; i++) {
         if (v[i].r != v->r || v[i].g != v->g || v[i].b != v->b || v[i].a != v->a) return FALSE;
         if (st->ps)
-            for (UINT j = 0; j < 2 * G7_TEXTURE_INPUTS; ++j)
+            for (UINT j = 0; j < G7_UV_COMPONENTS; ++j)
                 if (v[i].uv.c[j] != v->uv.c[j]) return FALSE;
         FLOAT x = v[i].x * 16.0f + 8.0f, y = v[i].y * 16.0f + 8.0f;
         if (!(x >= 0 && y >= 0 && x <= 2048 && y <= 2048) ||

@@ -78,15 +78,49 @@ G7RecommendVidPnTopology(IN_CONST_HANDLE hAdapter,
     return STATUS_NOT_SUPPORTED;
 }
 static NTSTATUS G7GetScanLine(IN_CONST_HANDLE hAdapter, INOUT_PDXGKARG_GETSCANLINE pGetScanLine) {
+#ifdef G7_LAB_TRIANGLE
+    if (!hAdapter || !pGetScanLine || pGetScanLine->VidPnTargetId != 0)
+        return STATUS_INVALID_PARAMETER;
+    LARGE_INTEGER freq = {0};
+    LARGE_INTEGER now = KeQueryPerformanceCounter(&freq);
+    if (freq.QuadPart <= 0) {
+        pGetScanLine->InVerticalBlank = FALSE;
+        pGetScanLine->ScanLine = 0;
+        return STATUS_SUCCESS;
+    }
+    UINT64 ticks_per_sec = (UINT64)freq.QuadPart;
+    UINT64 frame_ticks = ticks_per_sec / 60ull;
+    if (!frame_ticks)
+        frame_ticks = 1ull;
+    UINT64 in_frame = (UINT64)now.QuadPart % frame_ticks;
+    while (frame_ticks > (~(UINT64)0 / (UINT64)TOTAL_HEIGHT)) {
+        frame_ticks >>= 1;
+        in_frame >>= 1;
+    }
+    UINT line = (UINT)((in_frame * (UINT64)TOTAL_HEIGHT) / frame_ticks);
+    if (line >= TOTAL_HEIGHT)
+        line = TOTAL_HEIGHT - 1u;
+    if (line >= HEIGHT) {
+        pGetScanLine->InVerticalBlank = TRUE;
+        pGetScanLine->ScanLine = 0;
+    } else {
+        pGetScanLine->InVerticalBlank = FALSE;
+        pGetScanLine->ScanLine = line;
+    }
+    return STATUS_SUCCESS;
+#else
     trace("!GetScanLine", 0);
     return STATUS_NOT_SUPPORTED;
+#endif
 }
 static NTSTATUS G7StopCapture(IN_CONST_HANDLE hAdapter,
                               IN_CONST_PDXGKARG_STOPCAPTURE pStopCapture) {
     trace("!StopCapture", 0);
     return STATUS_NOT_SUPPORTED;
 }
+#ifndef G7_LAB_TRIANGLE
 static NTSTATUS G7Render(IN_CONST_HANDLE hContext, INOUT_PDXGKARG_RENDER pRender) {
     trace("!Render", 0);
     return STATUS_NOT_SUPPORTED;
 }
+#endif

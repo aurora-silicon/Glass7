@@ -6,6 +6,7 @@
 #include <dispmprt.h>
 #ifdef G7_LAB_TRIANGLE
 #include "triangle.h"
+#include "render_cmd.h"
 #endif
 
 // GPU offsets in this interval are backed by VidMm-locked guest pages, never
@@ -25,9 +26,12 @@ typedef struct {
     BOOLEAN mode, visible, irq;
     volatile UINT completed;
 #ifdef G7_LAB_TRIANGLE
+    volatile UINT vsync_addr;
     volatile LONG triLock;
     HANDLE triOwner[G7_TRI_SLOTS];
     UINT triFence[G7_TRI_SLOTS];
+    D3DDDI_GAMMA_RAMP_RGB256x3x16 gamma;
+    BOOLEAN has_gamma;
 #endif
     PUCHAR fb;
     PUCHAR aperture[APERTURE_PAGES];
@@ -123,6 +127,11 @@ static NTSTATUS G7StopDevice(IN_CONST_PVOID ctx) {
         WRITE_REGISTER_ULONG(io + 1, 3);
     }
     a->irq = FALSE;
+#ifdef G7_LAB_TRIANGLE
+    a->vsync_addr = 0;
+    a->has_gamma = FALSE;
+    RtlZeroMemory(&a->gamma, sizeof(a->gamma));
+#endif
     if (a->fb)
         MmUnmapIoSpace(a->fb, a->bytes);
     a->fb = NULL;
@@ -189,6 +198,16 @@ static NTSTATUS G7QueryAdapterInfo(IN_CONST_HANDLE ctx, IN_CONST_PDXGKARG_QUERYA
         caps->PresentationCaps.NoSameBitmapStretchBlt = 1;
         caps->PresentationCaps.NoSameBitmapTransparentBlt = 1;
         caps->PresentationCaps.AlignmentShift = 2;
+#ifdef G7_LAB_TRIANGLE
+        caps->GammaRampCaps.Gamma_Rgb256x3x16 = 1;
+        caps->FlipCaps.FlipImmediateMmIo = 1;
+        if (a->irq) {
+            caps->FlipCaps.FlipOnVSyncMmIo = 1;
+            caps->FlipCaps.FlipOnVSyncWithNoWait = 1;
+            caps->FlipCaps.FlipInterval = 1;
+            caps->MaxQueuedFlipOnVSync = 1;
+        }
+#endif
         caps->WDDMVersion = DXGKDDI_WDDMv1;
         return STATUS_SUCCESS;
     }

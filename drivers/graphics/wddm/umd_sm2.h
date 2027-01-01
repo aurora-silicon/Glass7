@@ -19,9 +19,34 @@
 typedef struct {
     FLOAT pos[4];
     FLOAT color[4];
+    FLOAT color1[4];
     FLOAT tex[UMD_SM2_MAX_PS_TEX][4];
     FLOAT fog;
 } G7_VS_OUT;
+
+#define G7_SM2_SAMPLER_NONE   0u
+#define G7_SM2_SAMPLER_2D     1u
+#define G7_SM2_SAMPLER_CUBE   2u
+#define G7_SM2_SAMPLER_VOLUME 3u
+
+typedef struct {
+    UINT  sampler;
+    UINT8 sampler_type;
+    FLOAT u, v, w;
+    FLOAT du_dx, dv_dx, dw_dx;
+    FLOAT du_dy, dv_dy, dw_dy;
+    FLOAT lod_bias;
+} G7_SM2_TEX_REQ;
+
+typedef void (*G7_SM2_SAMPLE_FN)(void *ctx, const G7_SM2_TEX_REQ *req, FLOAT out[4]);
+typedef void (*G7_SM2_SAMPLE2D_FAST_FN)(void *ctx, UINT sampler, FLOAT u, FLOAT v, FLOAT out[4]);
+
+#define G7_SM2_PS_FAST_NONE       0u
+#define G7_SM2_PS_FAST_TEX        1u /* oC0 = tex2D(sS, tT) */
+#define G7_SM2_PS_FAST_TEX_MUL_V0 2u /* oC0 = tex2D(sS, tT) * v0 */
+#define G7_SM2_PS_FAST_TEX_MUL_C  3u /* oC0 = tex2D(sS, tT) * cR */
+#define G7_SM2_PS_FAST_SOLID_V0   4u /* oC0 = v0 */
+#define G7_SM2_PS_FAST_SOLID_C    5u /* oC0 = cR */
 
 typedef struct {
     FLOAT   oc0[4];
@@ -79,6 +104,7 @@ typedef enum {
     G7_SM2_OP_MIN,
     G7_SM2_OP_MAX,
     G7_SM2_OP_CMP,
+    G7_SM2_OP_CND,
     G7_SM2_OP_SLT,
     G7_SM2_OP_SGE,
     G7_SM2_OP_SGN,
@@ -97,6 +123,8 @@ typedef enum {
     G7_SM2_OP_LIT,
     G7_SM2_OP_SINCOS,
     G7_SM2_OP_TEXLD,
+    G7_SM2_OP_TEXCOORD,
+    G7_SM2_OP_TEXDEPTH,
     G7_SM2_OP_TEXKILL,
     G7_SM2_OP_IF,
     G7_SM2_OP_ELSE,
@@ -128,6 +156,8 @@ typedef enum {
     G7_SM2_SRCMOD_COMP,
     G7_SM2_SRCMOD_X2,
     G7_SM2_SRCMOD_X2NEG,
+    G7_SM2_SRCMOD_DZ,
+    G7_SM2_SRCMOD_DW,
     G7_SM2_SRCMOD_ABS,
     G7_SM2_SRCMOD_ABSNEG
 } G7_SM2_SRCMOD;
@@ -135,6 +165,8 @@ typedef enum {
 #define G7_SM2_DSTMOD_SAT             (1u << 0u)
 #define G7_SM2_DSTMOD_PP              (1u << 1u)
 #define G7_SM2_DSTMOD_CENTROID        (1u << 2u)
+#define G7_SM2_DSTMOD_SHIFT_SHIFT     4u
+#define G7_SM2_DSTMOD_SHIFT_MASK      0xF0u
 
 #define G7_SM2_TEXLD_NORMAL           0u
 #define G7_SM2_TEXLD_PROJECT          1u
@@ -194,6 +226,7 @@ typedef struct {
 
 #define G7_SM2_PS_IN_COLOR0           (1u << 0u)
 #define G7_SM2_PS_IN_TEX0             (1u << 1u)
+#define G7_SM2_PS_IN_COLOR1           (1u << 9u)
 
 #define G7_SM2_PS_OUT_COLOR0          (1u << 0u)
 #define G7_SM2_PS_OUT_DEPTH           (1u << 1u)
@@ -202,6 +235,7 @@ typedef struct {
     UINT8     stage;
     UINT8     opos_wmask;
     UINT8     ocolor0_wmask;
+    UINT8     ocolor1_wmask;
     UINT8     otex_wmask[UMD_SM2_MAX_PS_TEX];
     UINT8     oc0_wmask;
     UINT8     vs_pos0_reg;
@@ -209,10 +243,15 @@ typedef struct {
     UINT8     vs_tex0_reg;
     UINT8     vs_tex1_reg;
     UINT8     ps_t_wmask[UMD_SM2_MAX_PS_TEX];
+    UINT8     ps_sampler_type[UMD_SM2_MAX_PS_SAMPLERS];
     UINT8     ps_sampler_mask;
     UINT8     ps_sampled_mask;
     UINT8     def_count;
-    UINT8     reserved0;
+    UINT8     ps_fast_kind;
+    UINT8     ps_fast_sampler;
+    UINT8     ps_fast_tc;
+    UINT8     ps_fast_const_reg;
+    UINT8     ps_fast_sat;
     UINT      version_token;
     UINT      word_count;
     UINT      insn_count;

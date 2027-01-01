@@ -1,7 +1,7 @@
 /* Honest WDDM 1.1 D3D9 / D3D9Ex capability reporting for Glass7 UMD. */
 
 #ifdef G7_LAB_PS20
-static const FORMATOP g7_umd_formats[6] = {
+static const FORMATOP g7_umd_formats[16] = {
 #else
 static const FORMATOP g7_umd_formats[2] = {
 #endif
@@ -14,6 +14,12 @@ static const FORMATOP g7_umd_formats[2] = {
                       FORMATOP_OFFSCREEN_RENDERTARGET |
                       FORMATOP_OFFSCREENPLAIN |
                       FORMATOP_TEXTURE |
+#ifdef G7_LAB_PS20
+                      FORMATOP_VOLUMETEXTURE |
+                      FORMATOP_CUBETEXTURE |
+                      FORMATOP_SRGBREAD |
+                      FORMATOP_SRGBWRITE |
+#endif
                       FORMATOP_CONVERT_TO_ARGB |
                       FORMATOP_MEMBEROFGROUP_ARGB,
         .FlipMsTypes = 0u,
@@ -28,6 +34,12 @@ static const FORMATOP g7_umd_formats[2] = {
                       FORMATOP_OFFSCREEN_RENDERTARGET |
                       FORMATOP_OFFSCREENPLAIN |
                       FORMATOP_TEXTURE |
+#ifdef G7_LAB_PS20
+                      FORMATOP_VOLUMETEXTURE |
+                      FORMATOP_CUBETEXTURE |
+                      FORMATOP_SRGBREAD |
+                      FORMATOP_SRGBWRITE |
+#endif
                       FORMATOP_CONVERT_TO_ARGB |
                       FORMATOP_MEMBEROFGROUP_ARGB,
         .FlipMsTypes = 0u,
@@ -35,6 +47,99 @@ static const FORMATOP g7_umd_formats[2] = {
         .PrivateFormatBitCount = 0u,
     },
 #ifdef G7_LAB_PS20
+    {
+        /* 8-bit luminance (maps to DXGI_FORMAT_R8_UNORM in 10Level9 FL 9_1). */
+        .Format = D3DDDIFMT_L8,
+        .Operations = FORMATOP_TEXTURE |
+                      FORMATOP_VOLUMETEXTURE |
+                      FORMATOP_CUBETEXTURE,
+        .FlipMsTypes = 0u,
+        .BltMsTypes = 0u,
+        .PrivateFormatBitCount = 0u,
+    },
+    {
+        /* 8-bit alpha (maps to DXGI_FORMAT_A8_UNORM in 10Level9 FL 9_1). */
+        .Format = D3DDDIFMT_A8,
+        .Operations = FORMATOP_TEXTURE,
+        .FlipMsTypes = 0u,
+        .BltMsTypes = 0u,
+        .PrivateFormatBitCount = 0u,
+    },
+    {
+        /* Signed 8x2 normal/bump (maps to DXGI_FORMAT_R8G8_SNORM in 10Level9 FL 9_1). */
+        .Format = D3DDDIFMT_V8U8,
+        .Operations = FORMATOP_TEXTURE,
+        .FlipMsTypes = 0u,
+        .BltMsTypes = 0u,
+        .PrivateFormatBitCount = 0u,
+    },
+    {
+        /* Signed 8x4 (maps to DXGI_FORMAT_R8G8B8A8_SNORM in 10Level9 FL 9_1). */
+        .Format = D3DDDIFMT_Q8W8V8U8,
+        .Operations = FORMATOP_TEXTURE |
+                      FORMATOP_CUBETEXTURE,
+        .FlipMsTypes = 0u,
+        .BltMsTypes = 0u,
+        .PrivateFormatBitCount = 0u,
+    },
+    {
+        /* Signed 16x2 (maps to DXGI_FORMAT_R16G16_SNORM in 10Level9 FL 9_1). */
+        .Format = D3DDDIFMT_V16U16,
+        .Operations = FORMATOP_TEXTURE,
+        .FlipMsTypes = 0u,
+        .BltMsTypes = 0u,
+        .PrivateFormatBitCount = 0u,
+    },
+    {
+        /* BC1 / DXT1 compressed texture (BC1_UNORM & BC1_UNORM_SRGB). */
+        .Format = D3DDDIFMT_DXT1,
+        .Operations = FORMATOP_TEXTURE |
+                      FORMATOP_CUBETEXTURE |
+                      FORMATOP_SRGBREAD,
+        .FlipMsTypes = 0u,
+        .BltMsTypes = 0u,
+        .PrivateFormatBitCount = 0u,
+    },
+    {
+        /* DXT2 (required by Win7 SP1 d3d10level9.dll for BC2_UNORM & BC2_UNORM_SRGB). */
+        .Format = D3DDDIFMT_DXT2,
+        .Operations = FORMATOP_TEXTURE |
+                      FORMATOP_CUBETEXTURE |
+                      FORMATOP_SRGBREAD,
+        .FlipMsTypes = 0u,
+        .BltMsTypes = 0u,
+        .PrivateFormatBitCount = 0u,
+    },
+    {
+        /* DXT3 compressed texture. */
+        .Format = D3DDDIFMT_DXT3,
+        .Operations = FORMATOP_TEXTURE |
+                      FORMATOP_CUBETEXTURE |
+                      FORMATOP_SRGBREAD,
+        .FlipMsTypes = 0u,
+        .BltMsTypes = 0u,
+        .PrivateFormatBitCount = 0u,
+    },
+    {
+        /* DXT4 (required by Win7 SP1 d3d10level9.dll for BC3_UNORM & BC3_UNORM_SRGB). */
+        .Format = D3DDDIFMT_DXT4,
+        .Operations = FORMATOP_TEXTURE |
+                      FORMATOP_CUBETEXTURE |
+                      FORMATOP_SRGBREAD,
+        .FlipMsTypes = 0u,
+        .BltMsTypes = 0u,
+        .PrivateFormatBitCount = 0u,
+    },
+    {
+        /* DXT5 compressed texture. */
+        .Format = D3DDDIFMT_DXT5,
+        .Operations = FORMATOP_TEXTURE |
+                      FORMATOP_CUBETEXTURE |
+                      FORMATOP_SRGBREAD,
+        .FlipMsTypes = 0u,
+        .BltMsTypes = 0u,
+        .PrivateFormatBitCount = 0u,
+    },
     {
         /* 24-bit depth + 8-bit stencil (required for 10Level9 FL 9_1). */
         .Format = D3DDDIFMT_D24S8,
@@ -84,8 +189,13 @@ static void g7_umd_fill_d3d9_caps(D3DCAPS9 *c) {
     c->DeviceType = D3DDEVTYPE_HAL;
     c->AdapterOrdinal = 0u;
 
+#ifdef G7_LAB_PS20
+    /* KMD implements G7GetScanLine via 60 Hz QPC cadence in the lab profile. */
+    c->Caps = D3DCAPS_READ_SCANLINE;
+#else
     /* No hardware overlays or scanline readback in current miniport. */
     c->Caps = 0u;
+#endif
     /* Win7 requires DYNAMICTEXTURES for a DX9 driver. Lock/Unlock
        maps the allocation synchronously, including dynamic color textures. */
     c->Caps2 = D3DCAPS2_CANSHARERESOURCE | D3DCAPS2_DYNAMICTEXTURES;
@@ -205,15 +315,16 @@ static void g7_umd_fill_d3d9_caps(D3DCAPS9 *c) {
        vertex processing is enabled for bounded transformed draws (vs_2_0
        and unlit fixed-function world/view/projection) without claiming
        PUREDEVICE, fixed-function lighting, user clip planes, vertex blending,
-       nested or dynamic flow control, relative addressing, or vertex textures.
-       Linear and 2x anisotropic minification filtering are implemented for
-       supported 2D XRGB/ARGB textures across all 8 stages/samplers; bilinear
-       StretchRect/Blt filtering, Gouraud-interpolated vertex fog,
-       depth/stencil testing (D24S8/D24X8/D16/D16_LOCKABLE), depth bias,
+       nested or dynamic flow control, relative addressing, W-buffer, or
+       vertex textures. Linear, mipmapped, and 2x anisotropic minification
+       filtering are implemented across all 8 stages/samplers for FL 9_1 2D,
+       cube, and volume textures (XRGB/ARGB, L8, A8, V8U8, Q8W8V8U8, V16U16,
+       DXT1..5) with sRGB read/write; bilinear StretchRect/Blt filtering,
+       Gouraud-interpolated vertex fog and specular color, fullscreen gamma
+       ramp, depth/stencil testing (D24S8/D24X8/D16/D16_LOCKABLE), depth bias,
        two-sided stencil, perspective-correct interpolation, separate alpha
-       blend, and blend factor are genuinely implemented in software.
-       W-buffer, specular Gouraud, fullscreen gamma, extra FL 9_1
-       formats, mip, cube, volume, and vertex-texture caps remain disabled. */
+       blend, and blend factor are genuinely implemented in software. */
+    c->Caps2 |= D3DCAPS2_FULLSCREENGAMMA;
     c->DevCaps |= D3DDEVCAPS_HWTRANSFORMANDLIGHT;
     c->FVFCaps = G7_MAX_TEX_STAGES | D3DFVFCAPS_DONOTSTRIPELEMENTS;
     c->VertexShaderVersion = D3DVS_VERSION(2u, 0u);
@@ -231,7 +342,8 @@ static void g7_umd_fill_d3d9_caps(D3DCAPS9 *c) {
                      D3DPRASTERCAPS_SLOPESCALEDEPTHBIAS |
                      D3DPRASTERCAPS_COLORPERSPECTIVE |
                      D3DPRASTERCAPS_MIPMAPLODBIAS;
-    c->ShadeCaps |= D3DPSHADECAPS_FOGGOURAUD;
+    c->ShadeCaps |= D3DPSHADECAPS_FOGGOURAUD |
+                    D3DPSHADECAPS_SPECULARGOURAUDRGB;
     c->ZCmpCaps = D3DPCMPCAPS_NEVER |
                   D3DPCMPCAPS_LESS |
                   D3DPCMPCAPS_EQUAL |
@@ -254,10 +366,38 @@ static void g7_umd_fill_d3d9_caps(D3DCAPS9 *c) {
     c->SrcBlendCaps |= D3DPBLENDCAPS_SRCALPHASAT |
                        D3DPBLENDCAPS_BLENDFACTOR;
     c->DestBlendCaps = c->SrcBlendCaps;
-    c->TextureCaps |= D3DPTEXTURECAPS_PERSPECTIVE;
+    /* Keep POW2 and NONPOW2CONDITIONAL both clear for full NPOT support. */
+    c->TextureCaps |= D3DPTEXTURECAPS_PERSPECTIVE |
+                      D3DPTEXTURECAPS_MIPMAP |
+                      D3DPTEXTURECAPS_CUBEMAP |
+                      D3DPTEXTURECAPS_MIPCUBEMAP |
+                      D3DPTEXTURECAPS_VOLUMEMAP |
+                      D3DPTEXTURECAPS_MIPVOLUMEMAP;
     c->MaxAnisotropy = 2u;
     c->RasterCaps |= D3DPRASTERCAPS_ANISOTROPY;
-    c->TextureFilterCaps |= D3DPTFILTERCAPS_MINFANISOTROPIC;
+    c->TextureFilterCaps |= D3DPTFILTERCAPS_MINFANISOTROPIC |
+                            D3DPTFILTERCAPS_MINFLINEAR |
+                            D3DPTFILTERCAPS_MAGFLINEAR |
+                            D3DPTFILTERCAPS_MIPFPOINT |
+                            D3DPTFILTERCAPS_MIPFLINEAR;
+    c->CubeTextureFilterCaps = D3DPTFILTERCAPS_MINFPOINT |
+                               D3DPTFILTERCAPS_MINFLINEAR |
+                               D3DPTFILTERCAPS_MAGFPOINT |
+                               D3DPTFILTERCAPS_MAGFLINEAR |
+                               D3DPTFILTERCAPS_MIPFPOINT |
+                               D3DPTFILTERCAPS_MIPFLINEAR;
+    c->VolumeTextureFilterCaps = D3DPTFILTERCAPS_MINFPOINT |
+                                 D3DPTFILTERCAPS_MINFLINEAR |
+                                 D3DPTFILTERCAPS_MAGFPOINT |
+                                 D3DPTFILTERCAPS_MAGFLINEAR |
+                                 D3DPTFILTERCAPS_MIPFPOINT |
+                                 D3DPTFILTERCAPS_MIPFLINEAR;
+    c->VolumeTextureAddressCaps = D3DPTADDRESSCAPS_WRAP |
+                                  D3DPTADDRESSCAPS_MIRROR |
+                                  D3DPTADDRESSCAPS_CLAMP |
+                                  D3DPTADDRESSCAPS_BORDER |
+                                  D3DPTADDRESSCAPS_INDEPENDENTUV;
+    c->MaxVolumeExtent = G7_MAX_VOLUME_EXTENT;
     c->StretchRectFilterCaps |= D3DPTFILTERCAPS_MINFLINEAR |
                                 D3DPTFILTERCAPS_MAGFLINEAR;
     c->PixelShaderVersion = D3DPS_VERSION(2u, 0u);
@@ -267,8 +407,6 @@ static void g7_umd_fill_d3d9_caps(D3DCAPS9 *c) {
     c->MaxPShaderInstructionsExecuted = 256u;
     c->MaxTextureBlendStages = G7_MAX_TEX_STAGES;
     c->MaxSimultaneousTextures = G7_MAX_TEX_STAGES;
-    c->TextureFilterCaps |= D3DPTFILTERCAPS_MINFLINEAR |
-                            D3DPTFILTERCAPS_MAGFLINEAR;
 #else
     c->PixelShaderVersion = D3DPS_VERSION(0u, 0u);
 #endif
@@ -337,6 +475,7 @@ static HRESULT APIENTRY G7UmdGetCaps(HANDLE hAdapter, CONST D3DDDIARG_GETCAPS *p
             (umd_is_color32_format(ms->Format)
 #ifdef G7_LAB_PS20
              || umd_is_depth_format(ms->Format)
+             || umd_is_fl91_tex_format(ms->Format)
 #endif
             )) {
             ms->QualityLevels = 1u;
@@ -370,7 +509,11 @@ static HRESULT APIENTRY G7UmdGetCaps(HANDLE hAdapter, CONST D3DDDIARG_GETCAPS *p
     case D3DDDICAPS_GETGAMMARAMPCAPS: {
         if (!pData->pData || pData->DataSize < sizeof(DDIGAMMACAPS))
             return E_INVALIDARG;
+#ifdef G7_LAB_PS20
+        ((DDIGAMMACAPS *)pData->pData)->GammaCaps = GAMMA_CAP_RGB256x3x16;
+#else
         ((DDIGAMMACAPS *)pData->pData)->GammaCaps = 0u;
+#endif
         return S_OK;
     }
 

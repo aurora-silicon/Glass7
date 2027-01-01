@@ -27,6 +27,33 @@ __declspec(dllimport) PVOID NTAPI RtlDestroyHeap(PVOID HeapHandle);
 __declspec(dllimport) PVOID NTAPI RtlAllocateHeap(PVOID HeapHandle, ULONG Flags, SIZE_T Size);
 __declspec(dllimport) BOOLEAN NTAPI RtlFreeHeap(PVOID HeapHandle, ULONG Flags, PVOID BaseAddress);
 
+#ifdef G7_LAB_PS20
+/* Win7 SP1 x64 ntdll.dll native thread-pool and system-info imports (ntdllp.lib).
+ * Layout verified against Windows SDK um/winternl.h (x64: 64 bytes, NumberOfProcessors at +56). */
+typedef struct {
+    BYTE  Reserved1[24];
+    PVOID Reserved2[4];
+    CCHAR NumberOfProcessors;
+} G7_SYSTEM_BASIC_INFORMATION;
+
+_Static_assert(sizeof(G7_SYSTEM_BASIC_INFORMATION) == 64u,
+               "Win7 x64 SYSTEM_BASIC_INFORMATION size");
+_Static_assert(offsetof(G7_SYSTEM_BASIC_INFORMATION, NumberOfProcessors) == 56u,
+               "Win7 x64 SYSTEM_BASIC_INFORMATION.NumberOfProcessors offset");
+
+__declspec(dllimport) LONG NTAPI NtQuerySystemInformation(ULONG SystemInformationClass,
+                                                          PVOID SystemInformation,
+                                                          ULONG SystemInformationLength,
+                                                          PULONG ReturnLength);
+__declspec(dllimport) LONG NTAPI TpAllocWork(PTP_WORK *WorkReturn,
+                                             PTP_WORK_CALLBACK Callback,
+                                             PVOID Context,
+                                             PTP_CALLBACK_ENVIRON CallbackEnviron);
+__declspec(dllimport) VOID NTAPI TpPostWork(PTP_WORK Work);
+__declspec(dllimport) VOID NTAPI TpWaitForWork(PTP_WORK Work, ULONG CancelPendingCallbacks);
+__declspec(dllimport) VOID NTAPI TpReleaseWork(PTP_WORK Work);
+#endif
+
 static PVOID volatile g7_umd_heap = NULL;
 
 static PVOID umd_get_heap(void) {
@@ -120,15 +147,20 @@ void *memmove(void *dst, const void *src, size_t n) {
 /* ---- Honest error-returning stubs for unsupported D3D9 / DXVA / Overlay / Crypto DDIs ---- */
 
 static HRESULT APIENTRY G7UmdUnsupUpdateWInfo(HANDLE h, CONST D3DDDIARG_WINFO *a) {
-    (void)h; (void)a; return D3DDDIERR_NOTAVAILABLE;
+    (void)h; (void)a;
+#ifdef G7_LAB_PS20
+    return S_OK;
+#else
+    return D3DDDIERR_NOTAVAILABLE;
+#endif
 }
+#ifndef G7_LAB_PS20
 static HRESULT APIENTRY G7UmdUnsupSetPixelShaderConstI(HANDLE h, CONST D3DDDIARG_SETPIXELSHADERCONSTI *a, CONST INT *b) {
     (void)h; (void)a; (void)b; return D3DDDIERR_NOTAVAILABLE;
 }
 static HRESULT APIENTRY G7UmdUnsupSetPixelShaderConstB(HANDLE h, CONST D3DDDIARG_SETPIXELSHADERCONSTB *a, CONST BOOL *b) {
     (void)h; (void)a; (void)b; return D3DDDIERR_NOTAVAILABLE;
 }
-#ifndef G7_LAB_PS20
 static HRESULT APIENTRY G7UmdUnsupCreateVertexShaderFunc(HANDLE h, D3DDDIARG_CREATEVERTEXSHADERFUNC *a, CONST UINT *b) {
     (void)h; (void)a; (void)b; return D3DDDIERR_NOTAVAILABLE;
 }
@@ -138,11 +170,9 @@ static HRESULT APIENTRY G7UmdUnsupDeleteVertexShaderFunc(HANDLE h, HANDLE a) {
 static HRESULT APIENTRY G7UmdUnsupSetVertexShaderConst(HANDLE h, CONST D3DDDIARG_SETVERTEXSHADERCONST *a, CONST VOID *b) {
     (void)h; (void)a; (void)b; return D3DDDIERR_NOTAVAILABLE;
 }
-#endif
 static HRESULT APIENTRY G7UmdUnsupSetVertexShaderConstI(HANDLE h, CONST D3DDDIARG_SETVERTEXSHADERCONSTI *a, CONST INT *b) {
     (void)h; (void)a; (void)b; return D3DDDIERR_NOTAVAILABLE;
 }
-#ifndef G7_LAB_PS20
 static HRESULT APIENTRY G7UmdUnsupSetVertexShaderConstB(HANDLE h, CONST D3DDDIARG_SETVERTEXSHADERCONSTB *a, CONST BOOL *b) {
     (void)h; (void)a; (void)b; return D3DDDIERR_NOTAVAILABLE;
 }
@@ -153,9 +183,11 @@ static HRESULT APIENTRY G7UmdUnsupDrawRectPatch(HANDLE h, CONST D3DDDIARG_DRAWRE
 static HRESULT APIENTRY G7UmdUnsupDrawTriPatch(HANDLE h, CONST D3DDDIARG_DRAWTRIPATCH *a, CONST D3DDDITRIPATCH_INFO *b, CONST FLOAT *c) {
     (void)h; (void)a; (void)b; (void)c; return D3DDDIERR_NOTAVAILABLE;
 }
+#ifndef G7_LAB_PS20
 static HRESULT APIENTRY G7UmdUnsupVolBlt(HANDLE h, CONST D3DDDIARG_VOLUMEBLT *a) {
     (void)h; (void)a; return D3DDDIERR_NOTAVAILABLE;
 }
+#endif
 static HRESULT APIENTRY G7UmdUnsupUpdatePalette(HANDLE h, CONST D3DDDIARG_UPDATEPALETTE *a, CONST PALETTEENTRY *b) {
     (void)h; (void)a; (void)b; return D3DDDIERR_NOTAVAILABLE;
 }
@@ -342,6 +374,15 @@ static HRESULT APIENTRY G7UmdDestroyDevice(HANDLE hDevice) {
     if (!dev)
         return E_INVALIDARG;
 
+#ifdef G7_LAB_PS20
+    if (dev->tp_work) {
+        TpWaitForWork(dev->tp_work, TRUE);
+        TpReleaseWork(dev->tp_work);
+        dev->tp_work = NULL;
+    }
+    dev->active_affine_job = NULL;
+#endif
+
     while (dev->resources)
         (void)G7UmdDestroyResource(hDevice, (HANDLE)dev->resources);
     while (dev->shaders)
@@ -360,6 +401,11 @@ static HRESULT APIENTRY G7UmdDestroyDevice(HANDLE hDevice) {
         sb->magic = 0u;
         umd_free(sb);
     }
+
+#ifdef G7_LAB_PS20
+    if (dev->pending_blts.rect_count > 0u)
+        (void)umd_flush_pending_blts(dev);
+#endif
 
     if (dev->hContext && dev->cb.pfnDestroyContextCb) {
         D3DDDICB_DESTROYCONTEXT dc;
@@ -394,7 +440,11 @@ static HRESULT APIENTRY G7UmdCreateDevice(HANDLE hAdapter, D3DDDIARG_CREATEDEVIC
     /* Create the single WDDM 1.1 node-0 kernel context required by G7CreateContext/pfnPresentCb. */
     if (!dev->cb.pfnCreateContextCb || !dev->cb.pfnDestroyContextCb ||
         !dev->cb.pfnAllocateCb || !dev->cb.pfnDeallocateCb ||
-        !dev->cb.pfnLockCb || !dev->cb.pfnUnlockCb || !dev->cb.pfnPresentCb) {
+        !dev->cb.pfnLockCb || !dev->cb.pfnUnlockCb || !dev->cb.pfnPresentCb
+#ifdef G7_LAB_PS20
+        || !dev->cb.pfnRenderCb
+#endif
+    ) {
         dev->magic = 0u;
         umd_free(dev);
         return E_INVALIDARG;
@@ -413,6 +463,32 @@ static HRESULT APIENTRY G7UmdCreateDevice(HANDLE hAdapter, D3DDDIARG_CREATEDEVIC
         return hr;
     }
     dev->hContext = cc.hContext;
+#ifdef G7_LAB_PS20
+    dev->cmd_buf = cc.pCommandBuffer;
+    dev->cmd_buf_size = cc.CommandBufferSize;
+    dev->alloc_list = cc.pAllocationList;
+    dev->alloc_list_size = cc.AllocationListSize;
+    dev->patch_list = cc.pPatchLocationList;
+    dev->patch_list_size = cc.PatchLocationListSize;
+
+    dev->cpu_count = 1u;
+    {
+        G7_SYSTEM_BASIC_INFORMATION sbi;
+        umd_zero(&sbi, sizeof(sbi));
+        if (NtQuerySystemInformation(0u, &sbi, (ULONG)sizeof(sbi), NULL) >= 0) {
+            UINT ncpu = (UINT)(UCHAR)sbi.NumberOfProcessors;
+            if (ncpu > 16u)
+                ncpu = 16u;
+            if (ncpu >= 1u)
+                dev->cpu_count = ncpu;
+        }
+        if (dev->cpu_count > 1u) {
+            PTP_WORK work = NULL;
+            if (TpAllocWork(&work, umd_raster_tp_cb, dev, NULL) >= 0 && work != NULL)
+                dev->tp_work = work;
+        }
+    }
+#endif
 
     D3DDDI_DEVICEFUNCS *f = pCreateData->pDeviceFuncs;
     umd_zero(f, sizeof(*f));
@@ -433,7 +509,11 @@ static HRESULT APIENTRY G7UmdCreateDevice(HANDLE hAdapter, D3DDDIARG_CREATEDEVIC
     f->pfnDrawTriPatch = G7UmdUnsupDrawTriPatch;
     f->pfnDrawPrimitive2 = G7UmdDrawPrimitive2;
     f->pfnDrawIndexedPrimitive2 = G7UmdDrawIndexedPrimitive2;
+#ifdef G7_LAB_PS20
+    f->pfnVolBlt = G7UmdVolBlt;
+#else
     f->pfnVolBlt = G7UmdUnsupVolBlt;
+#endif
     f->pfnBufBlt = G7UmdBufBlt;
     f->pfnTexBlt = G7UmdTexBlt;
     f->pfnStateSet = G7UmdStateSet;
@@ -479,10 +559,11 @@ static HRESULT APIENTRY G7UmdCreateDevice(HANDLE hAdapter, D3DDDIARG_CREATEDEVIC
     f->pfnCreateVertexShaderDecl = G7UmdCreateVertexShaderDecl;
     f->pfnDeleteVertexShaderDecl = G7UmdDeleteVertexShaderDecl;
     f->pfnSetVertexShaderDecl = G7UmdSetVertexShaderDecl;
-    f->pfnSetVertexShaderConstI = G7UmdUnsupSetVertexShaderConstI;
 #ifdef G7_LAB_PS20
+    f->pfnSetVertexShaderConstI = G7UmdSetVertexShaderConstI;
     f->pfnSetVertexShaderConstB = G7UmdSetVertexShaderConstB;
 #else
+    f->pfnSetVertexShaderConstI = G7UmdUnsupSetVertexShaderConstI;
     f->pfnSetVertexShaderConstB = G7UmdUnsupSetVertexShaderConstB;
 #endif
     f->pfnSetScissorRect = G7UmdSetScissorRect;
@@ -504,8 +585,13 @@ static HRESULT APIENTRY G7UmdCreateDevice(HANDLE hAdapter, D3DDDIARG_CREATEDEVIC
     f->pfnSetRenderTarget = G7UmdSetRenderTarget;
     f->pfnSetDepthStencil = G7UmdSetDepthStencil;
     f->pfnGenerateMipSubLevels = G7UmdUnsupGenerateMipSubLevels;
+#ifdef G7_LAB_PS20
+    f->pfnSetPixelShaderConstI = G7UmdSetPixelShaderConstI;
+    f->pfnSetPixelShaderConstB = G7UmdSetPixelShaderConstB;
+#else
     f->pfnSetPixelShaderConstI = G7UmdUnsupSetPixelShaderConstI;
     f->pfnSetPixelShaderConstB = G7UmdUnsupSetPixelShaderConstB;
+#endif
     f->pfnCreatePixelShader = G7UmdCreatePixelShader;
     f->pfnDeletePixelShader = G7UmdDeletePixelShader;
     f->pfnCreateDecodeDevice = G7UmdUnsupCreateDecodeDevice;

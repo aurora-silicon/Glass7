@@ -75,6 +75,66 @@ G7GetStandardAllocationDriverData(IN_CONST_HANDLE ctx,
 }
 static NTSTATUS G7CreateAllocation(IN_CONST_HANDLE ctx, INOUT_PDXGKARG_CREATEALLOCATION q) {
     trace("Allocate", q->NumAllocations);
+#ifdef G7_LAB_TRIANGLE
+    if (!q->NumAllocations || q->NumAllocations > 128u)
+        return STATUS_NOT_SUPPORTED;
+    if (!q->pAllocationInfo)
+        return STATUS_INVALID_PARAMETER;
+    UINT created = 0;
+    NTSTATUS status = STATUS_SUCCESS;
+    for (UINT j = 0; j < q->NumAllocations; j++) {
+        DXGK_ALLOCATIONINFO *i = q->pAllocationInfo + j;
+        if (!i->pPrivateDriverData || i->PrivateDriverDataSize != sizeof(SURFACE)) {
+            status = STATUS_INVALID_PARAMETER;
+            goto fail;
+        }
+        SURFACE s;
+        RtlCopyMemory(&s, i->pPrivateDriverData, sizeof(s));
+        if (!valid_surface(&s)) {
+            status = STATUS_INVALID_PARAMETER;
+            goto fail;
+        }
+        SURFACE *record = ExAllocatePoolWithTag(NonPagedPool, sizeof(s), 'sW7G');
+        if (!record) {
+            status = STATUS_INSUFFICIENT_RESOURCES;
+            goto fail;
+        }
+        *record = s;
+        i->Alignment = PAGE_SIZE;
+        i->Size = (SIZE_T)s.pitch * s.height;
+        i->PitchAlignedSize = i->Size;
+        i->PreferredSegment.Value = 1;
+        i->SupportedReadSegmentSet = 1;
+        i->SupportedWriteSegmentSet = 1;
+        i->EvictionSegmentSet = 0;
+        i->Flags.CpuVisible = 1;
+        i->Flags.SynchronousPaging = 1;
+        if (s.type == D3DKMDT_STANDARDALLOCATION_SHAREDPRIMARYSURFACE) {
+            i->PreferredSegment.Value = 1;
+            i->SupportedReadSegmentSet = 1;
+            i->SupportedWriteSegmentSet = 1;
+            i->EvictionSegmentSet = 0;
+        } else if (s.type == D3DKMDT_STANDARDALLOCATION_GDISURFACE ||
+                   s.type == D3DKMDT_STANDARDALLOCATION_SHADOWSURFACE) {
+            i->PreferredSegment.Value = 2;
+            i->SupportedReadSegmentSet = 2;
+            i->SupportedWriteSegmentSet = 2;
+            i->Flags.Cached = 1;
+            if (s.type == D3DKMDT_STANDARDALLOCATION_GDISURFACE &&
+                s.usage == D3DKMDT_GDISURFACE_EXISTINGSYSMEM)
+                i->Flags.ExistingSysMem = 1;
+        }
+        i->hAllocation = record;
+        created++;
+    }
+    return STATUS_SUCCESS;
+fail:
+    for (UINT k = 0; k < created; k++) {
+        ExFreePoolWithTag(q->pAllocationInfo[k].hAllocation, 'sW7G');
+        q->pAllocationInfo[k].hAllocation = NULL;
+    }
+    return status;
+#else
     if (q->NumAllocations != 1)
         return STATUS_NOT_SUPPORTED;
     DXGK_ALLOCATIONINFO *i = q->pAllocationInfo;
@@ -109,6 +169,7 @@ static NTSTATUS G7CreateAllocation(IN_CONST_HANDLE ctx, INOUT_PDXGKARG_CREATEALL
     }
     i->hAllocation = record;
     return STATUS_SUCCESS;
+#endif
 }
 static NTSTATUS G7DestroyAllocation(IN_CONST_HANDLE ctx, IN_CONST_PDXGKARG_DESTROYALLOCATION q) {
     trace("DestroyAllocation", q->NumAllocations);
@@ -190,8 +251,19 @@ static NTSTATUS G7BuildPagingBuffer(IN_CONST_HANDLE ctx, IN_PDXGKARG_BUILDPAGING
         return STATUS_SUCCESS;
     if (q->Operation == DXGK_OPERATION_FILL) {
         SIZE_T n = q->Fill.FillSize;
-        if (q->Fill.Destination.SegmentId != 1 || n % 4 ||
-            q->Fill.Destination.SegmentAddress.LowPart % 4)
+        if ((n % 4) || (q->Fill.Destination.SegmentAddress.LowPart % 4))
+            return STATUS_INVALID_PARAMETER;
+#ifdef G7_LAB_TRIANGLE
+        if (q->Fill.Destination.SegmentId == 2) {
+            if (q->Fill.Destination.SegmentAddress.HighPart ||
+                !g7_aperture_mapped(a, q->Fill.Destination.SegmentAddress.LowPart, n))
+                return STATUS_INVALID_PARAMETER;
+            g7_aperture_fill(a, q->Fill.Destination.SegmentAddress.LowPart, n, q->Fill.FillPattern);
+            KeMemoryBarrier();
+            return STATUS_SUCCESS;
+        }
+#endif
+        if (q->Fill.Destination.SegmentId != 1)
             return STATUS_INVALID_PARAMETER;
         ULONG *p = (ULONG *)segment(a, q->Fill.Destination.SegmentAddress, n);
         if (!p)
@@ -203,6 +275,47 @@ static NTSTATUS G7BuildPagingBuffer(IN_CONST_HANDLE ctx, IN_PDXGKARG_BUILDPAGING
     }
     if (q->Operation == DXGK_OPERATION_TRANSFER) {
         SIZE_T n = q->Transfer.TransferSize;
+#ifdef G7_LAB_TRIANGLE
+        UINT src_seg = q->Transfer.Source.SegmentId;
+        UINT dst_seg = q->Transfer.Destination.SegmentId;
+        if (src_seg > 2 || dst_seg > 2 || n > APERTURE_BYTES)
+            return STATUS_INVALID_PARAMETER;
+        if (src_seg == 2 && dst_seg == 2) {
+            if (q->Transfer.Source.SegmentAddress.HighPart ||
+                q->Transfer.Destination.SegmentAddress.HighPart ||
+                !g7_aperture_mapped(a, q->Transfer.Source.SegmentAddress.LowPart, n) ||
+                !g7_aperture_mapped(a, q->Transfer.Destination.SegmentAddress.LowPart, n))
+                return STATUS_INVALID_PARAMETER;
+            g7_aperture_copy_within(a, q->Transfer.Destination.SegmentAddress.LowPart,
+                                    q->Transfer.Source.SegmentAddress.LowPart, n);
+            KeMemoryBarrier();
+            return STATUS_SUCCESS;
+        }
+        if (src_seg == 2) {
+            if (q->Transfer.Source.SegmentAddress.HighPart ||
+                !g7_aperture_mapped(a, q->Transfer.Source.SegmentAddress.LowPart, n))
+                return STATUS_INVALID_PARAMETER;
+            PUCHAR dst = dst_seg ? segment(a, q->Transfer.Destination.SegmentAddress, n)
+                                 : pages(q->Transfer.Destination.pMdl, q->Transfer.MdlOffset, n);
+            if (!dst)
+                return STATUS_INVALID_PARAMETER;
+            g7_aperture_copy_out(a, q->Transfer.Source.SegmentAddress.LowPart, dst, n);
+            KeMemoryBarrier();
+            return STATUS_SUCCESS;
+        }
+        if (dst_seg == 2) {
+            if (q->Transfer.Destination.SegmentAddress.HighPart ||
+                !g7_aperture_mapped(a, q->Transfer.Destination.SegmentAddress.LowPart, n))
+                return STATUS_INVALID_PARAMETER;
+            PUCHAR src = src_seg ? segment(a, q->Transfer.Source.SegmentAddress, n)
+                                 : pages(q->Transfer.Source.pMdl, q->Transfer.MdlOffset, n);
+            if (!src)
+                return STATUS_INVALID_PARAMETER;
+            g7_aperture_copy_in(a, q->Transfer.Destination.SegmentAddress.LowPart, src, n);
+            KeMemoryBarrier();
+            return STATUS_SUCCESS;
+        }
+#endif
         if (q->Transfer.Source.SegmentId > 1 || q->Transfer.Destination.SegmentId > 1 ||
             n > a->bytes)
             return STATUS_INVALID_PARAMETER;
