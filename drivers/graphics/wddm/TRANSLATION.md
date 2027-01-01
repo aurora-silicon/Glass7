@@ -16,3 +16,13 @@
   register. Keep all executable code and GPU addresses out of the guest ABI.
 * A working shader does not establish desktop composition. Require the live
   DWM state before and after Present and both Glass background changes.
+
+## Texture footprint checks
+
+Check 2x minification along U and V independently with a two-color edge
+at the center of the long axis. A point or single bilinear lookup gives
+solid red there. The two bilinear taps should contribute 75% red and
+25% green or blue, respectively. Repeat at the same position with the
+anisotropy limit set to one, and preserve the seven magnification checks.
+Degenerate, nonfinite and isotropic footprints must avoid unsafe casts and
+normalization by zero. Each tap must retain the sampler's address mode.

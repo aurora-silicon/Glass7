@@ -104,6 +104,7 @@ static void g7_umd_init_state(G7_PIPELINE_STATE *st) {
         st->tss[s][D3DDDITSS_MAGFILTER] = D3DDDITEXF_POINT;
         st->tss[s][D3DDDITSS_MINFILTER] = D3DDDITEXF_POINT;
         st->tss[s][D3DDDITSS_MIPFILTER] = D3DDDITEXF_NONE;
+        st->tss[s][D3DDDITSS_MAXANISOTROPY] = 1;
         st->tss[s][D3DDDITSS_CONSTANT] = 0xFFFFFFFFu;
     }
 
@@ -1582,7 +1583,8 @@ static BOOLEAN umd_needs_deriv(const G7_PIPELINE_STATE *st) {
 static BOOLEAN umd_tex_use_linear(const G7_TEX_VIEW *rc, const G7_PIPELINE_STATE *st,
                                    FLOAT du_dx, FLOAT dv_dx, FLOAT du_dy, FLOAT dv_dy,
                                    FLOAT extra_lod_bias) {
-    BOOLEAN min_lin = (st->tss[rc->stage][D3DDDITSS_MINFILTER] == D3DDDITEXF_LINEAR) ? TRUE : FALSE;
+    UINT min_filter = st->tss[rc->stage][D3DDDITSS_MINFILTER];
+    BOOLEAN min_lin = min_filter == D3DDDITEXF_LINEAR || min_filter == D3DDDITEXF_ANISOTROPIC;
     BOOLEAN mag_lin = (st->tss[rc->stage][D3DDDITSS_MAGFILTER] == D3DDDITEXF_LINEAR) ? TRUE : FALSE;
     if (min_lin == mag_lin)
         return mag_lin;
@@ -1665,12 +1667,48 @@ static void umd_sample_tex_linear_rgba(const G7_TEX_VIEW *rc, const G7_PIPELINE_
     }
 }
 
+/* Two bilinear taps along the principal axis of the pixel footprint.
+ * Form J * transpose(J) in texel space, so rotated and non-square
+ * footprints choose the right axis. A 1x sampler retains bilinear. */
+static void umd_sample_minified(const G7_TEX_VIEW *rc, const G7_PIPELINE_STATE *st,
+                                FLOAT u, FLOAT v, FLOAT ux, FLOAT vx, FLOAT uy, FLOAT vy,
+                                FLOAT out[4]) {
+    const UINT *sampler = st->tss[rc->stage];
+    if (sampler[D3DDDITSS_MINFILTER] == D3DDDITEXF_ANISOTROPIC &&
+        sampler[D3DDDITSS_MAXANISOTROPY] >= 2) {
+        ux *= rc->tex_width; uy *= rc->tex_width;
+        vx *= rc->tex_height; vy *= rc->tex_height;
+        FLOAT a = ux*ux + uy*uy, b = ux*vx + uy*vy, c = vx*vx + vy*vy;
+        FLOAT disc = (a-c)*(a-c) + 4*b*b;
+        if (disc > 0 && umd_is_finite_f(disc)) {
+            FLOAT gap = disc * umd_ps_rsq(disc);
+            FLOAT major = (a+c+gap) * 0.5f;
+            FLOAT minor = (a+c-gap) * 0.5f;
+            if (major > 1.0f && major > 2.25f * minor) {
+                FLOAT dx = a >= c ? major-c : b;
+                FLOAT dy = a >= c ? b : major-a;
+                FLOAT norm = dx*dx + dy*dy;
+                if (norm > 0 && umd_is_finite_f(norm)) {
+                    FLOAT k = 0.25f * major * umd_ps_rsq(major) * umd_ps_rsq(norm);
+                    FLOAT du = dx*k / rc->tex_width, dv = dy*k / rc->tex_height;
+                    FLOAT second[4];
+                    umd_sample_tex_linear_rgba(rc, st, u-du, v-dv, out);
+                    umd_sample_tex_linear_rgba(rc, st, u+du, v+dv, second);
+                    for (UINT i = 0; i < 4; ++i) out[i] = (out[i] + second[i]) * 0.5f;
+                    return;
+                }
+            }
+        }
+    }
+    umd_sample_tex_linear_rgba(rc, st, u, v, out);
+}
+
 static void umd_sample_tex_rgba(const G7_TEX_VIEW *rc, const G7_PIPELINE_STATE *st,
                                  FLOAT u, FLOAT v,
                                  FLOAT du_dx, FLOAT dv_dx, FLOAT du_dy, FLOAT dv_dy,
                                  FLOAT lod_bias, FLOAT out_rgba[4]) {
     if (umd_tex_use_linear(rc, st, du_dx, dv_dx, du_dy, dv_dy, lod_bias)) {
-        umd_sample_tex_linear_rgba(rc, st, u, v, out_rgba);
+        umd_sample_minified(rc, st, u, v, du_dx, dv_dx, du_dy, dv_dy, out_rgba);
     } else {
         UINT32 px = umd_sample_tex_point_u32(rc, st, u, v);
         umd_unpack_argb(px, out_rgba);
@@ -1685,7 +1723,7 @@ static UINT32 umd_sample_tex_filtered(const G7_TEX_VIEW *rc, const G7_PIPELINE_S
     if (!umd_tex_use_linear(rc, st, du_dx, dv_dx, du_dy, dv_dy, 0.0f))
         return umd_sample_tex_point_u32(rc, st, u, v);
     FLOAT rgba[4];
-    umd_sample_tex_linear_rgba(rc, st, u, v, rgba);
+    umd_sample_minified(rc, st, u, v, du_dx, dv_dx, du_dy, dv_dy, rgba);
     return umd_pack_color(rgba[0], rgba[1], rgba[2], rgba[3]);
 }
 #endif

@@ -410,7 +410,7 @@ typedef struct {
     uint32_t d3d9_shader_mask;
     uint32_t d3d9_shader_branches;
     uint32_t translated, translated_fence[2], translated_mask[2], translated_hr;
-    uint32_t linear_hr, linear_match;
+    uint32_t linear_hr, linear_match, aniso_match;
     uint32_t d3d9_depth_zcmp_caps;
     uint32_t d3d9_depth_stencil_caps;
     uint32_t d3d9_depth_d24s8_hr;
@@ -1752,6 +1752,37 @@ static HRESULT probe_linear_filter(IDirect3DDevice9 *dev, uint32_t *match) {
     if (FAILED(hr)) goto done;
     if (FAILED(end)) { hr = end; goto done; }
     G7_FILTER_STEP(verify_backbuffer_pixels(dev, samples, 7, NULL, match));
+    D3DCAPS9 caps;
+    if (SUCCEEDED(IDirect3DDevice9_GetDeviceCaps(dev, &caps)) && caps.MaxAnisotropy >= 2 &&
+        (caps.TextureFilterCaps & D3DPTFILTERCAPS_MINFANISOTROPIC) &&
+        GetModuleHandleW(L"g7umd.dll")) {
+        /* At pixel (1,1) the long axis covers two texels, centered on
+         * red. Only the second footprint sample includes green or blue. */
+        static const G7_PX_EXPECT ref[] = {
+            {1, 1, 191, 64, 0}, {1, 1, 191, 0, 64}, {1, 1, 255, 0, 0}
+        };
+        G7_FILTER_STEP(IDirect3DDevice9_SetSamplerState(dev, 0, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP));
+        G7_FILTER_STEP(IDirect3DDevice9_SetSamplerState(dev, 0, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP));
+        G7_FILTER_STEP(IDirect3DDevice9_SetSamplerState(dev, 0, D3DSAMP_MINFILTER, D3DTEXF_ANISOTROPIC));
+        for (unsigned i = 0; i < 3; ++i) {
+            struct tex_vertex stretch[4];
+            for (unsigned j = 0; j < 4; ++j) {
+                stretch[j] = quad[j];
+                stretch[j].u = i == 1 ? .25f : quad[j].x - .75f;
+                stretch[j].v = i == 1 ? quad[j].y - .75f : .25f;
+            }
+            G7_FILTER_STEP(IDirect3DDevice9_SetSamplerState(dev, 0, D3DSAMP_MAXANISOTROPY, i == 2 ? 1u : 2u));
+            G7_FILTER_STEP(IDirect3DDevice9_BeginScene(dev));
+            hr = IDirect3DDevice9_DrawPrimitiveUP(dev, D3DPT_TRIANGLESTRIP, 2, stretch, sizeof(stretch[0]));
+            end = IDirect3DDevice9_EndScene(dev);
+            if (FAILED(hr)) goto done;
+            if (FAILED(end)) { hr = end; goto done; }
+            uint32_t hits = 0;
+            G7_FILTER_STEP(verify_backbuffer_pixels(dev, ref+i, 1, NULL, &hits));
+            g_ctx.rep.aniso_match += hits;
+        }
+        G7_FILTER_STEP(IDirect3DDevice9_SetSamplerState(dev, 0, D3DSAMP_MINFILTER, D3DTEXF_LINEAR));
+    }
     hr = IDirect3DDevice9_Present(dev, NULL, NULL, NULL, NULL);
 done:
     IDirect3DDevice9_SetTexture(dev, 0, NULL);
@@ -2668,6 +2699,7 @@ static void format_report(void) {
     if (g_ctx.opts.require_linear) {
         kv_hex("d3d9_linear_hr", r->linear_hr);
         kv_u32("d3d9_linear_px_match", r->linear_match);
+        kv_u32("d3d9_linear_aniso_match", r->aniso_match);
     }
     if (g_ctx.opts.require_depth) {
         kv_hex("d3d9_depth_zcmp_caps", r->d3d9_depth_zcmp_caps);

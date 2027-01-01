@@ -209,7 +209,7 @@ static void g7_umd_fill_d3d9_caps(D3DCAPS9 *c) {
        depth/stencil testing (D24S8/D24X8/D16/D16_LOCKABLE), depth bias,
        two-sided stencil, perspective-correct interpolation, separate alpha
        blend, and blend factor are genuinely implemented in software.
-       W-buffer, mip, anisotropic, cube, volume, vertex-texture, and
+       W-buffer, mip, cube, volume, vertex-texture, and
        StretchRect linear filter caps remain disabled. */
     c->DevCaps |= D3DDEVCAPS_HWTRANSFORMANDLIGHT;
     c->FVFCaps = 2u | D3DFVFCAPS_DONOTSTRIPELEMENTS;
@@ -250,6 +250,9 @@ static void g7_umd_fill_d3d9_caps(D3DCAPS9 *c) {
                        D3DPBLENDCAPS_BLENDFACTOR;
     c->DestBlendCaps = c->SrcBlendCaps;
     c->TextureCaps |= D3DPTEXTURECAPS_PERSPECTIVE;
+    c->MaxAnisotropy = 2u;
+    c->RasterCaps |= D3DPRASTERCAPS_ANISOTROPY;
+    c->TextureFilterCaps |= D3DPTFILTERCAPS_MINFANISOTROPIC;
     c->PixelShaderVersion = D3DPS_VERSION(2u, 0u);
     c->PixelShader1xMaxValue = 8.0f;
     c->PS20Caps.NumTemps = D3DPS20_MIN_NUMTEMPS;
