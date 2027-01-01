@@ -1695,15 +1695,23 @@ RunProbeWindowReadback(int w, int h, int bpp, DWORD *pointsPassed, DWORD present
      * paint. Check clipping, never the contents of another window. */
     if (presentMs != 0u) {
         ULONGLONG start = GetTickCount64();
+        unsigned stable = 0;
+        /* At login the DC may still report an unobstructed clip region
+         * just as Explorer raises a tray. Require all five points to be
+         * ours across message pumps before the one paint and readback. */
         for (;;) {
-            for (i = 0; i < 5; ++i)
-                if (!PtVisible(hdc, coords[i][0], coords[i][1]))
+            for (i = 0; i < 5; ++i) {
+                POINT pt = { coords[i][0], coords[i][1] };
+                if (!PtVisible(hdc, pt.x, pt.y) || !ClientToScreen(hwnd, &pt) ||
+                    WindowFromPoint(pt) != hwnd)
                     break;
-            if (i == 5)
+            }
+            stable = i == 5 ? stable + 1 : 0;
+            if (stable == 4)
                 break;
             if (GetTickCount64() - start >= 5000u ||
-                !SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0,
-                              SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)) {
+                (!stable && !SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                                          SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE))) {
                 errCode = G7GFX_EX_PROBE_WND_FAIL;
                 goto cleanup;
             }

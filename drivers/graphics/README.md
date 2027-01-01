@@ -57,8 +57,9 @@ cross-version bundle continues to use each system's inbox display stack.
     pixel buffers.
   - During logon the taskbar can cover the lower corners after Explorer
     starts. A clipped window can pass the two top samples and then fail
-    at the lower left. Check that the test window owns all five points
-    before painting. Fail if the window stays clipped. Never retry a
+    at the lower left. Before painting, require four consecutive
+    visibility and window ownership checks at all five points, spaced
+    100 ms apart. Fail if the window stays clipped. Never retry a
     failed color check or reduce the number of samples.
   - Outputs fixed ASCII `KEY=VALUE` lines with bounded integers and closed enum
     tokens only (never emitting `chip`/`board`, device/registry/`/out` paths,
