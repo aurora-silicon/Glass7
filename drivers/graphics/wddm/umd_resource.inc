@@ -1840,6 +1840,9 @@ static HRESULT APIENTRY G7UmdPresent(HANDLE hDevice, CONST D3DDDIARG_PRESENT *pD
 
     D3DKMT_HANDLE h_src = 0u;
     D3DKMT_HANDLE h_dst = 0u;
+#ifdef G7_LAB_PS20
+    G7_RESOURCE *src_res = NULL;
+#endif
 
     if (pData->hSrcResource) {
         G7_RESOURCE *src = umd_find_resource(dev, pData->hSrcResource);
@@ -1855,6 +1858,9 @@ static HRESULT APIENTRY G7UmdPresent(HANDLE hDevice, CONST D3DDDIARG_PRESENT *pD
         if (sub->app_locked)
             return D3DDDIERR_CANTRENDERLOCKEDALLOCATION;
         h_src = sub->hAllocation;
+#ifdef G7_LAB_PS20
+        src_res = src;
+#endif
     } else if (!pData->Flags.ColorFill) {
         return E_INVALIDARG;
     }
@@ -1874,6 +1880,19 @@ static HRESULT APIENTRY G7UmdPresent(HANDLE hDevice, CONST D3DDDIARG_PRESENT *pD
             return D3DDDIERR_CANTRENDERLOCKEDALLOCATION;
         h_dst = sub->hAllocation;
     }
+
+#ifdef G7_LAB_PS20
+    /* With G7_2D_CAP_ZEROCOPY_SCANOUT, per-batch SYNC_AFTER is omitted on
+     * Primary VRAM draws and FlipOnVSyncMmIo=1 flips run SetVidPnSourceAddress
+     * at DIRQL (where KMD cannot issue SYNC_TO_CPU). Sync the flipped primary
+     * back to BAR0 VRAM once per flip here at PASSIVE_LEVEL so direct Win32k/GDI
+     * screen reads (GetPixel(GetDC(NULL))) stay coherent while G7PresentFrame
+     * continues scanning out zero-copy from the GPU-resident primary slot. */
+    if (src_res && h_src != 0u && h_dst == 0u && pData->Flags.Flip &&
+        (dev->accel2d_caps & G7_2D_CAP_ZEROCOPY_SCANOUT) != 0u) {
+        umd_accel2d_prepare_subres(dev, src_res, pData->SrcSubResourceIndex);
+    }
+#endif
 
     D3DDDICB_PRESENT cb;
     umd_zero(&cb, sizeof(cb));

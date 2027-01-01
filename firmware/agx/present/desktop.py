@@ -196,7 +196,7 @@ typedef struct {
   CSM_U32          PendingSyncArg;// Snapshot of sync arg
   CSM_U64          PendingDescGpa;// Snapshot of desc GPA
 #ifdef G7_ZEROCOPY_SCANOUT
-  volatile CSM_U32 ZcVbeEpoch;    // Bumped on VBE mode / DISPI pan writes
+  volatile CSM_U32 ZcVbeEpoch;    // Bumped on VBE mode / geometry writes (BgaRegs[1..7])
   volatile CSM_U32 ZcBar0Epoch;   // Bumped on guest CPU LFB MMIO writes
 #endif
 } G7_ACCEL2D_STATE;
@@ -305,9 +305,14 @@ def patch_accel2d_csm(directory: Path, *, zerocopy: bool = False) -> None:
         dev = agx.replace_exact(
             dev,
             bga_anchor,
-            bga_anchor +
             "#ifdef G7_ZEROCOPY_SCANOUT\n"
-            "        if (V->BgaIndex >= 1u && V->BgaIndex <= 9u) {\n"
+            "        CSM_U16  OldBgaVal = V->BgaRegs[V->BgaIndex];\n"
+            "        CSM_U16  NewBgaVal = (CSM_U16)(Val & 0xFFFFu);\n"
+            "#endif\n"
+            + bga_anchor +
+            "#ifdef G7_ZEROCOPY_SCANOUT\n"
+            "        if (V->BgaIndex >= 1u && V->BgaIndex <= 7u &&\n"
+            "            (V->BgaIndex == 4u || NewBgaVal != OldBgaVal)) {\n"
             "          __atomic_add_fetch (&V->G7Accel2d.ZcVbeEpoch, 1u, __ATOMIC_RELEASE);\n"
             "        }\n"
             "#endif\n",

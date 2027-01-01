@@ -71,6 +71,7 @@ typedef struct {
 #ifdef G7_LAB_TRIANGLE
     UINT flip_segment;
     BOOLEAN flip;
+    BOOLEAN sync_vram_dst;
     UCHAR src_is_gdi, dst_is_gdi;
     UINT32 src_surf_id, dst_surf_id;
     UINT32 src_seg, dst_seg;
@@ -214,6 +215,7 @@ static NTSTATUS G7RenderKm(IN_CONST_HANDLE ctx, INOUT_PDXGKARG_RENDER q) {
 #ifdef G7_LAB_TRIANGLE
     batch->flip = FALSE;
     batch->flip_segment = 0;
+    batch->sync_vram_dst = TRUE;
 #endif
     DXGK_RENDERKM_COMMAND *raster = &batch->raster;
     RtlZeroMemory(raster, sizeof(*raster));
@@ -622,6 +624,7 @@ static NTSTATUS G7Render(IN_CONST_HANDLE ctx, INOUT_PDXGKARG_RENDER q) {
         RtlZeroMemory(&batch->raster, sizeof(batch->raster));
         batch->flip = FALSE;
         batch->flip_segment = 0;
+        batch->sync_vram_dst = FALSE;
         batch->count = hdr.rect_count;
         BOOLEAN opaque = (hdr.force_opaque || s->format == D3DDDIFMT_X8R8G8B8 ||
                           d->format == D3DDDIFMT_X8R8G8B8)
@@ -701,6 +704,7 @@ static NTSTATUS G7Present(IN_CONST_HANDLE ctx, INOUT_PDXGKARG_PRESENT p) {
         batch->count = 0;
         batch->flip = TRUE;
         batch->flip_segment = sl->SegmentId;
+        batch->sync_vram_dst = FALSE;
         batch->src_index = DXGK_PRESENT_SOURCE_INDEX;
         batch->dst_index = MAXULONG;
         batch->src_base = ((sl->SegmentId == 1 || sl->SegmentId == 2) &&
@@ -742,6 +746,7 @@ static NTSTATUS G7Present(IN_CONST_HANDLE ctx, INOUT_PDXGKARG_PRESENT p) {
 #ifdef G7_LAB_TRIANGLE
     batch->flip = FALSE;
     batch->flip_segment = 0;
+    batch->sync_vram_dst = TRUE;
 #endif
     UINT i = p->MultipassOffset;
     for (; i < total && batch->count < RTL_NUMBER_OF(batch->rects); i++) {
@@ -1067,7 +1072,8 @@ static BOOLEAN g7_2d_slot_matches(const G7_2D_HOST_SLOT *slot, const G7_ACCEL2D_
 
 static BOOLEAN g7_2d_exec_ops(ADAPTER *a,
                               const G7_ACCEL2D_PRIV_SURF *surfs, UINT32 surf_count,
-                              const UCHAR *ops, UINT32 op_count, UINT32 op_bytes) {
+                              const UCHAR *ops, UINT32 op_count, UINT32 op_bytes,
+                              BOOLEAN force_sync_vram) {
     if (!a || !a->accel2d || !a->accel2d_desc || !a->regs ||
         surf_count == 0u || surf_count > G7_2D_MAX_SURFACES ||
         op_count == 0u || op_count > G7_2D_MAX_BATCH_OPS || op_bytes == 0u)
@@ -1092,7 +1098,10 @@ static BOOLEAN g7_2d_exec_ops(ADAPTER *a,
     UINT32 op_off = 0u;
     BOOLEAN all_ok = TRUE;
     BOOLEAN zerocopy_primary =
-        ((G7_2D_READ(a, G7_2D_REG_CAPS) & G7_2D_CAP_ZEROCOPY_SCANOUT) != 0u) ? TRUE : FALSE;
+        (!force_sync_vram &&
+         (G7_2D_READ(a, G7_2D_REG_CAPS) & G7_2D_CAP_ZEROCOPY_SCANOUT) != 0u)
+            ? TRUE
+            : FALSE;
 
     while (op_idx < op_count) {
         /* Greedily pack the longest prefix of ops fitting in 64 KiB desc page & 64 MiB pool. */
@@ -1359,21 +1368,23 @@ static BOOLEAN g7_2d_exec_ops(ADAPTER *a,
         BOOLEAN retired = FALSE;
         ULONGLONG deadline = KeQueryInterruptTime() + 50000000ULL; /* 5s max */
         for (UINT spin = 0u; spin < 20000000u; ++spin) {
-            ULONG done = G7_2D_READ(a, G7_2D_REG_DONE_SEQ);
+            /* Producer commits (LastErr, DoneSeq) before releasing Status=IDLE;
+             * poll STATUS first so SMP APs never observe stale DONE_SEQ with IDLE. */
             ULONG st = G7_2D_READ(a, G7_2D_REG_STATUS);
             if (st == G7_2D_STATUS_FAULT || st == G7_2D_STATUS_DISABLED) {
                 g7_2d_latch_fault_locked(a);
                 break;
             }
-            if (done == next_seq && st != G7_2D_STATUS_PENDING && st != G7_2D_STATUS_BUSY) {
-                retired = TRUE;
-                break;
-            }
-            if (st != G7_2D_STATUS_PENDING && st != G7_2D_STATUS_BUSY && done != next_seq) {
-                ULONG err = G7_2D_READ(a, G7_2D_REG_LAST_ERR);
-                if (err == G7_2D_ERR_GPU_FAULT || err == G7_2D_ERR_GPU_TIMEOUT ||
-                    err == G7_2D_ERR_GPU_SUBMIT)
-                    g7_2d_latch_fault_locked(a);
+            if (st != G7_2D_STATUS_PENDING && st != G7_2D_STATUS_BUSY) {
+                ULONG done = G7_2D_READ(a, G7_2D_REG_DONE_SEQ);
+                if (done == next_seq) {
+                    retired = TRUE;
+                } else {
+                    ULONG err = G7_2D_READ(a, G7_2D_REG_LAST_ERR);
+                    if (err == G7_2D_ERR_GPU_FAULT || err == G7_2D_ERR_GPU_TIMEOUT ||
+                        err == G7_2D_ERR_GPU_SUBMIT)
+                        g7_2d_latch_fault_locked(a);
+                }
                 break;
             }
             if ((spin & 255u) == 255u) {
@@ -1534,7 +1545,7 @@ static BOOLEAN g7_2d_exec_batch_blt(ADAPTER *a, const BATCH *batch) {
             c->clip_rect = c->dst_rect;
         }
         if (!g7_2d_exec_ops(a, surfs, surf_count, (const UCHAR *)cmds, chunk,
-                            chunk * (UINT32)sizeof(G7_2D_CMD_BLT)))
+                            chunk * (UINT32)sizeof(G7_2D_CMD_BLT), batch->sync_vram_dst))
             return FALSE;
         done += chunk;
     }
@@ -1571,7 +1582,7 @@ static NTSTATUS G7SubmitCommand(IN_CONST_HANDLE ctx, IN_CONST_PDXGKARG_SUBMITCOM
                 }
             }
             (void)g7_2d_exec_ops(a, priv->surfs, priv->surf_count, priv->ops, priv->op_count,
-                                 priv->op_bytes);
+                                 priv->op_bytes, FALSE);
             return finish(a, q->SubmissionFenceId, FALSE);
         }
         const BATCH *batch = (const BATCH *)priv_ptr;
