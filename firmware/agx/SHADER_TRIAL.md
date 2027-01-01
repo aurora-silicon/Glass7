@@ -44,7 +44,8 @@ Run the following from the checkout root with the private capture paths.
 
 ```sh
 check=drivers/graphics/wddm/receipt.py
-set -- --require-hwvp --require-shader --require-stress --require-depth --require-linear
+set -- --require-hwvp --require-shader --require-stress --require-depth --require-linear \
+       --require-translation --require-aniso --require-eight --require-packed
 python3 -B "$check" cold.log "$@"
 python3 -B "$check" com.log --bench bench.log "$@" --require-sm2
 python3 -B "$check" guest.bin --board receipt --previous before-ram.bin \
@@ -53,14 +54,18 @@ python3 -B "$check" guest.bin --board receipt --previous before-ram.bin \
 
 ## What the captures establish
 
-The V3 command carries raw XY, a constant diffuse RGB and the fragment
+The original V3 command carries raw XY, a constant diffuse RGB and the fragment
 bias. The program fixes Z at zero, W and alpha at one, and XY scale at
 one half. Both colors use exact multiples of 1/256. The host checks every
 pixel against zero or the expected opaque color before returning the mask.
 The Windows driver still expands the mask into the locked destination.
 
-Only one bytecode pair, one 128×128 viewport and one uniform-color draw
-format have this native path. Matching the two device creation results
+The original trial selected one bytecode pair. The
+[compiled path](../../drivers/graphics/wddm/TRANSLATION.md) now recognizes
+compatible expressions in the typed shader program. A separate capability
+register selects independent X and Y scales. Older firmware retains the
+original half-scale command. The 128×128 viewport and uniform-color
+restrictions remain. Matching the two device creation results
 alone cannot qualify shader execution. The physical replay also checks
 the pinned shader identifiers, retired draw, 4,096-pixel mask, subsequent
 unscaled draw, desktop conversion, AP park and GPU teardown. Desktop
@@ -77,7 +82,7 @@ the center stays filled. Reject nested blocks, duplicate ELSE, missing
 ENDIF, invalid Boolean registers and incomplete position writes. This
 draw must never match the pinned GPU program or consume a queue slot.
 
-## J516c result, 2026-12-31
+## Original J516c result, 2026-12-31
 
 Revision `c56119990fa0` passed on the M3 Max G15C in a 16-vCPU RAM
 guest running Windows 7 Professional SP1 x64, build 7601. The disposable
@@ -97,3 +102,26 @@ The generic software-renderer heuristic recognizes the g7umd driver name.
 For this hybrid driver, the two device creation logs and the per-draw
 retirement and readback records distinguish the paths. Unmatched programs
 still depend on the CPU subset. The ordinary installed driver is separate.
+
+## Compiled SM2 result on J516c, 2026-12-31
+
+Revision `90e259e` passed the extended draw checks on QEMU, Aurora Metal
+and a temporary 16-vCPU Windows 7 SP1 guest on M3 Max. The board and
+Metal both retired 2,062 primitives in 137 submissions. The board captured
+720 desktop frames with 11 verified samples. The Windows checks also
+matched every pixel on the two- and eight-input paths, packed vertex
+draw, linear stretch and stripe grid. Those additional texture and
+packed vertex operations use the CPU rasterizer.
+
+| G15C fence | Scale X, Y | Pixels | ARGB | Coverage checksum |
+| --- | --- | --- | --- | --- |
+| 134 | 1/2, 1/2 | 4,096 | FFDF8080 | DBCD3A45 |
+| 135 | 1/4, 3/4 | 3,072 | FF4080BF | FD2F60C5 |
+| 136 | 3/4, 1/4 | 3,072 | FF9F409F | 1ED65AC5 |
+
+Fences 135 and 136 reused the same VS and PS objects after changing
+their constants. The firmware ran the resident G15C program with the
+derived uniforms. General SM2 execution still uses the CPU. Windows
+returned 0x80004002 for the DWM feature-level 9_1 request on all three
+backends. Both live glass deltas were zero. The [capability comparison](../../drivers/graphics/wddm/AERO_NOTES.md)
+records the outstanding requirements.
