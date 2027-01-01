@@ -7,12 +7,15 @@
  * Native G15C (T6031 / AGX3B / HAL200) desktop conversion compute shader.
  *
  * Fixed GPU virtual address ABI (42-bit user VA space):
- *   0x4000000000 : params (10 uint32_t, matching struct g7_present)
- *   0x5000000000 : source framebuffer base (XRGB8888 uint32_t[])
- *   0x6000000000 : destination framebuffer base (30-bit packed uint32_t[])
+ *   0x4000000000 : params (64-byte struct g7_zc_present_uniform; bytes
+ *                  +0x00..+0x27 match the 40-byte struct g7_present prefix;
+ *                  +0x28..+0x2F optional src_gpu_va [0 => default 0x50_0000_0000];
+ *                  +0x30..+0x37 optional dst_gpu_va [0 => default 0x60_0000_0000])
+ *   0x5000000000 : default CPU-staged source framebuffer base (XRGB8888 uint32_t[])
+ *   0x6000000000 : default destination framebuffer base (30-bit packed uint32_t[])
  *
  * Local size: 8x8x1.
- * All 10 parameter uints are read unconditionally from 0x4000000000 before a
+ * All parameter words are read unconditionally from 0x4000000000 before a
  * single combined bounds check so Mesa's AGX3 load-flattening / guard-chain
  * passes never redirect speculative loads to Vulkan's AGX_ZERO_PAGE_ADDRESS
  * (0x100000000), which freestanding firmware VMs do not map.
@@ -29,7 +32,8 @@ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer PresentParams {
     uvec4 p0; /* [0]=srcWidth, [1]=srcHeight, [2]=srcPitchPixels, [3]=dstWidth */
     uvec4 p1; /* [4]=dstHeight, [5]=dstPitchPixels, [6]=dstX, [7]=dstY */
-    uvec2 p2; /* [8]=firstDstRow, [9]=rowCount */
+    uvec4 p2; /* [8]=firstDstRow, [9]=rowCount, [10]=srcGpuVaLo, [11]=srcGpuVaHi */
+    uvec2 p3; /* [12]=dstGpuVaLo, [13]=dstGpuVaHi */
 };
 
 layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer PixelReadBuffer {
@@ -48,7 +52,8 @@ void main() {
     PresentParams p = PresentParams(G7P_PARAMS_VA);
     uvec4 v0 = p.p0;
     uvec4 v1 = p.p1;
-    uvec2 v2 = p.p2;
+    uvec4 v2 = p.p2;
+    uvec2 v3 = p.p3;
 
     uint srcWidth       = v0.x;
     uint srcHeight      = v0.y;
@@ -60,6 +65,10 @@ void main() {
     uint dstY           = v1.w;
     uint firstDstRow    = v2.x;
     uint rowCount       = v2.y;
+    uint64_t srcVaParam = (uint64_t(v2.w) << 32) | uint64_t(v2.z);
+    uint64_t dstVaParam = (uint64_t(v3.y) << 32) | uint64_t(v3.x);
+    uint64_t srcBaseVa  = (srcVaParam != 0UL) ? srcVaParam : G7P_SRC_VA;
+    uint64_t dstBaseVa  = (dstVaParam != 0UL) ? dstVaParam : G7P_DST_VA;
 
     uint x  = gl_GlobalInvocationID.x;
     uint gy = gl_GlobalInvocationID.y;
@@ -73,8 +82,8 @@ void main() {
     uint srcX = (x * srcWidth) / dstWidth;
     uint srcY = (y * srcHeight) / dstHeight;
 
-    PixelReadBuffer src = PixelReadBuffer(G7P_SRC_VA);
-    PixelWriteBuffer dst = PixelWriteBuffer(G7P_DST_VA);
+    PixelReadBuffer src = PixelReadBuffer(srcBaseVa);
+    PixelWriteBuffer dst = PixelWriteBuffer(dstBaseVa);
 
     uint xrgb = src.pixels[srcY * srcPitchPixels + srcX];
     uint packed = 0xC0000000u |

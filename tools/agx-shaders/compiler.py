@@ -137,7 +137,6 @@ def _resolve_python_with_mako() -> str:
         os.environ.get("MESA_PYTHON"),
         sys.executable,
         shutil.which("python3"),
-        "/opt/homebrew/Caskroom/miniforge/base/bin/python3",
         "/usr/bin/python3",
     ]
     for cand in candidates:

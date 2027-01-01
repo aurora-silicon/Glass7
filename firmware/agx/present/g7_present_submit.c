@@ -99,6 +99,7 @@ extern void g7_agx_log(const char *name, uint64_t a, uint64_t b, uint64_t c);
 #define G7P_MAX_GENERATION   UINT32_C(0xfffffeff)
 #define G7P_TAG_PREFIX       UINT64_C(0x4737500000000000) /* "G7P\0" << 32 */
 #define G7P_COMPUTE_CMD_BYTES AGXW_G17_UAPI_COMPUTE_SIZE
+#define G7P_PARAMS_BYTES      64u
 
 _Static_assert(G7P_PAGE_SIZE == NTASI_AGX_UAT_PAGE_SIZE, "16 KiB UAT granule");
 _Static_assert(sizeof(struct g7_present) == 40u, "struct g7_present must be 40 bytes");
@@ -173,7 +174,7 @@ struct g7p_submit_state {
     struct g7_present_shader_meta meta;
     uint8_t cmd_scratch[G7P_COMPUTE_CMD_BYTES];
     uint8_t cdm_scratch[G7P_CDM_DISPATCH_BYTES];
-    uint8_t params_scratch[sizeof(struct g7_present)];
+    uint8_t params_scratch[G7P_PARAMS_BYTES];
 
     uint64_t cached_counter_hz;
     uint64_t cached_startup_ticks;
@@ -811,8 +812,12 @@ static int verify_span_pages(const struct g7p_span_spec *sp,
     return G7P_SUBMIT_OK;
 }
 
-static void encode_params_block(const struct g7_present *p,
-                                uint8_t out[sizeof(struct g7_present)])
+static void encode_params_block_zc(const struct g7_present *p,
+                                   uint64_t src_gpu_va,
+                                   uint64_t dst_gpu_va,
+                                   uint32_t flags,
+                                   uint32_t source_epoch,
+                                   uint8_t out[G7P_PARAMS_BYTES])
 {
     st_le32(out + 0x00u, p->src_width);
     st_le32(out + 0x04u, p->src_height);
@@ -824,6 +829,10 @@ static void encode_params_block(const struct g7_present *p,
     st_le32(out + 0x1cu, p->dst_y);
     st_le32(out + 0x20u, p->first_row);
     st_le32(out + 0x24u, p->row_count);
+    st_le64(out + 0x28u, src_gpu_va);
+    st_le64(out + 0x30u, dst_gpu_va);
+    st_le32(out + 0x38u, flags);
+    st_le32(out + 0x3cu, source_epoch);
 }
 
 static int encode_cdm_stream(const struct g7_present_shader_meta *meta,
@@ -880,10 +889,11 @@ static int verify_phys_exact(uint64_t va, const uint8_t *expected,
     uint8_t readback[48];
     uint64_t page_pa = 0u;
     uint64_t pte = 0u;
+    uint32_t off = 0u;
     int32_t ust;
     int st;
 
-    if (bytes == 0u || bytes > sizeof(readback))
+    if (bytes == 0u || bytes > G7P_PARAMS_BYTES)
         return psub_fail(G7P_SUBMIT_ERR_INVALID_CMD, 0);
 
     ust = agxw_kernel_uat_translate(&g_psub.user_vm, va, &page_pa, &pte);
@@ -892,17 +902,23 @@ static int verify_phys_exact(uint64_t va, const uint8_t *expected,
         return psub_fail(G7P_SUBMIT_ERR_UAT, ust);
     }
 
-    memset(readback, 0, sizeof(readback));
-    st = job->ops.read_physical(job->ops.context,
-                                page_pa, readback, bytes);
-    if (st != 0) {
-        G7P_ERR_LOG(err_tag, page_pa, (uint64_t)bytes, (uint64_t)(uint32_t)st);
-        return psub_fail(G7P_SUBMIT_ERR_READ_PHYS, st);
-    }
-    if (memcmp(readback, expected, bytes) != 0) {
-        G7P_ERR_LOG(err_tag, va, (uint64_t)ld_le32(readback),
-                    (uint64_t)ld_le32(expected));
-        return psub_fail(G7P_SUBMIT_ERR_INVALID_CMD, -1);
+    while (off < bytes) {
+        uint32_t chunk = bytes - off;
+        if (chunk > (uint32_t)sizeof(readback))
+            chunk = (uint32_t)sizeof(readback);
+        memset(readback, 0, sizeof(readback));
+        st = job->ops.read_physical(job->ops.context,
+                                    page_pa + off, readback, chunk);
+        if (st != 0) {
+            G7P_ERR_LOG(err_tag, page_pa + off, (uint64_t)chunk, (uint64_t)(uint32_t)st);
+            return psub_fail(G7P_SUBMIT_ERR_READ_PHYS, st);
+        }
+        if (memcmp(readback, expected + off, chunk) != 0) {
+            G7P_ERR_LOG(err_tag, va + off, (uint64_t)ld_le32(readback),
+                        (uint64_t)ld_le32(expected + off));
+            return psub_fail(G7P_SUBMIT_ERR_INVALID_CMD, -1);
+        }
+        off += chunk;
     }
     return G7P_SUBMIT_OK;
 }
@@ -946,10 +962,12 @@ static int terminal_fault(const char *tag_name, int err, int32_t upstream,
     return psub_fail(err, upstream);
 }
 
-static int validate_present_params(const struct g7_present *p,
-                                   const uint32_t *source,
-                                   uint32_t *src_y_first_out,
-                                   uint32_t *src_y_last_out)
+static int validate_present_params_ex(const struct g7_present *p,
+                                      uint64_t src_gpu_va,
+                                      uint64_t dst_gpu_va,
+                                      const uint32_t *source,
+                                      uint32_t *src_y_first_out,
+                                      uint32_t *src_y_last_out)
 {
     uint64_t src_span_pixels;
     uint64_t src_span_bytes;
@@ -957,7 +975,10 @@ static int validate_present_params(const struct g7_present *p,
     const struct agxw_g17_job_memory *priv[G7P_SPAN_COUNT];
     uint32_t i;
 
-    if (p == NULL || source == NULL)
+    if (p == NULL)
+        return G7P_SUBMIT_ERR_ARGUMENT;
+
+    if (dst_gpu_va != 0u && dst_gpu_va != G7P_DST_VA)
         return G7P_SUBMIT_ERR_ARGUMENT;
 
     if (p->src_width == 0u || p->src_width > G7P_SUBMIT_MAX_SRC_WIDTH ||
@@ -992,29 +1013,66 @@ static int validate_present_params(const struct g7_present *p,
 
     src_span_pixels = y_last * (uint64_t)p->src_pitch + (uint64_t)p->src_width;
     src_span_bytes = src_span_pixels * UINT64_C(4);
-    if (src_span_bytes == 0u || src_span_bytes > G7P_SRC_SIZE ||
-        !cpu_span_valid(source, src_span_bytes))
+    if (src_span_bytes == 0u || src_span_bytes > G7P_SRC_SIZE)
         return G7P_SUBMIT_ERR_BOUNDS;
 
-    /* Reject source pointers aliasing any private GPU DMA surface. */
-    priv[0] = &g_psub.params_mem;
-    priv[1] = &g_psub.cdm_mem;
-    priv[2] = &g_psub.src_mem;
-    priv[3] = &g_psub.dst_mem;
-    priv[4] = &g_psub.usc_helper_mem;
-    priv[5] = &g_psub.usc_code_mem;
-    for (i = 0u; i < G7P_SPAN_COUNT; ++i) {
-        if (ranges_overlap((uint64_t)(uintptr_t)source, src_span_bytes,
-                           (uint64_t)(uintptr_t)priv[i]->cpu, priv[i]->bytes))
+    if (source != NULL) {
+        if (src_gpu_va != 0u && src_gpu_va != G7P_SRC_VA)
             return G7P_SUBMIT_ERR_ARGUMENT;
-    }
-    if (g_psub.shared != NULL) {
-        for (i = 0u; i < g_psub.shared->span_count; ++i) {
-            if (g_psub.shared->spans[i].cpu != 0u &&
-                ranges_overlap((uint64_t)(uintptr_t)source, src_span_bytes,
-                               (uint64_t)g_psub.shared->spans[i].cpu,
-                               g_psub.shared->spans[i].size))
+        if (!cpu_span_valid(source, src_span_bytes))
+            return G7P_SUBMIT_ERR_BOUNDS;
+
+        /* Reject source pointers aliasing any private GPU DMA surface. */
+        priv[0] = &g_psub.params_mem;
+        priv[1] = &g_psub.cdm_mem;
+        priv[2] = &g_psub.src_mem;
+        priv[3] = &g_psub.dst_mem;
+        priv[4] = &g_psub.usc_helper_mem;
+        priv[5] = &g_psub.usc_code_mem;
+        for (i = 0u; i < G7P_SPAN_COUNT; ++i) {
+            if (ranges_overlap((uint64_t)(uintptr_t)source, src_span_bytes,
+                               (uint64_t)(uintptr_t)priv[i]->cpu, priv[i]->bytes))
                 return G7P_SUBMIT_ERR_ARGUMENT;
+        }
+        if (g_psub.shared != NULL) {
+            for (i = 0u; i < g_psub.shared->span_count; ++i) {
+                if (g_psub.shared->spans[i].cpu != 0u &&
+                    ranges_overlap((uint64_t)(uintptr_t)source, src_span_bytes,
+                                   (uint64_t)g_psub.shared->spans[i].cpu,
+                                   g_psub.shared->spans[i].size))
+                    return G7P_SUBMIT_ERR_ARGUMENT;
+            }
+        }
+    } else {
+        uint64_t full_bytes = (uint64_t)p->src_height * (uint64_t)p->src_pitch * UINT64_C(4);
+        uint64_t first_off = y_first * (uint64_t)p->src_pitch * UINT64_C(4);
+        uint64_t first_pg;
+        uint64_t last_pg;
+        uint64_t pg;
+
+        if (src_gpu_va == 0u || src_gpu_va == G7P_SRC_VA ||
+            src_gpu_va == G7P_ZERO_PAGE_VA ||
+            (src_gpu_va & (G7P_PAGE_SIZE - UINT64_C(1))) != 0u)
+            return G7P_SUBMIT_ERR_ARGUMENT;
+        if (full_bytes == 0u || full_bytes > G7P_SRC_SIZE ||
+            src_gpu_va > G7P_USER_VA_END || full_bytes > G7P_USER_VA_END - src_gpu_va)
+            return G7P_SUBMIT_ERR_BOUNDS;
+        if (ranges_overlap(src_gpu_va, full_bytes, G7P_ZERO_PAGE_VA, G7P_PAGE_SIZE) ||
+            ranges_overlap(src_gpu_va, full_bytes, G7P_PARAMS_VA, G7P_PARAMS_SIZE) ||
+            ranges_overlap(src_gpu_va, full_bytes, G7P_CDM_VA, G7P_CDM_SIZE) ||
+            ranges_overlap(src_gpu_va, full_bytes, G7P_SRC_VA, G7P_SRC_SIZE) ||
+            ranges_overlap(src_gpu_va, full_bytes, G7P_DST_VA, G7P_DST_SIZE) ||
+            ranges_overlap(src_gpu_va, full_bytes, G7P_USC_HELPER_VA, G7P_USC_HELPER_SIZE) ||
+            ranges_overlap(src_gpu_va, full_bytes, G7P_USC_CODE_VA, G7P_USC_CODE_SIZE))
+            return G7P_SUBMIT_ERR_ARGUMENT;
+
+        /* Prove every touched 16 KiB page of src_gpu_va is mapped in VM_present's UAT. */
+        first_pg = (src_gpu_va + first_off) & ~(G7P_PAGE_SIZE - UINT64_C(1));
+        last_pg = (src_gpu_va + src_span_bytes - UINT64_C(1)) & ~(G7P_PAGE_SIZE - UINT64_C(1));
+        for (pg = first_pg; pg <= last_pg; pg += G7P_PAGE_SIZE) {
+            uint64_t pa = 0u, pte = 0u;
+            if (agxw_kernel_uat_translate(&g_psub.user_vm, pg, &pa, &pte) != AGXW_KERNEL_UAT_OK)
+                return G7P_SUBMIT_ERR_UAT;
         }
     }
 
@@ -1423,9 +1481,13 @@ static void acquire_rows(const struct g7_present *p)
 #endif
 }
 
-int g7_present_submit(const struct g7_present *params,
-                      const uint32_t *source,
-                      uint32_t **result)
+int g7_present_submit_zc(const struct g7_present *params,
+                         uint64_t src_gpu_va,
+                         uint64_t dst_gpu_va,
+                         uint32_t flags,
+                         uint32_t source_epoch,
+                         const uint32_t *source,
+                         uint32_t **result)
 {
     struct agxw_g17_boot *boot;
     struct agxw_g17_job *job;
@@ -1465,10 +1527,11 @@ int g7_present_submit(const struct g7_present *params,
     }
 
     /* Fail closed on invalid caller arguments/bounds before touching DMA or GPU. */
-    if (params == NULL || source == NULL || result == NULL)
+    if (params == NULL || result == NULL || (source == NULL && src_gpu_va == 0u))
         return psub_fail(G7P_SUBMIT_ERR_ARGUMENT, 0);
 
-    st = validate_present_params(params, source, &src_y_first, &src_y_last);
+    st = validate_present_params_ex(params, src_gpu_va, dst_gpu_va, source,
+                                    &src_y_first, &src_y_last);
     if (st != G7P_SUBMIT_OK)
         return psub_fail(st, 0);
 
@@ -1511,8 +1574,10 @@ int g7_present_submit(const struct g7_present *params,
                               job->compute_generation, 0, 0u, 0u);
     }
 
-    /* Stage parameters, HAL200 CDM control stream, and touched source snapshot. */
-    encode_params_block(params, g_psub.params_scratch);
+    /* Stage 64-byte uniform (40-byte g7_present prefix + optional src/dst VAs),
+     * HAL200 CDM control stream, and (when CPU-staged) touched source snapshot. */
+    encode_params_block_zc(params, src_gpu_va, dst_gpu_va, flags, source_epoch,
+                           g_psub.params_scratch);
     copy_u64_aligned(g_psub.params_mem.cpu, g_psub.params_scratch,
                      sizeof(g_psub.params_scratch));
 
@@ -1525,7 +1590,7 @@ int g7_present_submit(const struct g7_present *params,
     copy_u64_aligned(g_psub.cdm_mem.cpu, g_psub.cdm_scratch, G7P_CDM_DISPATCH_BYTES);
     encode_compute_uapi_cmd(g_psub.cmd_scratch);
 
-    {
+    if (source != NULL) {
         uint32_t *dst_src = (uint32_t *)(void *)g_psub.src_mem.cpu;
         uint32_t pitch = params->src_pitch;
         uint32_t width = params->src_width;
@@ -1541,15 +1606,15 @@ int g7_present_submit(const struct g7_present *params,
                 copy_u32_to_dma(dst_src + off_px, source + off_px, width);
             }
         }
-    }
 
-    dirty_off = (uint64_t)src_y_first * (uint64_t)params->src_pitch * UINT64_C(4);
-    dirty_bytes = ((uint64_t)(src_y_last - src_y_first) * (uint64_t)params->src_pitch +
-                   (uint64_t)params->src_width) * UINT64_C(4);
+        dirty_off = (uint64_t)src_y_first * (uint64_t)params->src_pitch * UINT64_C(4);
+        dirty_bytes = ((uint64_t)(src_y_last - src_y_first) * (uint64_t)params->src_pitch +
+                       (uint64_t)params->src_width) * UINT64_C(4);
+        agxw_boot_clean_poc(boot, g_psub.src_mem.cpu + (size_t)dirty_off, (size_t)dirty_bytes);
+    }
 
     agxw_boot_clean_poc(boot, g_psub.params_mem.cpu, sizeof(g_psub.params_scratch));
     agxw_boot_clean_poc(boot, g_psub.cdm_mem.cpu, G7P_CDM_DISPATCH_BYTES);
-    agxw_boot_clean_poc(boot, g_psub.src_mem.cpu + (size_t)dirty_off, (size_t)dirty_bytes);
     agxw_boot_barrier(boot);
 
     /* Validate compute UAPI command against UAT and verify physical readback. */
@@ -1684,6 +1749,13 @@ int g7_present_submit(const struct g7_present *params,
                                   tag, 1, elapsed_us, polls);
         }
     }
+}
+
+int g7_present_submit(const struct g7_present *params,
+                      const uint32_t *source,
+                      uint32_t **result)
+{
+    return g7_present_submit_zc(params, 0u, 0u, 0u, 0u, source, result);
 }
 
 void g7_present_close(void)

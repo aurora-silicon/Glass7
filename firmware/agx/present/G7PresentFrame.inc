@@ -983,6 +983,10 @@ G7PresentCopyToGop (
   MemoryFence ();
 }
 
+#ifdef G7_ZEROCOPY_SCANOUT
+#include "G7ZeroCopyScanout.inc"
+#endif
+
 // Entry hook called from UefiPresentFb:
 //   if (G7PresentFrame (Host, Pixels, W, H, Pitch)) { return; }
 // Returns TRUE if the frame was skipped (identical) or successfully presented
@@ -1115,6 +1119,63 @@ G7PresentFrame (
                    H != Host->LastPresentH ||
                    WarmRestart ||
                    CpuRanBetween);
+#ifdef G7_ZEROCOPY_SCANOUT
+  if (Host->Machine != NULL) {
+    BOOLEAN  ZcCpuBetween = (G7PresentState.GpuOwnedDisplay &&
+                             (Host->LastFrameValid || Host->PresentCount != G7PresentState.LastPresentCount));
+    BOOLEAN  ZcNeedClear  = (G7PresentedFrames == 0u ||
+                             !G7PresentState.GpuOwnedDisplay ||
+                             W != G7PresentState.LastW ||
+                             H != G7PresentState.LastH ||
+                             Host->GopW != G7PresentState.LastGopW ||
+                             Host->GopH != G7PresentState.LastGopH ||
+                             Host->FbStride != G7PresentState.LastFbStride ||
+                             Host->FbBase != G7PresentState.LastFbBase ||
+                             W != Host->LastPresentW ||
+                             H != Host->LastPresentH ||
+                             WarmRestart ||
+                             ZcCpuBetween);
+    G7ZeroCopySyncMmioEpochs (Host->Machine);
+    if (G7ZeroCopyTryPresentFrame (Host, Host->Machine, Pixels, W, H, Pitch,
+                                   0u, H, ZcNeedClear)) {
+      G7PresentedFrames++;
+      G7PresentState.VerifiedFrames++;
+      G7PresentState.Valid            = FALSE;
+      G7PresentState.BorderGuardValid = FALSE;
+      G7PresentState.LastW            = W;
+      G7PresentState.LastH            = H;
+      G7PresentState.LastGopW         = Host->GopW;
+      G7PresentState.LastGopH         = Host->GopH;
+      G7PresentState.LastFbStride     = Host->FbStride;
+      G7PresentState.LastFbBase       = Host->FbBase;
+      G7PresentState.GpuOwnedDisplay  = TRUE;
+      G7PresentState.LastStartNs      = Host->StartNs;
+      G7PresentState.LastPresentCount = Host->PresentCount;
+      if (G7PresentedFrames == 1u || ZcNeedClear ||
+          (G7PresentedFrames % G7_PRESENT_LOG_INTERVAL) == 0u) {
+        CONST CHAR8  *ZcTag = (G7PresentedFrames == 1u) ? "first"
+                              : (ZcNeedClear ? "mode" : "stat");
+        DEBUG ((
+          DEBUG_ERROR,
+          "[G7GPU] %a frames=%u partial=%u skipped=%u verified=%u src=%ux%u(p=%u) zc=1\r\n",
+          ZcTag,
+          G7PresentedFrames,
+          G7PresentState.PartialFrames,
+          G7PresentState.SkippedFrames,
+          G7PresentState.VerifiedFrames,
+          W,
+          H,
+          Pitch
+          ));
+      }
+      return TRUE;
+    }
+    if (G7PresentState.Aborted || !G7PresentReady ()) {
+      G7PresentResetForCpuFallback (Host, TRUE);
+      return FALSE;
+    }
+  }
+#endif
   NeedFull  = ModeChanged;
   NeedClear = ModeChanged;
 

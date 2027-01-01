@@ -45,9 +45,137 @@ extern void g7_agx_2d_get_telemetry (uint32_t *Batches, uint32_t *Ops,
                                      uint32_t *Blt, uint32_t *Quad, uint32_t *Blur,
                                      uint32_t *SyncOps, uint32_t *Faults,
                                      uint64_t *GpuUs, uint32_t *VerifiedPages);
+#ifdef G7_ZEROCOPY_SCANOUT
+extern void g7_agx_2d_set_zc_hooks (
+  void  *Ctx,
+  int   (*CanEvictSlot)(void *Ctx, uint32_t SurfId),
+  void  (*OnVramResident)(void *Ctx, uint32_t SurfId, uint32_t SlotIndex,
+                          uint32_t VramByteOffset, uint32_t Width,
+                          uint32_t Height, uint32_t PitchBytes,
+                          uint32_t Format, uint64_t GpuVa,
+                          uint64_t PoolPa, void *PoolCpuPtr,
+                          uint32_t PoolPageStart, uint32_t PoolPageCount),
+  void  (*OnVramEvicted)(void *Ctx, uint32_t SurfId)
+  );
+extern uint32_t g7_agx_2d_get_last_vram_dsts (uint32_t *SurfIdsOut,
+                                              uint32_t MaxOut,
+                                              uint64_t *FenceSeqOut);
+#endif
 #endif
 
 static CSM_U8  gG7Accel2dDescSnap[G7_2D_DESC_PAGE_BYTES];
+
+#if !defined(G7_HOST_ACCEL2D) && defined(G7_ZEROCOPY_SCANOUT)
+typedef struct {
+  uint32_t  SurfId;
+  uint64_t  StartEpoch;
+} G7_ACCEL2D_ZC_EPOCH_SNAP;
+
+static G7_ACCEL2D_ZC_EPOCH_SNAP  gG7ZcBatchEpochs[G7_ZC_MAX_PRIMARY_SLOTS];
+static uint32_t                  gG7ZcBatchEpochCount;
+
+static void
+G7Accel2dZcRecordEpoch (
+  uint32_t  SurfId,
+  uint64_t  Epoch
+  )
+{
+  uint32_t  I;
+
+  if (SurfId == 0u) {
+    return;
+  }
+  for (I = 0u; I < gG7ZcBatchEpochCount; ++I) {
+    if (gG7ZcBatchEpochs[I].SurfId == SurfId) {
+      gG7ZcBatchEpochs[I].StartEpoch = Epoch;
+      return;
+    }
+  }
+  if (gG7ZcBatchEpochCount < G7_ZC_MAX_PRIMARY_SLOTS) {
+    gG7ZcBatchEpochs[gG7ZcBatchEpochCount].SurfId     = SurfId;
+    gG7ZcBatchEpochs[gG7ZcBatchEpochCount].StartEpoch = Epoch;
+    gG7ZcBatchEpochCount++;
+  }
+}
+
+static uint64_t
+G7Accel2dZcLookupEpoch (
+  uint32_t  SurfId
+  )
+{
+  uint32_t  I;
+
+  for (I = 0u; I < gG7ZcBatchEpochCount; ++I) {
+    if (gG7ZcBatchEpochs[I].SurfId == SurfId) {
+      return gG7ZcBatchEpochs[I].StartEpoch;
+    }
+  }
+  return 0u;
+}
+
+static int
+G7Accel2dZcCanEvictCb (
+  void      *Ctx,
+  uint32_t  SurfId
+  )
+{
+  (void)Ctx;
+  return G7ZeroCopyCanEvictSlot (SurfId) ? 1 : 0;
+}
+
+static void
+G7Accel2dZcOnVramResidentCb (
+  void      *Ctx,
+  uint32_t  SurfId,
+  uint32_t  SlotIndex,
+  uint32_t  VramByteOffset,
+  uint32_t  Width,
+  uint32_t  Height,
+  uint32_t  PitchBytes,
+  uint32_t  Format,
+  uint64_t  GpuVa,
+  uint64_t  PoolPa,
+  void      *PoolCpuPtr,
+  uint32_t  PoolPageStart,
+  uint32_t  PoolPageCount
+  )
+{
+  struct g7_zc_primary_bind_desc  Desc;
+  uint64_t                        Epoch = 0u;
+
+  (void)Ctx;
+  CsmZeroMem (&Desc, sizeof (Desc));
+  Desc.surf_id         = SurfId;
+  Desc.slot_index      = SlotIndex;
+  Desc.primary_gpa     = CSM_GPA_LFB_BASE;
+  Desc.byte_offset     = VramByteOffset;
+  Desc.width           = Width;
+  Desc.height          = Height;
+  Desc.pitch_bytes     = PitchBytes;
+  Desc.format          = Format;
+  Desc.gpu_va          = GpuVa;
+  Desc.pool_pa         = PoolPa;
+  Desc.pool_cpu_ptr    = PoolCpuPtr;
+  Desc.pool_page_start = PoolPageStart;
+  Desc.pool_page_count = PoolPageCount;
+
+  if (G7ZeroCopyOnAccel2dPrimaryBind (&Desc) == G7_ZC_OK) {
+    if (g7_zc_primary_get_cpu_epoch (&gG7ZcState, SurfId, &Epoch) == G7_ZC_OK) {
+      G7Accel2dZcRecordEpoch (SurfId, Epoch);
+    }
+  }
+}
+
+static void
+G7Accel2dZcOnVramEvictedCb (
+  void      *Ctx,
+  uint32_t  SurfId
+  )
+{
+  (void)Ctx;
+  (void)G7ZeroCopyOnSlotEvicted (SurfId);
+}
+#endif
 
 static inline void
 G7Accel2dMemBarrier (
@@ -282,7 +410,17 @@ G7Accel2dService (
     return;
   }
 #ifndef G7_HOST_ACCEL2D
-  if (!G7PresentReady ()) {
+  if (G7AgxAborting || !G7PresentActive ()) {
+    if (!G7AgxAborting && G7PresentHost != NULL) {
+      G7PresentAbort ();
+    }
+    if (G7Accel2dTryDevLock (M)) {
+      if (__atomic_load_n (&A->Status, __ATOMIC_RELAXED) == G7_2D_STATUS_PENDING) {
+        __atomic_store_n (&A->LastErr, G7_2D_ERR_GPU_FAULT, __ATOMIC_RELEASE);
+        __atomic_store_n (&A->Status, G7_2D_STATUS_FAULT, __ATOMIC_RELEASE);
+      }
+      CsmDevUnlock (M);
+    }
     return;
   }
 #endif
@@ -315,7 +453,42 @@ G7Accel2dService (
 #ifdef G7_HOST_ACCEL2D
         Err = g7_metal_2d_submit_batch (gG7Accel2dDescSnap, TotalBytes);
 #else
+#ifdef G7_ZEROCOPY_SCANOUT
+        G7ZeroCopySyncMmioEpochs (M);
+        gG7ZcBatchEpochCount = 0u;
+        {
+          uint32_t  Si;
+          for (Si = 0u; Si < G7_ZC_MAX_PRIMARY_SLOTS; ++Si) {
+            if (gG7ZcState.slots[Si].in_use) {
+              uint64_t  Ep = 0u;
+              if (g7_zc_primary_get_cpu_epoch (&gG7ZcState,
+                                               gG7ZcState.slots[Si].surf_id,
+                                               &Ep) == G7_ZC_OK) {
+                G7Accel2dZcRecordEpoch (gG7ZcState.slots[Si].surf_id, Ep);
+              }
+            }
+          }
+        }
+#endif
         Err = g7_agx_2d_submit_batch (gG7Accel2dDescSnap, TotalBytes);
+#ifdef G7_ZEROCOPY_SCANOUT
+        if (Err == G7_2D_OK) {
+          uint32_t  VramDstIds[G7_ZC_MAX_PRIMARY_SLOTS];
+          uint64_t  FenceSeq = 0u;
+          uint32_t  DstCnt   = g7_agx_2d_get_last_vram_dsts (VramDstIds,
+                                                             G7_ZC_MAX_PRIMARY_SLOTS,
+                                                             &FenceSeq);
+          uint32_t  Di;
+          G7ZeroCopySyncMmioEpochs (M);
+          if (FenceSeq != 0u) {
+            for (Di = 0u; Di < DstCnt; ++Di) {
+              uint64_t  StartEp = G7Accel2dZcLookupEpoch (VramDstIds[Di]);
+              (void)G7ZeroCopyOnAccel2dBatchRetired (M, VramDstIds[Di],
+                                                     FenceSeq, StartEp);
+            }
+          }
+        }
+#endif
 #endif
       }
     }
@@ -336,6 +509,11 @@ G7Accel2dService (
       Err = g7_metal_2d_sync (SyncOp, SyncArg, NULL, 0u);
 #else
       Err = g7_agx_2d_sync (SyncOp, SyncArg, NULL, 0u);
+#ifdef G7_ZEROCOPY_SCANOUT
+      if (Err == G7_2D_OK) {
+        G7ZeroCopyOnAccel2dSyncOp (SyncOp, SyncArg);
+      }
+#endif
 #endif
     }
   } else {
@@ -369,8 +547,18 @@ G7Accel2dService (
 
 #ifndef G7_HOST_ACCEL2D
   if (Fatal) {
+    G7Accel2dFaulted = TRUE;
     g7_agx_log ("accel2d-fault", Err, Kind, Seq);
     G7PresentAbort ();
+  } else if (G7PresentHost != NULL &&
+             G7PresentHost->PowerSessionOpen &&
+             !G7PresentHost->PowerReleased) {
+    UINT64  PowerNowNs = G7PowerNowNs (G7PresentHost);
+    if (PowerNowNs >= G7PresentHost->PowerLastNs &&
+        PowerNowNs - G7PresentHost->PowerLastNs >= G7PowerIntervalNs (G7PresentHost)) {
+      /* Refresh thermal telemetry without sleeping during sustained 2D bursts. */
+      PollLegacyPower (G7PresentHost, UefiNowNs (G7PresentHost), FALSE);
+    }
   }
 #endif
 }
@@ -412,6 +600,16 @@ G7Accel2dUefiInit (
   if (Rc == G7_2D_OK) {
     M->Vga.G7Accel2d.Caps = G7_2D_CAPS_CORE | G7_2D_CAP_BACKEND_G15C;
     __atomic_store_n (&M->Vga.G7Accel2d.Status, G7_2D_STATUS_IDLE, __ATOMIC_RELEASE);
+#ifdef G7_ZEROCOPY_SCANOUT
+    gG7ZcSeenVbeEpoch  = __atomic_load_n (&M->Vga.G7Accel2d.ZcVbeEpoch, __ATOMIC_ACQUIRE);
+    gG7ZcSeenBar0Epoch = __atomic_load_n (&M->Vga.G7Accel2d.ZcBar0Epoch, __ATOMIC_ACQUIRE);
+    if (G7ZeroCopyInit (M)) {
+      g7_agx_2d_set_zc_hooks (M,
+                              G7Accel2dZcCanEvictCb,
+                              G7Accel2dZcOnVramResidentCb,
+                              G7Accel2dZcOnVramEvictedCb);
+    }
+#endif
   } else {
     __atomic_store_n (&M->Vga.G7Accel2d.Status, G7_2D_STATUS_DISABLED, __ATOMIC_RELEASE);
   }

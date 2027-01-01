@@ -128,6 +128,23 @@ int g7_present_submit(const struct g7_present *params,
                       const uint32_t *source,
                       uint32_t **result);
 
+/* Extended 64-byte uniform compute presentation submitter supporting optional
+ * zero-copy source GPU VA inside VM_present's 42/42 UAT (e.g., accel2d's 64 MiB
+ * surface pool).
+ *   - When src_gpu_va == 0 (or src_gpu_va == G7P_SRC_VA with source != NULL):
+ *     stages touched rows from source into G7P_SRC_VA (0x50_0000_0000), keeping
+ *     100% backward compatibility with the 40-byte struct g7_present prefix.
+ *   - When src_gpu_va != 0 and source == NULL: verifies every touched 16 KiB
+ *     page of src_gpu_va is mapped inside VM_present's UAT (disjoint from
+ *     params/CDM/dst/USC/zero-page) and dispatches directly with zero CPU copy. */
+int g7_present_submit_zc(const struct g7_present *params,
+                         uint64_t src_gpu_va,
+                         uint64_t dst_gpu_va,
+                         uint32_t flags,
+                         uint32_t source_epoch,
+                         const uint32_t *source,
+                         uint32_t **result);
+
 /* Close the presentation session cleanly and idempotently. Retains firmware-
  * visible DMA/UAT mappings and leaves GPU power-off strictly to the parent. */
 void g7_present_close(void);

@@ -3,7 +3,7 @@
 """Compile Glass7 G15C AGX3B 2D/Quad/Blur8 compute shaders -> g7_2d_shaders.h.
 
 Uses the public Aurora Mesa AGX3B compiler (reusing an existing LLVM-free
---mesa-cache such as /tmp/g7-agx-shaders-priv/mesa-cache):
+--mesa-cache directory outside all repositories):
   1. Compiles g7_2d_blt.comp, g7_2d_quad.comp, and g7_2d_blur8.comp to
      Vulkan 1.2 SPIR-V via glslangValidator and validates each with spirv-val.
   2. Builds g7_2d_compiler against the cached Mesa AGX3B static libraries.
@@ -32,8 +32,6 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import compile_present as cp  # reuse Mesa cache & lead extraction helpers
 
-DEFAULT_MESA_SRC = Path("/Volumes/Untitled/aurora-silicon/unified-windows/mesa")
-DEFAULT_MESA_CACHE = Path("/tmp/g7-agx-shaders-priv/mesa-cache")
 DEFAULT_OUT_HEADER = HERE / "g7_2d_shaders.h"
 
 SHADERS = (
@@ -83,12 +81,23 @@ def compile_once(
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--mesa-src", type=Path, default=DEFAULT_MESA_SRC)
-    ap.add_argument("--mesa-cache", type=Path, default=DEFAULT_MESA_CACHE)
+    env_mesa_src = os.environ.get("G7_MESA_SRC")
+    env_mesa_cache = os.environ.get("G7_MESA_CACHE")
+    ap.add_argument("--mesa-src", type=Path,
+                    default=Path(env_mesa_src) if env_mesa_src else None,
+                    help="public Aurora Mesa source checkout (or set G7_MESA_SRC)")
+    ap.add_argument("--mesa-cache", type=Path,
+                    default=Path(env_mesa_cache) if env_mesa_cache else None,
+                    help="private directory outside repos to cache Meson/AGX objects (or set G7_MESA_CACHE)")
     ap.add_argument("--out-header", type=Path, default=DEFAULT_OUT_HEADER)
     ap.add_argument("--keep-asm-dir", type=Path, default=None,
                     help="Optional directory to save AGX3B .asm disassemblies + JSON report")
     args = ap.parse_args()
+
+    if args.mesa_src is None:
+        ap.error("--mesa-src (or G7_MESA_SRC environment variable) is required")
+    if args.mesa_cache is None:
+        ap.error("--mesa-cache (or G7_MESA_CACHE environment variable) is required")
 
     mesa_src = args.mesa_src.resolve()
     mesa_cache = args.mesa_cache.resolve()

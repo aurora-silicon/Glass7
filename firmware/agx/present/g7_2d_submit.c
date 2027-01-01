@@ -126,6 +126,7 @@ struct g72_surface_slot {
     uint32_t pfn_count;
     uint32_t pool_page_start;
     uint32_t pool_page_count;
+    uint32_t zc_pin_count; /* External scanout pin count (never cleared by unpin_all_surfaces) */
     uint64_t last_use_seq;
 };
 
@@ -140,6 +141,7 @@ struct g72_surf_meta_check {
 struct g72_submit_state {
     struct g7_present_vm_handles vm;
     struct g7_2d_guest_ops guest_ops;
+    struct g7_2d_zc_hooks zc_hooks;
 
     struct agxw_g17_job_memory desc_mem;
     struct agxw_g17_job_memory cdm_mem;
@@ -184,6 +186,10 @@ struct g72_submit_state {
     uint64_t last_tag;
     uint64_t last_elapsed_us;
     uint64_t total_elapsed_us;
+    uint64_t retired_fence_seq;
+    uint64_t last_vram_dst_fence;
+    uint32_t last_vram_dst_ids[4];
+    uint32_t last_vram_dst_count;
     uint8_t  attempted;
     uint8_t  initialized;
     uint8_t  closed;
@@ -1038,6 +1044,47 @@ static uint32_t upload_surface(uint32_t slot_idx)
     return G7_2D_OK;
 }
 
+static int slot_is_protected(const struct g72_surface_slot *s)
+{
+    if (s->pinned || s->zc_pin_count != 0u)
+        return 1;
+    if (g_2d.zc_hooks.can_evict_slot != NULL &&
+        g_2d.zc_hooks.can_evict_slot(g_2d.zc_hooks.context, s->surf_id) == 0)
+        return 1;
+    return 0;
+}
+
+static void notify_vram_resident(uint32_t slot_idx)
+{
+    const struct g72_surface_slot *s = &g_2d.surfaces[slot_idx];
+    if (g_2d.zc_hooks.on_vram_resident == NULL ||
+        !s->in_use || !s->resident || s->seg != G7_2D_SEG_VRAM)
+        return;
+    g_2d.zc_hooks.on_vram_resident(
+        g_2d.zc_hooks.context,
+        s->surf_id,
+        slot_idx,
+        s->byte_offset,
+        s->width,
+        s->height,
+        s->pitch,
+        s->format,
+        surf_gpu_va(s),
+        g_2d.pool_mem.physical + (uint64_t)s->pool_page_start * G72_PAGE_SIZE,
+        surf_cpu_ptr(s),
+        s->pool_page_start,
+        s->pool_page_count);
+}
+
+static void notify_vram_evicted(uint32_t slot_idx)
+{
+    const struct g72_surface_slot *s = &g_2d.surfaces[slot_idx];
+    if (g_2d.zc_hooks.on_vram_evicted == NULL ||
+        !s->in_use || s->seg != G7_2D_SEG_VRAM)
+        return;
+    g_2d.zc_hooks.on_vram_evicted(g_2d.zc_hooks.context, s->surf_id);
+}
+
 static uint32_t evict_one_lru(void)
 {
     int best = -1;
@@ -1046,7 +1093,7 @@ static uint32_t evict_one_lru(void)
 
     for (i = 0u; i < G7_2D_MAX_SURFACES; ++i) {
         const struct g72_surface_slot *s = &g_2d.surfaces[i];
-        if (!s->in_use || !s->resident || s->pinned)
+        if (!s->in_use || !s->resident || slot_is_protected(s))
             continue;
         if (s->last_use_seq < best_seq) {
             best_seq = s->last_use_seq;
@@ -1061,6 +1108,7 @@ static uint32_t evict_one_lru(void)
         if (err != G7_2D_OK)
             return err;
     }
+    notify_vram_evicted((uint32_t)best);
     pool_mark_pages(g_2d.surfaces[best].pool_page_start,
                     g_2d.surfaces[best].pool_page_count, 0u);
     g_2d.surfaces[best].resident = 0u;
@@ -1071,6 +1119,128 @@ static uint32_t evict_one_lru(void)
     return G7_2D_OK;
 }
 
+static int pool_find_run_before(uint32_t need_pages, uint32_t limit_start,
+                                uint32_t *start_out)
+{
+    uint32_t run = 0u;
+    uint32_t start = 0u;
+    uint32_t i;
+    uint32_t scan_end = limit_start + need_pages;
+
+    if (scan_end > G72_POOL_PAGES)
+        scan_end = G72_POOL_PAGES;
+
+    for (i = 0u; i < scan_end; ++i) {
+        if (g_2d.pool_page_used[i] == 0u) {
+            if (run == 0u)
+                start = i;
+            run++;
+            if (run == need_pages) {
+                if (start < limit_start) {
+                    *start_out = start;
+                    return 1;
+                }
+                return 0;
+            }
+        } else {
+            run = 0u;
+            if (i + 1u >= limit_start)
+                return 0;
+        }
+    }
+    return 0;
+}
+
+/* Idle-GPU ascending-offset in-place pool compaction.
+ * Eliminates external fragmentation (critical at 1728x1117 where each full
+ * surface requires 472 contiguous 16 KiB pages) without evicting pinned or
+ * hot resident surfaces, while anchoring any externally pinned zero-copy
+ * primary slots in place so in-flight GPU VAs never move. Only called during
+ * ensure_resident() before CDM encoding, while the GPU is completely idle. */
+static void compact_pool(void)
+{
+    uint8_t order[G7_2D_MAX_SURFACES];
+    uint8_t anchored[G7_2D_MAX_SURFACES];
+    uint32_t cnt = 0u;
+    uint32_t i, j, k;
+    uint32_t total_used = 0u;
+
+    memset(anchored, 0, sizeof(anchored));
+    for (i = 0u; i < G7_2D_MAX_SURFACES; ++i) {
+        if (g_2d.surfaces[i].in_use && g_2d.surfaces[i].resident) {
+            uint32_t start = g_2d.surfaces[i].pool_page_start;
+            /* Externally pinned zero-copy slots must stay at their exact VA. */
+            if (g_2d.surfaces[i].zc_pin_count != 0u ||
+                (g_2d.zc_hooks.can_evict_slot != NULL &&
+                 g_2d.zc_hooks.can_evict_slot(g_2d.zc_hooks.context,
+                                              g_2d.surfaces[i].surf_id) == 0)) {
+                anchored[i] = 1u;
+            }
+            j = cnt;
+            while (j > 0u &&
+                   g_2d.surfaces[order[j - 1u]].pool_page_start > start) {
+                order[j] = order[j - 1u];
+                j--;
+            }
+            order[j] = (uint8_t)i;
+            cnt++;
+        }
+    }
+
+    memset(g_2d.pool_page_used, 0, sizeof(g_2d.pool_page_used));
+    for (i = 0u; i < cnt; ++i) {
+        uint32_t idx = order[i];
+        if (anchored[idx]) {
+            const struct g72_surface_slot *s = &g_2d.surfaces[idx];
+            for (k = 0u; k < s->pool_page_count; ++k)
+                g_2d.pool_page_used[s->pool_page_start + k] = 1u;
+            total_used += s->pool_page_count;
+        }
+    }
+
+    for (i = 0u; i < cnt; ++i) {
+        uint32_t idx = order[i];
+        struct g72_surface_slot *s = &g_2d.surfaces[idx];
+        uint32_t new_start = s->pool_page_start;
+
+        if (anchored[idx])
+            continue;
+
+        if (pool_find_run_before(s->pool_page_count, s->pool_page_start, &new_start)) {
+            uint64_t bytes = surf_byte_size(s->height, s->pitch);
+            uint8_t *old_ptr = g_2d.pool_mem.cpu +
+                               (size_t)s->pool_page_start * (size_t)G72_PAGE_SIZE;
+            uint8_t *new_ptr = g_2d.pool_mem.cpu +
+                               (size_t)new_start * (size_t)G72_PAGE_SIZE;
+            if (!s->cpu_dirty && bytes > 0u) {
+                /* Ascending-offset forward copy is strictly overlap-safe because
+                 * new_ptr < old_ptr; invalidate before read so GPU DRAM output is
+                 * visible, then clean+invalidate dst so zero dirty lines remain. */
+                g72_invalidate_cached(old_ptr, bytes);
+                copy_bytes_to_dma(new_ptr, old_ptr, bytes);
+                g72_clean_invalidate_cached(g_2d.vm.boot, new_ptr, bytes);
+            }
+            s->pool_page_start = new_start;
+            for (k = 0u; k < s->pool_page_count; ++k)
+                g_2d.pool_page_used[new_start + k] = 1u;
+            if (s->seg == G7_2D_SEG_VRAM) {
+                /* If zero-copy rebind resets gpu_clean=0 after moving this VRAM
+                 * primary, flush dirty GPU pixels to BAR0 so any CPU fallback
+                 * before the next draw sees up-to-date pixels. */
+                if (s->gpu_dirty)
+                    (void)readback_surface(idx);
+                notify_vram_resident(idx);
+            }
+        } else {
+            for (k = 0u; k < s->pool_page_count; ++k)
+                g_2d.pool_page_used[s->pool_page_start + k] = 1u;
+        }
+        total_used += s->pool_page_count;
+    }
+
+    g_2d.pool_pages_used = total_used;
+}
+
 static uint32_t ensure_resident(uint32_t slot_idx, int need_upload_if_dirty)
 {
     struct g72_surface_slot *s = &g_2d.surfaces[slot_idx];
@@ -1078,10 +1248,29 @@ static uint32_t ensure_resident(uint32_t slot_idx, int need_upload_if_dirty)
 
     if (!s->resident) {
         uint32_t start = 0u;
+        int compacted = 0;
         while (!pool_find_run(need_pages, &start)) {
-            uint32_t err = evict_one_lru();
-            if (err != G7_2D_OK)
-                return err;
+            uint32_t free_pages = G72_POOL_PAGES - g_2d.pool_pages_used;
+            /* Only compact eagerly when free pages have genuine fragmentation
+             * headroom (>= 1.5x need + 2 MiB slack); otherwise evict cold LRU
+             * surfaces first so J516c G15C doesn't thrash synchronous copies. */
+            if (!compacted && free_pages >= need_pages + (need_pages >> 1) + 128u) {
+                compact_pool();
+                compacted = 1;
+                continue;
+            }
+            {
+                uint32_t err = evict_one_lru();
+                if (err != G7_2D_OK) {
+                    if (!compacted && free_pages >= need_pages) {
+                        compact_pool();
+                        compacted = 1;
+                        continue;
+                    }
+                    return err;
+                }
+                compacted = 0;
+            }
         }
         pool_mark_pages(start, need_pages, 1u);
         s->pool_page_start = start;
@@ -1089,6 +1278,7 @@ static uint32_t ensure_resident(uint32_t slot_idx, int need_upload_if_dirty)
         s->resident = 1u;
         s->cpu_dirty = 1u;
         s->gpu_dirty = 0u;
+        notify_vram_resident(slot_idx);
     }
 
     s->last_use_seq = ++g_2d.lru_clock;
@@ -1416,6 +1606,9 @@ static uint32_t register_surfaces_from_batch(const uint8_t *page, const G7_2D_BA
                 }
             }
             if (!same_geom && s->resident) {
+                if (slot_is_protected(s))
+                    return g72_fail(G7_2D_ERR_BUSY, 0);
+                notify_vram_evicted((uint32_t)slot);
                 pool_mark_pages(s->pool_page_start, s->pool_page_count, 0u);
                 s->resident = 0u;
                 s->pool_page_start = 0u;
@@ -1934,6 +2127,9 @@ uint32_t g7_2d_submit_batch(const void *desc_page, uint32_t desc_bytes)
                               0u, 0, 0u);
     }
 
+    g_2d.last_vram_dst_count = 0u;
+    g_2d.last_vram_dst_fence = 0u;
+
     /* 1. Atomic pre-validation of entire batch before any side effect. */
     err = validate_batch_atomic(page, desc_bytes, &hdr);
     if (err != G7_2D_OK)
@@ -2184,6 +2380,19 @@ uint32_t g7_2d_submit_batch(const void *desc_page, uint32_t desc_bytes)
 
                 agxw_boot_barrier(boot);
                 g_2d.batches++;
+                g_2d.retired_fence_seq++;
+                g_2d.last_vram_dst_count = 0u;
+                g_2d.last_vram_dst_fence = g_2d.retired_fence_seq;
+                for (i = 0u; i < G7_2D_MAX_SURFACES; ++i) {
+                    if (((touched_dst_mask >> i) & UINT64_C(1)) != 0u &&
+                        g_2d.surfaces[i].in_use &&
+                        g_2d.surfaces[i].resident &&
+                        g_2d.surfaces[i].seg == G7_2D_SEG_VRAM &&
+                        g_2d.last_vram_dst_count < 4u) {
+                        g_2d.last_vram_dst_ids[g_2d.last_vram_dst_count++] =
+                            g_2d.surfaces[i].surf_id;
+                    }
+                }
                 g_2d.blt_ops += builder.blt_count;
                 g_2d.quad_ops += builder.quad_count;
                 g_2d.blur_ops += builder.blur_count;
@@ -2293,6 +2502,9 @@ uint32_t g7_2d_sync(uint32_t sync_op, uint32_t sync_arg,
     case G7_2D_SYNC_UNREGISTER: {
         int slot = find_surface_slot(sync_arg);
         if (slot >= 0) {
+            if (slot_is_protected(&g_2d.surfaces[slot]))
+                return g72_fail(G7_2D_ERR_BUSY, 0);
+            notify_vram_evicted((uint32_t)slot);
             if (g_2d.surfaces[slot].resident) {
                 pool_mark_pages(g_2d.surfaces[slot].pool_page_start,
                                 g_2d.surfaces[slot].pool_page_count, 0u);
@@ -2334,8 +2546,97 @@ void g7_2d_close(void)
 {
     if (!g_2d.initialized && g_2d.closed)
         return;
+    memset(&g_2d.zc_hooks, 0, sizeof(g_2d.zc_hooks));
     g_2d.initialized = 0u;
     g_2d.closed = 1u;
+}
+
+void g7_2d_set_zc_hooks(const struct g7_2d_zc_hooks *hooks)
+{
+    if (hooks == NULL) {
+        memset(&g_2d.zc_hooks, 0, sizeof(g_2d.zc_hooks));
+        return;
+    }
+    g_2d.zc_hooks = *hooks;
+}
+
+int g7_2d_is_healthy(void)
+{
+    if (!g_2d.initialized || g_2d.closed || g_2d.faulted)
+        return 0;
+    if (g_2d.vm.shared != NULL &&
+        (g_2d.vm.shared->faulted || g_2d.vm.shared->closed))
+        return 0;
+    if (!boot_live(g_2d.vm.boot) || g_2d.vm.job == NULL ||
+        !g_2d.vm.job->published || g_2d.vm.job->faulted)
+        return 0;
+    return 1;
+}
+
+int g7_2d_pin_slot(uint32_t surf_id, uint32_t pin)
+{
+    int slot;
+    struct g72_surface_slot *s;
+
+    if (!g7_2d_is_healthy() || surf_id == 0u)
+        return -1;
+    slot = find_surface_slot(surf_id);
+    if (slot < 0)
+        return -1;
+    s = &g_2d.surfaces[slot];
+    if (!s->resident)
+        return -1;
+    if (pin != 0u) {
+        if (s->zc_pin_count == UINT32_MAX)
+            return -1;
+        s->zc_pin_count++;
+        return 0;
+    }
+    if (s->zc_pin_count == 0u)
+        return -1;
+    s->zc_pin_count--;
+    return 0;
+}
+
+int g7_2d_wait_fence(uint64_t required_fence_seq, uint64_t *observed_out)
+{
+    struct agxw_g17_job *job;
+
+    if (observed_out != NULL)
+        *observed_out = 0u;
+    if (!g7_2d_is_healthy())
+        return -1;
+    job = g_2d.vm.job;
+    if (job->inflight_generation != 0u || job->inflight_count != 0u ||
+        !agxw_g15_job_retirement_proven(job))
+        return -1;
+    agxw_boot_barrier(g_2d.vm.boot);
+    if (observed_out != NULL)
+        *observed_out = g_2d.retired_fence_seq;
+    return (g_2d.retired_fence_seq >= required_fence_seq) ? 0 : -1;
+}
+
+uint64_t g7_2d_last_fence_seq(void)
+{
+    return g_2d.retired_fence_seq;
+}
+
+uint32_t g7_2d_get_last_vram_dsts(uint32_t *surf_ids_out,
+                                  uint32_t max_out,
+                                  uint64_t *fence_seq_out)
+{
+    uint32_t n = g_2d.last_vram_dst_count;
+    uint32_t i;
+
+    if (fence_seq_out != NULL)
+        *fence_seq_out = g_2d.last_vram_dst_fence;
+    if (surf_ids_out == NULL || max_out == 0u)
+        return 0u;
+    if (n > max_out)
+        n = max_out;
+    for (i = 0u; i < n; ++i)
+        surf_ids_out[i] = g_2d.last_vram_dst_ids[i];
+    return n;
 }
 
 void g7_2d_submit_get_status(struct g7_2d_submit_status *out)

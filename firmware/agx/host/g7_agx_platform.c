@@ -17,6 +17,7 @@
  *                  shared single-context G15C job with isolated 42/42 UAT VMs)
  */
 #include "g7_agx_platform.h"
+#include "g7_agx_socs.h"
 #include <string.h>
 
 #ifndef G7_AGX_MODE
@@ -32,6 +33,9 @@
 #include "g7_present_submit.h"
 #ifdef G7_ACCEL2D
 #include "g7_2d_submit.h"
+#endif
+#ifdef G7_ZEROCOPY_SCANOUT
+#include "g7_zerocopy_present.h"
 #endif
 #endif
 
@@ -89,6 +93,7 @@ static struct agxw_g17_job_ops jops;
 static struct g7_agx_shared_job g_shared_job;
 #endif
 static struct g7_agx_j516c_resources res;
+static const struct g7_agx_soc_desc *g_soc;
 static struct {
     uint64_t base, used, cached_used, tables[1024], graph_pa[2048];
     unsigned ntables, npa;
@@ -130,6 +135,11 @@ static void delay(void *ctx, uint32_t us)
 
 static void clean(void *ctx, const void *p, size_t n)
 {
+    /* Coherent UAT SoCs (e.g., G17G/G18G) only need a memory barrier. */
+    if (g_soc != NULL && !g_soc->needs_uat_clean) {
+        barrier(ctx);
+        return;
+    }
     /* g7_agx_reserve verifies the entire DMA interval as Normal NC after
      * writing back and invalidating its prior mapping. External buffers and
      * the cached tail still receive full dc cvac maintenance. */
@@ -342,7 +352,7 @@ static int job_alloc(void *ctx, uint32_t purpose, uint64_t n, struct agxw_g17_jo
 
 static int physical_read(void *ctx, uint64_t pa, void *out, uint32_t n)
 {
-    if (!out || !n || n > 48u || pa < pool.base ||
+    if (!out || !n || n > 64u || pa < pool.base ||
         (pa & (PAGE_BYTES - 1u)) + n > PAGE_BYTES)
         return -1;
     int allowed = n <= pool.used && pa - pool.base <= pool.used - n;
@@ -410,6 +420,81 @@ void g7_agx_2d_get_telemetry(uint32_t *batches, uint32_t *ops,
     if (gpu_us) *gpu_us = st.total_elapsed_us;
     if (verified_pages) *verified_pages = st.verified_pages;
 }
+
+void g7_agx_2d_set_zc_hooks(void *ctx,
+                            int (*can_evict_slot)(void *ctx, uint32_t surf_id),
+                            void (*on_vram_resident)(void *ctx,
+                                                     uint32_t surf_id,
+                                                     uint32_t slot_index,
+                                                     uint32_t vram_byte_offset,
+                                                     uint32_t width,
+                                                     uint32_t height,
+                                                     uint32_t pitch_bytes,
+                                                     uint32_t format,
+                                                     uint64_t gpu_va,
+                                                     uint64_t pool_pa,
+                                                     void *pool_cpu_ptr,
+                                                     uint32_t pool_page_start,
+                                                     uint32_t pool_page_count),
+                            void (*on_vram_evicted)(void *ctx, uint32_t surf_id))
+{
+    struct g7_2d_zc_hooks hooks;
+    hooks.context = ctx;
+    hooks.can_evict_slot = can_evict_slot;
+    hooks.on_vram_resident = on_vram_resident;
+    hooks.on_vram_evicted = on_vram_evicted;
+    g7_2d_set_zc_hooks(&hooks);
+}
+
+int g7_agx_2d_pin_slot(uint32_t surf_id, uint32_t pin)
+{
+    if (!pool.active || pool.fault || !gpu.running)
+        return -1;
+    return g7_2d_pin_slot(surf_id, pin);
+}
+
+int g7_agx_2d_wait_fence(uint64_t required_fence_seq, uint64_t *observed_out)
+{
+    if (!pool.active || pool.fault || !gpu.running) {
+        if (observed_out != NULL)
+            *observed_out = 0u;
+        return -1;
+    }
+    return g7_2d_wait_fence(required_fence_seq, observed_out);
+}
+
+int g7_agx_2d_is_healthy(void)
+{
+    if (!pool.active || pool.fault || !gpu.running)
+        return 0;
+    return g7_2d_is_healthy();
+}
+
+uint32_t g7_agx_2d_get_last_vram_dsts(uint32_t *surf_ids_out,
+                                      uint32_t max_out,
+                                      uint64_t *fence_seq_out)
+{
+    if (!pool.active || pool.fault || !gpu.running) {
+        if (fence_seq_out != NULL)
+            *fence_seq_out = 0u;
+        return 0u;
+    }
+    return g7_2d_get_last_vram_dsts(surf_ids_out, max_out, fence_seq_out);
+}
+#endif
+#if defined(G7_ZEROCOPY_SCANOUT) && (G7_AGX_MODE == 4 || G7_AGX_MODE == 6)
+int g7_agx_present_submit_zc(const struct g7_zc_present_uniform *u,
+                             const uint32_t *cpu_source,
+                             uint32_t **result_out)
+{
+    if (result_out != NULL)
+        *result_out = NULL;
+    if (u == NULL || !pool.active || pool.fault || !gpu.running)
+        return G7P_SUBMIT_ERR_STATE;
+    return g7_present_submit_zc(&u->base, u->src_gpu_va, u->dst_gpu_va,
+                                u->flags, u->source_epoch,
+                                cpu_source, result_out);
+}
 #endif
 #endif
 
@@ -458,8 +543,15 @@ static int known_image(const uint8_t *text, uint64_t minor)
 
 int g7_agx_start(const uint64_t *r)
 {
-    if (pool.started || !r || r[0] != 0x6031u || r[1] != 0x46u) return -1;
+    if (pool.started || !r) return -1;
+    const struct g7_agx_soc_desc *soc = g7_agx_soc_lookup((uint32_t)r[0], (uint32_t)r[1]);
+    if (!soc || soc->qualification != G7_AGX_QUAL_QUALIFIED ||
+        soc->backend_kind != G7_AGX_BACKEND_G15) {
+        g7_agx_log("soc-refused", r[0], r[1], soc ? soc->qualification : 0u);
+        return -1;
+    }
     pool.started = 1;
+    g_soc = soc;
     res.chip_id = (uint32_t)r[0];
     res.board_id = (uint32_t)r[1];
     res.sgx_mmio = (struct g7_agx_phys_range){r[2], r[3]};
@@ -472,7 +564,7 @@ int g7_agx_start(const uint64_t *r)
         uint64_t pa = r[6u + i * 2u];
         *regions[i] = (struct agxw_g17_memory_region){pa, r[7u + i * 2u], i < 5u ? PTR(pa) : NULL};
     }
-    int rc = g7_agx_j516c_validate_resources(&res, g7_agx_overlap, NULL);
+    int rc = g7_agx_soc_validate_resources(soc, &res, g7_agx_overlap, NULL);
     if (rc) {
         g7_agx_log("resources", (uint32_t)rc, r[3], r[5]);
         return -1;
@@ -486,8 +578,10 @@ int g7_agx_start(const uint64_t *r)
     for (unsigned i = 0; i < 4u; i++)
         if (g7_agx_map(regions[i]->physical, regions[i]->size, 2u)) return -1;
     pool.base = g7_agx_reserve(RETAIN_BYTES + CACHED_BYTES, CACHED_BYTES);
-    if (!pool.base) {
-        g7_agx_log("reserve-failed", RETAIN_BYTES, 0, 0);
+    if (!pool.base || pool.base < soc->dram_base ||
+        (RETAIN_BYTES + CACHED_BYTES) > soc->phys_limit ||
+        pool.base > soc->phys_limit - (RETAIN_BYTES + CACHED_BYTES)) {
+        g7_agx_log("reserve-failed", RETAIN_BYTES, pool.base, soc->dram_base);
         return -1;
     }
     for (unsigned i = 0; i < 7u; i++) {

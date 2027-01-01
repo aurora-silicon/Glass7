@@ -12,7 +12,10 @@ from .. import compose as agx
 HERE = Path(__file__).resolve().parent
 # Rebuilt twice with the public Mesa revision recorded by the compiler.
 # A receipt beside the header cannot on its own authenticate executable data.
-BUNDLE_SHA256 = "df8f91d0ef26444fa0f332198c21bed1f707fcabd046f1964244c7ec0cce803d"
+BUNDLE_SHA256 = "76ceee70fd2b9e3eaf1294232c9f80ae57ad6d0955746954aacc56b347bb4b94"
+# Legacy 40-byte present shader bundle (accepted for existing builds without ZC).
+LEGACY_BUNDLE_SHA256 = "df8f91d0ef26444fa0f332198c21bed1f707fcabd046f1964244c7ec0cce803d"
+LEGACY_CS_SOURCE_SHA256 = "ccb3bb1236b64e1f769106f8a1b24f5df199230bfcd7d75839cd3b5c117c3b57"
 RENDER_BUNDLE_SHA256 = "a3aba01911e4ff51965ab5bc719f9027c39ec58eeef646bd359452615bd9b373"
 
 # Exact offline translation of the G7D3D SM2 pair. Never load guest-provided code.
@@ -79,18 +82,31 @@ STOP_ANCHOR = (
 def verify_bundle(folder):
     bundle = folder / "g7_present_bundle.h"
     receipt_path = folder / "present_shader.json"
-    if bundle.is_symlink() or not bundle.is_file() or agx.sha256_file(bundle) != BUNDLE_SHA256:
+    if bundle.is_symlink() or not bundle.is_file():
+        agx.fail("unexpected desktop shader bundle")
+    bundle_sha = agx.sha256_file(bundle)
+    if bundle_sha == BUNDLE_SHA256:
+        expected_cs_sha = agx.sha256_file(HERE / "g7_present.comp")
+    elif bundle_sha == LEGACY_BUNDLE_SHA256:
+        expected_cs_sha = LEGACY_CS_SOURCE_SHA256
+    else:
         agx.fail("unexpected desktop shader bundle")
     if receipt_path.is_symlink() or not receipt_path.is_file():
         agx.fail("missing desktop shader receipt")
     receipt = json.loads(receipt_path.read_bytes())
     if (receipt.get("schema") != "glass7.agx.present-compute-shader.v1" or
             receipt.get("chip") != "G15C" or receipt.get("isa_encoding") != "AGX3B" or
-            receipt.get("outputs", {}).get(bundle.name) != BUNDLE_SHA256 or
-            receipt.get("cs_source_sha256") != agx.sha256_file(HERE / "g7_present.comp") or
+            receipt.get("outputs", {}).get(bundle.name) != bundle_sha or
+            receipt.get("cs_source_sha256") != expected_cs_sha or
             receipt.get("compiler_source_sha256") != agx.sha256_file(HERE / "g7_present_compiler.c")):
         agx.fail("desktop shader receipt differs from the G15C build inputs")
     return receipt
+
+
+def bundle_supports_zerocopy(folder):
+    bundle = folder / "g7_present_bundle.h"
+    return (not bundle.is_symlink() and bundle.is_file() and
+            agx.sha256_file(bundle) == BUNDLE_SHA256)
 
 
 def detect_profile(overlay, text):
@@ -179,6 +195,10 @@ typedef struct {
   CSM_U32          PendingSyncOp; // Snapshot of sync opcode
   CSM_U32          PendingSyncArg;// Snapshot of sync arg
   CSM_U64          PendingDescGpa;// Snapshot of desc GPA
+#ifdef G7_ZEROCOPY_SCANOUT
+  volatile CSM_U32 ZcVbeEpoch;    // Bumped on VBE mode / DISPI pan writes
+  volatile CSM_U32 ZcBar0Epoch;   // Bumped on guest CPU LFB MMIO writes
+#endif
 } G7_ACCEL2D_STATE;
 #endif
 """
@@ -205,7 +225,7 @@ ACCEL2D_MMIO_DISPATCH = """#ifdef G7_ACCEL2D
 """
 
 
-def patch_accel2d_csm(directory: Path) -> None:
+def patch_accel2d_csm(directory: Path, *, zerocopy: bool = False) -> None:
     """Wire BAR2 +0x610..+0x63C accel2d register hooks cleanly into AuroraCsm."""
     mach_path = directory / "AuroraCsmMachine.h"
     dev_path = directory / "AuroraCsmDevices.c"
@@ -280,6 +300,37 @@ def patch_accel2d_csm(directory: Path) -> None:
         bar2_anchor + ACCEL2D_MMIO_DISPATCH,
         "accel2d_mmio_dispatch",
     )
+    if zerocopy:
+        bga_anchor = "        V->BgaRegs[V->BgaIndex] = (CSM_U16)(Val & 0xFFFFu);\n"
+        dev = agx.replace_exact(
+            dev,
+            bga_anchor,
+            bga_anchor +
+            "#ifdef G7_ZEROCOPY_SCANOUT\n"
+            "        if (V->BgaIndex >= 1u && V->BgaIndex <= 9u) {\n"
+            "          __atomic_add_fetch (&V->G7Accel2d.ZcVbeEpoch, 1u, __ATOMIC_RELEASE);\n"
+            "        }\n"
+            "#endif\n",
+            "zerocopy_vbe_epoch",
+        )
+        mmu_path = directory / "AuroraCsmMmu.c"
+        if mmu_path.is_symlink() or not mmu_path.is_file():
+            agx.fail("missing AuroraCsmMmu.c for zero-copy scanout")
+        mmu = mmu_path.read_text(encoding="utf-8")
+        lfb_anchor = (
+            "        CsmCopyMem(M->Vram + (Addr - CSM_GPA_LFB_BASE), Src, Chunk);\n"
+            "        M->Vga.Dirty = CSM_TRUE;\n"
+        )
+        mmu = agx.replace_exact(
+            mmu,
+            lfb_anchor,
+            lfb_anchor +
+            "#ifdef G7_ZEROCOPY_SCANOUT\n"
+            "        __atomic_add_fetch(&M->Vga.G7Accel2d.ZcBar0Epoch, 1u, __ATOMIC_RELEASE);\n"
+            "#endif\n",
+            "zerocopy_bar0_epoch",
+        )
+        mmu_path.write_text(mmu, encoding="utf-8")
     dev_path.write_text(dev, encoding="utf-8")
 
     for src in (
@@ -288,6 +339,12 @@ def patch_accel2d_csm(directory: Path) -> None:
         HERE.parents[2] / "drivers/graphics/wddm/accel2d_abi.h",
     ):
         shutil.copyfile(src, directory / src.name)
+    if zerocopy:
+        for src in (
+            HERE / "g7_zerocopy_present.h",
+            HERE / "G7ZeroCopyScanout.inc",
+        ):
+            shutil.copyfile(src, directory / src.name)
 
 
 def patch_host(overlay, triangle=False, combined=False, accel2d=False):
@@ -300,6 +357,8 @@ def patch_host(overlay, triangle=False, combined=False, accel2d=False):
         agx.fail("missing AuroraCsmUefiHost.c in overlay")
     orig = host.read_text(encoding="utf-8")
     profile = detect_profile(overlay, orig)
+    if profile == "live-status" and (triangle or combined):
+        agx.fail("installed --live-status profile forbids --agx-triangle")
     has_present = (not triangle) or combined
     text = orig
     replace = agx.replace_exact
@@ -375,8 +434,12 @@ def patch_host(overlay, triangle=False, combined=False, accel2d=False):
     if (text.count("G7AgxSelfTest (H);") != 1 or
             text.count("G7PresentFrame (Host, Pixels, W, H, Pitch)") != int(has_present) or
             text.count("G7PresentService ();") != 1 or
-            text.count("G7PresentAbort ();") != 1):
+            text.count("G7PresentAbort ();") != 1 or
+            text.count("G7Accel2dService (H->Machine);") != int(accel2d)):
         agx.fail("safety check failed: unexpected desktop hook count")
+    if profile == "live-status" and (
+            "G7_NATIVE_TRIANGLES" in text or "G7_COMBINED_PRESENT_TRIANGLE" in text):
+        agx.fail("safety check failed: triangle hooks leaked into --live-status")
     if combined and ("#define G7_NATIVE_TRIANGLES 1" not in text or
                      "#define G7_COMBINED_PRESENT_TRIANGLE 1" not in text):
         agx.fail("safety check failed: missing combined feature defines")
@@ -412,12 +475,15 @@ def patch_host(overlay, triangle=False, combined=False, accel2d=False):
 
 
 def compose_desktop(source, output, glass, shaders, render_shaders=None, *, triangle=False,
-                    accel2d=False):
+                    accel2d=False, render3d=False, target="j516c"):
+    agx.validate_target_board(target)
     if render_shaders is not None and not triangle:
         agx.fail("render shader directory requires triangle=True")
     combined = bool(triangle and render_shaders is not None)
     if accel2d and triangle and not combined:
         agx.fail("accel2d requires --agx-present (VM_present)")
+    if render3d and triangle and not combined:
+        agx.fail("render3d requires --agx-present (VM_present)")
     overlay = output / "overlay"
     agx.verify_mu_export(source)
     agx.ensure_no_symlinks(overlay, "overlay")
@@ -455,10 +521,22 @@ def compose_desktop(source, output, glass, shaders, render_shaders=None, *, tria
         receipt = verify_bundle(shaders)
         includes.extend([HERE / "g7_present.h", HERE / "G7PresentFrame.inc"])
     if accel2d:
-        patch_accel2d_csm(overlay)
+        zerocopy = bool(((not triangle) or combined) and bundle_supports_zerocopy(shaders))
+        patch_accel2d_csm(overlay, zerocopy=zerocopy)
+        for req_name in ("G7Accel2d.inc", "G7Accel2dService.inc", "accel2d_abi.h"):
+            req_path = overlay / req_name
+            if req_path.is_symlink() or not req_path.is_file():
+                agx.fail(f"missing accel2d overlay artifact: {req_name}")
+        if zerocopy:
+            for req_name in ("g7_zerocopy_present.h", "G7ZeroCopyScanout.inc"):
+                req_path = overlay / req_name
+                if req_path.is_symlink() or not req_path.is_file():
+                    agx.fail(f"missing zero-copy overlay artifact: {req_name}")
+    else:
+        zerocopy = False
     profile = patch_host(overlay, triangle, combined=combined, accel2d=accel2d)
     agx.patch_inf(source / agx.CSM_REL / "AuroraCsm.inf", overlay / "AuroraCsm.inf",
-                  accel2d=accel2d)
+                  accel2d=accel2d, zerocopy=zerocopy)
     if profile == "trial-console" and ((not triangle) or combined):
         includes.append(HERE / "G7PresentBench.inc")
     for path in includes:
@@ -474,9 +552,12 @@ def compose_desktop(source, output, glass, shaders, render_shaders=None, *, tria
             render_shader_dir=render_shaders if combined else None,
             sm2_pin=SM2_BUNDLE_SHA256 if sm2 else None,
             accel2d=accel2d,
+            zerocopy=zerocopy,
+            render3d=render3d,
+            target=target,
             work_dir=Path(tmp), overlay_dir=overlay, tools=agx.resolve_tools())
     audit = dict(
-        target="j516c",
+        target=target,
         profile=profile,
         firmware=agx.MU_PIN,
         shader=receipt,
@@ -485,6 +566,8 @@ def compose_desktop(source, output, glass, shaders, render_shaders=None, *, tria
         core_inputs=inputs,
         guest_writes="persistent" if profile == "live-status" else "RAM",
         guest_gpu_caps=0,
+        agx_reserve_mib=1712 if accel2d else 1632,
+        agx_reserve_limit_mib=2048,
         hardware_tested=False,
     )
     if combined:
@@ -498,4 +581,9 @@ def compose_desktop(source, output, glass, shaders, render_shaders=None, *, tria
         audit["native_triangles"] = True
     if accel2d:
         audit["accel2d"] = True
+        audit["wddm_irq"] = True
+        audit["installed_accel2d"] = (profile == "live-status")
+        audit["zerocopy_scanout"] = zerocopy
+    if render3d:
+        audit["render3d"] = True
     (output / "desktop.json").write_text(json.dumps(audit, indent=2) + "\n")

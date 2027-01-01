@@ -1,0 +1,460 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://aurora-silicon.invalid/glass7/targets/schema.json",
+  "title": "Glass7 Multi-Target Board Profile (glass7.target.v2)",
+  "description": "Hardware-derived multi-target board profile generated from Apple Silicon ADT dumps and optional Linux DTS enrichment. Replaces hardcoded single-board assumptions while keeping targets/j516c.json intact for backward compatibility.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "slug",
+    "soc",
+    "model",
+    "chip_id",
+    "board_id",
+    "compatible",
+    "marketing_name",
+    "qualification",
+    "adt_source",
+    "identity",
+    "mu",
+    "cpu",
+    "mmio",
+    "mmio_guard_quirks",
+    "gpu",
+    "display",
+    "thermal",
+    "input",
+    "audio",
+    "wireless",
+    "xfer",
+    "storage",
+    "reserved_memory",
+    "boot"
+  ],
+  "$defs": {
+    "hex_u64": {
+      "type": "string",
+      "pattern": "^0x[0-9a-f]+$"
+    },
+    "mmio_window": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["base", "size"],
+      "properties": {
+        "base": { "$ref": "#/$defs/hex_u64" },
+        "size": { "$ref": "#/$defs/hex_u64" },
+        "node": { "type": "string", "minLength": 1 }
+      }
+    },
+    "nullable_mmio_window": {
+      "oneOf": [
+        { "type": "null" },
+        { "$ref": "#/$defs/mmio_window" }
+      ]
+    }
+  },
+  "properties": {
+    "schema": {
+      "const": "glass7.target.v2"
+    },
+    "slug": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9]{2,15}$"
+    },
+    "soc": {
+      "type": "string",
+      "pattern": "^t[0-9]{4}$"
+    },
+    "model": {
+      "type": "string",
+      "minLength": 1
+    },
+    "chip_id": { "$ref": "#/$defs/hex_u64" },
+    "board_id": {
+      "oneOf": [
+        { "type": "null" },
+        { "$ref": "#/$defs/hex_u64" }
+      ]
+    },
+    "compatible": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "type": "string", "minLength": 1 }
+    },
+    "marketing_name": {
+      "type": "string",
+      "minLength": 1
+    },
+    "qualification": {
+      "type": "string",
+      "enum": ["qualified", "unverified"]
+    },
+    "adt_source": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "version", "relative_path", "device_tree_tag", "live_available"],
+      "properties": {
+        "kind": { "type": "string", "enum": ["live", "extracted"] },
+        "version": { "type": "string", "minLength": 1 },
+        "relative_path": {
+          "type": "string",
+          "pattern": "^(live|extracted)/[^/]+/t[0-9]{4}-[a-z0-9]+\\.txt$"
+        },
+        "device_tree_tag": { "type": ["string", "null"] },
+        "live_available": { "type": "boolean" }
+      }
+    },
+    "identity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "chip_id",
+        "board_id",
+        "board_id_verified",
+        "pa_bits",
+        "dram_base",
+        "phys_limit"
+      ],
+      "properties": {
+        "chip_id": { "$ref": "#/$defs/hex_u64" },
+        "board_id": {
+          "oneOf": [
+            { "type": "null" },
+            { "$ref": "#/$defs/hex_u64" }
+          ]
+        },
+        "board_id_verified": { "type": "boolean" },
+        "pa_bits": { "type": "integer", "enum": [36, 42] },
+        "dram_base": { "$ref": "#/$defs/hex_u64" },
+        "phys_limit": { "$ref": "#/$defs/hex_u64" }
+      }
+    },
+    "mu": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["device", "firmware_fd"],
+      "properties": {
+        "device": { "type": "string", "minLength": 1 },
+        "firmware_fd": { "type": "string", "minLength": 1 }
+      }
+    },
+    "cpu": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["count", "extracted_max_count", "p_cores", "e_cores", "clusters", "expected_vcpus"],
+      "properties": {
+        "count": { "type": "integer", "minimum": 1, "maximum": 64 },
+        "extracted_max_count": { "type": "integer", "minimum": 1, "maximum": 64 },
+        "p_cores": { "type": "integer", "minimum": 1, "maximum": 64 },
+        "e_cores": { "type": "integer", "minimum": 0, "maximum": 64 },
+        "clusters": {
+          "type": "object",
+          "additionalProperties": { "type": "integer", "minimum": 1 }
+        },
+        "expected_vcpus": { "type": "integer", "minimum": 1, "maximum": 64 }
+      }
+    },
+    "mmio": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "arm_io_range0",
+        "disp0_base",
+        "mmio_guard_0x400000000",
+        "sgx",
+        "asc",
+        "asc1",
+        "disp0",
+        "dcp",
+        "ans",
+        "smc",
+        "extra_display_windows"
+      ],
+      "properties": {
+        "arm_io_range0": { "$ref": "#/$defs/mmio_window" },
+        "disp0_base": { "$ref": "#/$defs/hex_u64" },
+        "mmio_guard_0x400000000": { "type": "boolean" },
+        "sgx": { "$ref": "#/$defs/mmio_window" },
+        "asc": { "$ref": "#/$defs/mmio_window" },
+        "asc1": { "$ref": "#/$defs/nullable_mmio_window" },
+        "disp0": { "$ref": "#/$defs/mmio_window" },
+        "dcp": { "$ref": "#/$defs/mmio_window" },
+        "ans": { "$ref": "#/$defs/mmio_window" },
+        "smc": { "$ref": "#/$defs/mmio_window" },
+        "extra_display_windows": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/mmio_window" }
+        }
+      }
+    },
+    "mmio_guard_quirks": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "base", "size", "reason"],
+        "properties": {
+          "name": { "type": "string", "minLength": 1 },
+          "base": { "$ref": "#/$defs/hex_u64" },
+          "size": { "$ref": "#/$defs/hex_u64" },
+          "reason": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
+    "gpu": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "agxw_profile_id",
+        "backend_kind",
+        "generation",
+        "variant",
+        "shader_chip",
+        "shader_isa",
+        "dual_asc",
+        "ascwrap_version",
+        "gfx_nub_path",
+        "gfx1_nub_path",
+        "needs_uat_clean",
+        "uat_ias_bits",
+        "uat_oas_bits"
+      ],
+      "properties": {
+        "agxw_profile_id": { "type": "string", "minLength": 1 },
+        "backend_kind": {
+          "type": "string",
+          "enum": ["G14", "G15", "G16X", "AGX3_DUAL", "G18"]
+        },
+        "generation": { "type": "integer", "minimum": 13, "maximum": 18 },
+        "variant": { "type": "string", "enum": ["G", "S", "C", "D", "P"] },
+        "shader_chip": { "type": "string", "minLength": 1 },
+        "shader_isa": { "type": "string", "enum": ["AGX2", "AGX3B"] },
+        "dual_asc": { "type": "boolean" },
+        "ascwrap_version": { "type": "integer", "enum": [4, 6, 8] },
+        "gfx_nub_path": {
+          "type": "string",
+          "pattern": "^/arm-io/gfx-asc/iop-gfx-nub0?$"
+        },
+        "gfx1_nub_path": {
+          "oneOf": [
+            { "type": "null" },
+            { "type": "string", "pattern": "^/arm-io/gfx1-asc/iop-gfx1-nub0?$" }
+          ]
+        },
+        "needs_uat_clean": { "type": "boolean" },
+        "uat_ias_bits": { "type": "integer", "enum": [39, 42] },
+        "uat_oas_bits": { "type": "integer", "enum": [40, 42] }
+      }
+    },
+    "display": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "native_width",
+        "native_height",
+        "usable_height_below_notch",
+        "scale",
+        "max_fb_w",
+        "max_fb_h",
+        "width_mm",
+        "height_mm"
+      ],
+      "properties": {
+        "native_width": { "type": "integer", "minimum": 640, "maximum": 8192 },
+        "native_height": { "type": "integer", "minimum": 480, "maximum": 4608 },
+        "usable_height_below_notch": { "type": "integer", "minimum": 480, "maximum": 4608 },
+        "scale": { "type": "integer", "minimum": 1, "maximum": 4 },
+        "max_fb_w": { "type": "integer", "minimum": 640, "maximum": 8192 },
+        "max_fb_h": { "type": "integer", "minimum": 480, "maximum": 4608 },
+        "width_mm": { "type": ["integer", "null"] },
+        "height_mm": { "type": ["integer", "null"] }
+      }
+    },
+    "thermal": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["fan_count", "smc_compatible", "smc_fan_mode_keys"],
+      "properties": {
+        "fan_count": { "type": "integer", "minimum": 0, "maximum": 4 },
+        "smc_compatible": { "type": "string", "minLength": 1 },
+        "smc_fan_mode_keys": {
+          "type": "array",
+          "items": { "type": "string", "pattern": "^F[0-3][Mm]d$" }
+        }
+      }
+    },
+    "input": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "mtp_transport",
+        "trackpad_transport",
+        "has_dockchannel_mtp",
+        "has_iop_mtp",
+        "spi_hid_bus"
+      ],
+      "properties": {
+        "mtp_transport": {
+          "type": "string",
+          "enum": ["spi-hid", "dockchannel-mtp", "iop-mtp"]
+        },
+        "trackpad_transport": {
+          "type": "string",
+          "enum": ["spi-hid", "dockchannel-mtp", "iop-mtp"]
+        },
+        "has_dockchannel_mtp": { "type": "boolean" },
+        "has_iop_mtp": { "type": "boolean" },
+        "spi_hid_bus": { "type": ["string", "null"] }
+      }
+    },
+    "audio": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "controller_kind",
+        "controller_node",
+        "speaker_amp_nodes",
+        "codec_nodes",
+        "amp_hw_unmute",
+        "safety_profile"
+      ],
+      "properties": {
+        "controller_kind": {
+          "type": "string",
+          "enum": ["mca", "iop-audio-controller"]
+        },
+        "controller_node": { "type": "string", "minLength": 1 },
+        "speaker_amp_nodes": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "codec_nodes": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "amp_hw_unmute": { "type": "boolean" },
+        "safety_profile": {
+          "oneOf": [
+            { "type": "null" },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "name",
+                "thermal_lease_required",
+                "max_gain_dbv",
+                "dvc_floor_db",
+                "dc_blocker"
+              ],
+              "properties": {
+                "name": { "type": "string", "minLength": 1 },
+                "thermal_lease_required": { "type": "boolean" },
+                "max_gain_dbv": { "type": "number" },
+                "dvc_floor_db": { "type": "number" },
+                "dc_blocker": { "type": "boolean" }
+              }
+            }
+          ]
+        }
+      }
+    },
+    "wireless": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "chip", "pcie_bus", "nodes", "dts_board_type"],
+      "properties": {
+        "kind": { "type": "string", "enum": ["broadcom", "centauri"] },
+        "chip": { "type": "string", "minLength": 1 },
+        "pcie_bus": { "type": "string", "minLength": 1 },
+        "nodes": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "dts_board_type": { "type": ["string", "null"] }
+      }
+    },
+    "xfer": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["doorbell", "window_bytes"],
+      "properties": {
+        "doorbell": { "$ref": "#/$defs/hex_u64" },
+        "window_bytes": { "type": "integer", "minimum": 65536 }
+      }
+    },
+    "storage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["volatile_ans_defines"],
+      "properties": {
+        "volatile_ans_defines": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "BLD_*_NTASI_ENABLE_ANS",
+            "BLD_*_NTASI_ANS_PUBLISH_ACPI",
+            "BLD_*_NTASI_ANS_DXE_BRINGUP",
+            "BLD_*_NTASI_ANS_PUBLISH_BLOCK_IO",
+            "BLD_*_NTASI_ANS_PRESERVE_FOR_OS"
+          ],
+          "properties": {
+            "BLD_*_NTASI_ENABLE_ANS": { "type": "string", "enum": ["FALSE", "TRUE"] },
+            "BLD_*_NTASI_ANS_PUBLISH_ACPI": { "type": "string", "enum": ["FALSE", "TRUE"] },
+            "BLD_*_NTASI_ANS_DXE_BRINGUP": { "type": "string", "enum": ["FALSE", "TRUE"] },
+            "BLD_*_NTASI_ANS_PUBLISH_BLOCK_IO": { "type": "string", "enum": ["FALSE", "TRUE"] },
+            "BLD_*_NTASI_ANS_PRESERVE_FOR_OS": { "type": "string", "enum": ["FALSE", "TRUE"] }
+          }
+        }
+      }
+    },
+    "reserved_memory": {
+      "type": "array",
+      "minItems": 2,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "size"],
+        "properties": {
+          "name": { "type": "string", "minLength": 1 },
+          "base": { "$ref": "#/$defs/hex_u64" },
+          "from_ram_top": { "$ref": "#/$defs/hex_u64" },
+          "size": { "$ref": "#/$defs/hex_u64" }
+        }
+      }
+    },
+    "boot": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "framebuffer",
+        "guest_compatibility",
+        "usb",
+        "n1",
+        "pcie",
+        "serial",
+        "mtp",
+        "cpufreq",
+        "unified_display",
+        "tso",
+        "gic_cpuif",
+        "nested_el2"
+      ],
+      "properties": {
+        "framebuffer": { "type": "string" },
+        "guest_compatibility": { "type": "string" },
+        "usb": { "type": "string" },
+        "n1": { "type": "string", "enum": ["disabled", "centauri-handoff"] },
+        "pcie": { "type": "string" },
+        "serial": { "type": "string" },
+        "mtp": { "type": "string", "enum": ["spi-hid", "rtkit-handoff", "iop-handoff"] },
+        "cpufreq": { "type": "string" },
+        "unified_display": { "type": "string" },
+        "tso": { "type": "boolean" },
+        "gic_cpuif": { "type": "string" },
+        "nested_el2": { "type": "boolean" }
+      }
+    }
+  }
+}

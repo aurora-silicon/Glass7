@@ -150,19 +150,63 @@ def resolve_tool(env_name: str, candidates: tuple[str, ...]) -> str:
     raise AssertionError("unreachable")
 
 
+def _discover_llvm_bins() -> tuple[str, ...]:
+    bins: list[str] = []
+    env_bin = os.environ.get("LLVM_BIN")
+    if env_bin:
+        bins.append(env_bin)
+    hb_prefix = os.environ.get("HOMEBREW_PREFIX")
+    if hb_prefix:
+        bins.append(str(Path(hb_prefix) / "opt/llvm/bin"))
+        bins.append(str(Path(hb_prefix) / "bin"))
+    brew = shutil.which("brew")
+    if brew:
+        res = subprocess.run([brew, "--prefix", "llvm"], capture_output=True, text=True)
+        if res.returncode == 0 and res.stdout.strip():
+            llvm_dir = Path(res.stdout.strip()) / "bin"
+            if str(llvm_dir) not in bins:
+                bins.append(str(llvm_dir))
+        brew_bin = str(Path(brew).resolve().parent)
+        if brew_bin not in bins:
+            bins.append(brew_bin)
+    return tuple(bins)
+
+
 def resolve_tools() -> dict[str, str]:
-    llvm_bin = "/opt/homebrew/opt/llvm/bin"
+    llvm_bins = _discover_llvm_bins()
+
+    def cands(name: str) -> tuple[str, ...]:
+        return tuple(str(Path(b) / name) for b in llvm_bins) + (name,)
+
     return {
-        "clang": resolve_tool("CLANG", (f"{llvm_bin}/clang", "clang")),
-        "llvm_ar": resolve_tool("LLVM_AR", (f"{llvm_bin}/llvm-ar", "llvm-ar")),
-        "llvm_nm": resolve_tool("LLVM_NM", (f"{llvm_bin}/llvm-nm", "llvm-nm")),
-        "llvm_objdump": resolve_tool("LLVM_OBJDUMP", (f"{llvm_bin}/llvm-objdump", "llvm-objdump")),
-        "llvm_readobj": resolve_tool("LLVM_READOBJ", (f"{llvm_bin}/llvm-readobj", "llvm-readobj")),
-        "lld_link": resolve_tool(
-            "LLD_LINK",
-            ("/opt/homebrew/bin/lld-link", f"{llvm_bin}/lld-link", "lld-link"),
-        ),
+        "clang": resolve_tool("CLANG", cands("clang")),
+        "llvm_ar": resolve_tool("LLVM_AR", cands("llvm-ar")),
+        "llvm_nm": resolve_tool("LLVM_NM", cands("llvm-nm")),
+        "llvm_objdump": resolve_tool("LLVM_OBJDUMP", cands("llvm-objdump")),
+        "llvm_readobj": resolve_tool("LLVM_READOBJ", cands("llvm-readobj")),
+        "lld_link": resolve_tool("LLD_LINK", cands("lld-link")),
     }
+
+
+def validate_target_board(target: str = "j516c") -> dict | None:
+    if not isinstance(target, str) or not re.fullmatch(r"[a-z][a-z0-9]{2,15}", target):
+        fail(f"invalid target board slug: {target!r}")
+    board_path = GLASS7_ROOT / "targets/boards" / f"{target}.json"
+    if board_path.is_symlink():
+        fail(f"refusing symlink board profile: {board_path}")
+    if board_path.is_file():
+        prof = json.loads(board_path.read_text(encoding="utf-8"))
+        if prof.get("schema") != "glass7.target.v2" or prof.get("slug") != target:
+            fail(f"malformed glass7.target.v2 board profile: {board_path.name}")
+        if prof.get("qualification") != "qualified":
+            fail(
+                f"target board {target!r} has qualification={prof.get('qualification')!r}; "
+                "only qualified targets may compose live AGX overlays"
+            )
+        return prof
+    if target != "j516c":
+        fail(f"unknown target board {target!r} (no profile under targets/boards/)")
+    return None
 
 
 def tool_version(path: str) -> str:
@@ -253,7 +297,7 @@ def verify_mu_export(source: Path) -> dict:
     return info
 
 
-def verify_mu_storage_flags(mu: Path) -> dict:
+def verify_mu_storage_flags(mu: Path, target: str = "j516c") -> dict:
     try:
         raw = subprocess.check_output(
             ["git", "-C", str(mu), "show", f"{MU_PIN}:Platform/Features.py"],
@@ -268,8 +312,8 @@ def verify_mu_storage_flags(mu: Path) -> dict:
     exec(compile(raw, "Platform/Features.py", "exec"), ns)
     with_feats = ("csm",)
     without_feats = ("storage", "wireless")
-    resolved_defines = dict(ns["defines"]("j516c", with_=with_feats, without=without_feats))
-    resolved_on = sorted(ns["resolve"]("j516c", with_=with_feats, without=without_feats))
+    resolved_defines = dict(ns["defines"](target, with_=with_feats, without=without_feats))
+    resolved_on = sorted(ns["resolve"](target, with_=with_feats, without=without_feats))
     for define in STORAGE_DEFINES:
         val = resolved_defines.get(define)
         if val != "FALSE":
@@ -281,7 +325,7 @@ def verify_mu_storage_flags(mu: Path) -> dict:
     return {
         "mu_pin": MU_PIN,
         "features_py_sha256": sha256(raw).hexdigest(),
-        "mu_build_args": ["j516c", "--with", "csm", "--without", "storage", "--without", "wireless"],
+        "mu_build_args": [target, "--with", "csm", "--without", "storage", "--without", "wireless"],
         "resolved_features_on": resolved_on,
         "storage_defines": {k: resolved_defines[k] for k in STORAGE_DEFINES},
         "csm_define": resolved_defines["BLD_*_AURORA_CSM_ENABLE"],
@@ -549,6 +593,8 @@ def run_efi_closed_link_probe(
         "agxw_g15_boot_gpu_off",
         "g7_agx_j516c_validate_resources",
         "g7_agx_j516c_init_boot_config",
+        "g7_agx_soc_lookup",
+        "g7_agx_soc_validate_resources",
     ]
     if mode in ("render", "depth", "triangle", "combined"):
         required.extend([
@@ -639,10 +685,14 @@ def build_agx_library(
     render_shader_dir: Path | None = None,
     sm2_pin: str | None = None,
     accel2d: bool = False,
+    zerocopy: bool = False,
+    render3d: bool = False,
+    target: str = "j516c",
     work_dir: Path,
     overlay_dir: Path,
     tools: dict[str, str],
 ) -> tuple[dict, dict, dict[str, str]]:
+    validate_target_board(target)
     core_dir = glass_root / "drivers/AppleAgxWddm/core"
     if not core_dir.is_dir():
         fail(f"missing upstream AuroraSilicon core directory: {core_dir}")
@@ -683,6 +733,14 @@ def build_agx_library(
         if mode not in ("present", "combined"):
             fail("accel2d requires present or combined mode")
         base_inc.append(GLASS7_ROOT / "drivers/graphics/wddm")
+    if zerocopy and not accel2d:
+        fail("zerocopy requires accel2d=True")
+    if render3d:
+        if mode not in ("present", "combined"):
+            fail("render3d requires present or combined mode")
+        wddm_inc = GLASS7_ROOT / "drivers/graphics/wddm"
+        if wddm_inc not in base_inc:
+            base_inc.append(wddm_inc)
     upstream_deps: set[Path] = set()
     objs: list[Path] = []
 
@@ -712,7 +770,11 @@ def build_agx_library(
             fail(f"missing required upstream core file: {src}")
         compile_one(src)
 
-    for rel in ("src/g7_agx_g15c_compat.c", "src/g7_agx_j516c_contract.c"):
+    for rel in (
+        "src/g7_agx_g15c_compat.c",
+        "src/g7_agx_j516c_contract.c",
+        "host/g7_agx_soc_contract.c",
+    ):
         compile_one(HERE / rel)
 
     if mode in ("render", "depth", "present", "triangle", "combined"):
@@ -730,6 +792,11 @@ def build_agx_library(
         compile_one(HERE / "present/g7_present_submit.c")
     if accel2d:
         compile_one(HERE / "present/g7_2d_submit.c")
+    if zerocopy:
+        compile_one(HERE / "present/g7_zerocopy_present.c")
+    if render3d:
+        compile_one(HERE / "render/g7_render3d_encode.c")
+        compile_one(HERE / "render/g7_render3d_submit.c")
 
     # Desktop composition has its own RAM-only admission and cannot be
     # selected through the single-CPU pre-guest self-test interface.
@@ -743,7 +810,8 @@ def build_agx_library(
         HERE / "host/g7_agx_platform.c",
         ("-march=armv8.5-a", f"-DG7_AGX_MODE={mode_id}",
          *(("-DG7_PINNED_SM2=1",) if sm2_pin else ()),
-         *(("-DG7_ACCEL2D=1",) if accel2d else ())),
+         *(("-DG7_ACCEL2D=1",) if accel2d else ()),
+         *(("-DG7_ZEROCOPY_SCANOUT=1",) if zerocopy else ())),
     )
 
     for rel in LIBC_SOURCES:
@@ -772,11 +840,16 @@ def build_agx_library(
     return lib_meta, efi_probe, referenced_upstream
 
 
-def patch_inf(inf_src: Path, inf_dst: Path, *, accel2d: bool = False) -> None:
+def patch_inf(inf_src: Path, inf_dst: Path, *, accel2d: bool = False,
+              zerocopy: bool = False) -> None:
     text = inf_src.read_text(encoding="utf-8")
     if "G7Agx.lib" in text:
         fail("AuroraCsm.inf already links G7Agx.lib")
-    extra_cc = " -DG7_ACCEL2D" if accel2d else ""
+    extra_cc = ""
+    if accel2d:
+        extra_cc += " -DG7_ACCEL2D"
+    if zerocopy:
+        extra_cc += " -DG7_ZEROCOPY_SCANOUT"
     text = replace_exact(
         text,
         "  CLANGPDB:*_*_AARCH64_CC_FLAGS = -O3 -Wno-unused-function -Wno-unused-variable",
@@ -914,8 +987,14 @@ def compose(args: argparse.Namespace) -> dict:
     if (offline_overlay / "G7Agx.lib").exists() or (offline_overlay / "G7AgxHost.inc").exists():
         fail("input overlay already contains AGX self-test artifacts")
 
+    target = getattr(args, "target", "j516c")
+    render3d = bool(getattr(args, "render3d", False))
+    validate_target_board(target)
+    if render3d:
+        fail("--render3d requires desktop present or combined mode (VM_present)")
+
     source_info = verify_mu_export(source)
-    storage_audit = verify_mu_storage_flags(mu_repo) if mu_repo is not None else None
+    storage_audit = verify_mu_storage_flags(mu_repo, target=target) if mu_repo is not None else None
     tools = resolve_tools()
 
     out.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -965,6 +1044,8 @@ def compose(args: argparse.Namespace) -> dict:
             glass_root=glass_root,
             mode=args.mode,
             shader_dir=active_shader_dir,
+            render3d=render3d,
+            target=target,
             work_dir=work_dir,
             overlay_dir=overlay,
             tools=tools,
@@ -1086,6 +1167,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--mu",
         type=Path,
         help="optional public Mu clone to audit pinned Platform/Features.py offline storage flags",
+    )
+    p.add_argument(
+        "--target",
+        default="j516c",
+        help="target board slug from targets/boards/<slug>.json (default: j516c)",
+    )
+    p.add_argument(
+        "--render3d",
+        action="store_true",
+        help="opt-in render3d compilation path (only permitted for VM_present desktop/combined builds)",
     )
     p.add_argument(
         "--keep-intermediate",

@@ -68,6 +68,36 @@ struct g7_2d_guest_ops {
     g7_2d_guest_copy_fn copy_surface;
 };
 
+/* Optional zero-copy primary scanout callbacks registered by the presenter
+ * host (NULL callbacks disable zero-copy notifications with zero overhead). */
+struct g7_2d_zc_hooks {
+    void *context;
+
+    /* Return nonzero if surf_id may be evicted or moved during idle pool
+     * compaction, or 0 while VM_present has surf_id pinned for scanout. */
+    int (*can_evict_slot)(void *ctx, uint32_t surf_id);
+
+    /* Invoked when a G7_2D_SEG_VRAM surface becomes resident (or relocates
+     * during idle pool compaction) in the 64 MiB GPU surface pool. */
+    void (*on_vram_resident)(void *ctx,
+                             uint32_t surf_id,
+                             uint32_t slot_index,
+                             uint32_t vram_byte_offset,
+                             uint32_t width,
+                             uint32_t height,
+                             uint32_t pitch_bytes,
+                             uint32_t format,
+                             uint64_t gpu_va,
+                             uint64_t pool_pa,
+                             void *pool_cpu_ptr,
+                             uint32_t pool_page_start,
+                             uint32_t pool_page_count);
+
+    /* Invoked when a resident G7_2D_SEG_VRAM surface is evicted, unregistered,
+     * or invalidated due to a backing geometry change. */
+    void (*on_vram_evicted)(void *ctx, uint32_t surf_id);
+};
+
 struct g7_2d_submit_status {
     uint32_t initialized;
     uint32_t closed;
@@ -131,6 +161,30 @@ uint32_t g7_2d_sync(uint32_t sync_op, uint32_t sync_arg,
 void g7_2d_close(void);
 
 void g7_2d_submit_get_status(struct g7_2d_submit_status *out);
+
+/* Register or clear optional zero-copy primary scanout callbacks. */
+void g7_2d_set_zc_hooks(const struct g7_2d_zc_hooks *hooks);
+
+/* Pin (pin != 0) or unpin (pin == 0) a resident surface slot against LRU
+ * eviction and pool compaction while VM_present reads its GPU VA.
+ * Returns 0 on success, negative on error or non-resident slot. */
+int g7_2d_pin_slot(uint32_t surf_id, uint32_t pin);
+
+/* Confirm accel2d's retired compute fence on VM_present's q_cp has reached
+ * required_fence_seq with zero in-flight work. Returns 0 on success. */
+int g7_2d_wait_fence(uint64_t required_fence_seq, uint64_t *observed_out);
+
+/* Return 1 if accel2d is open, active, and not faulted; 0 otherwise. */
+int g7_2d_is_healthy(void);
+
+/* Return the monotonic retired GPU batch fence sequence (0 before first batch). */
+uint64_t g7_2d_last_fence_seq(void);
+
+/* Copy up to max_out resident G7_2D_SEG_VRAM destination surf_ids written by
+ * the most recently retired GPU batch and return the count copied. */
+uint32_t g7_2d_get_last_vram_dsts(uint32_t *surf_ids_out,
+                                  uint32_t max_out,
+                                  uint64_t *fence_seq_out);
 
 #ifdef G7P_HOST_TEST_RESET
 /* Host-only offline test harness helper; never compiled into UEFI builds. */
