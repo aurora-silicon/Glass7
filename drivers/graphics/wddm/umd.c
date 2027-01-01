@@ -111,7 +111,7 @@ void *memmove(void *dst, const void *src, size_t n) {
 #include "umd_caps.inc"
 #ifdef G7_LAB_PS20
 #include "umd_ps.inc"
-#include "umd_vs.inc"
+#include "umd_sm2.inc"
 #include "umd_depth.inc"
 #endif
 #include "umd_resource.inc"

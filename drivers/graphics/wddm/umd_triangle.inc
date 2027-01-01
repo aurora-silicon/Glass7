@@ -88,7 +88,9 @@ static BOOLEAN umd_encode_triangle(G7_DEVICE *dev, const G7_RASTER_CTX *rc,
     }
     for (UINT i = 0; i < 3; i++) {
         if (v[i].r != v->r || v[i].g != v->g || v[i].b != v->b || v[i].a != v->a) return FALSE;
-        if (st->ps && (v[i].u != v->u || v[i].v != v->v || v[i].u1 != v->u1 || v[i].v1 != v->v1)) return FALSE;
+        if (st->ps)
+            for (UINT j = 0; j < 2 * G7_TEXTURE_INPUTS; ++j)
+                if (v[i].uv.c[j] != v->uv.c[j]) return FALSE;
         FLOAT x = v[i].x * 16.0f + 8.0f, y = v[i].y * 16.0f + 8.0f;
         if (!(x >= 0 && y >= 0 && x <= 2048 && y <= 2048) ||
             (FLOAT)(UINT)x != x || (FLOAT)(UINT)y != y) return FALSE;
@@ -104,9 +106,9 @@ static BOOLEAN umd_encode_triangle(G7_DEVICE *dev, const G7_RASTER_CTX *rc,
     sample.rt_pitch = sizeof(t.color);
     sample.rt_is_xrgb = FALSE;
     sample.clip = (RECT){ 0, 0, 1, 1 };
-    G7_TEX_DERIV td = { .valid = TRUE, .u1 = v->u1, .v1 = v->v1 };
+    G7_TEX_DERIV td = { .valid = TRUE, .uv = v->uv };
     umd_write_pixel_ex(&sample, st, 0, 0, umd_pack_color(v->r, v->g, v->b, v->a),
-                       v->u, v->v, v->fog, v->z, FALSE, &td);
+                       v->fog, v->z, FALSE, &td);
     if ((t.color >> 24) != 255u) return FALSE;
     t.count = 1;
     *out = t;

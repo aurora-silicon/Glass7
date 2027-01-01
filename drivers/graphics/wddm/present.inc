@@ -37,8 +37,11 @@ static NTSTATUS G7ControlInterrupt(IN_CONST_HANDLE ctx, IN_CONST_DXGK_INTERRUPT_
     trace("ControlInterrupt", type);
     if (type != DXGK_INTERRUPT_CRTC_VSYNC)
         return STATUS_NOT_SUPPORTED;
+    /* Without the Glass interrupt extension there is no VSync callback.
+     * Win7's scheduler tolerates an unimplemented callback. Other errors
+     * abort device creation and DXGI reports a misleading E_OUTOFMEMORY. */
     if (!a->irq || !a->regs)
-        return STATUS_NOT_SUPPORTED;
+        return STATUS_NOT_IMPLEMENTED;
     volatile ULONG *io = (volatile ULONG *)((PUCHAR)a->regs + 0x600);
     WRITE_REGISTER_ULONG(io + 2, on ? 3 : 1);
     return STATUS_SUCCESS;

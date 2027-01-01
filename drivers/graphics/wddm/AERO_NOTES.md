@@ -31,19 +31,41 @@ interrupt used by Aurora's WDDM path. Keep those results separate.
   allocates a 256 KiB mapping table on x64 and must handle allocation
   failure. BAR0 still contains 16 MiB. A larger aperture alone did not
   change the QEMU feature-level 9_1 result of `0x8007000E`.
-* The PS20 lab profile supports two simultaneous 2D texture inputs,
-  fixed-function CURRENT, per-sampler filtering, and private CPU depth
-  and stencil surfaces. The [extended replay](MULTITEXTURE.md) checks
-  these with the Windows runtime. Windows still processes vertices in
-  software. General hardware vertex processing, volume textures and
-  flips are missing. Offscreen triangle retirement and desktop frame
-  conversion alone cannot qualify the compositor.
+* The PS20 lab profile processes vertices in the UMD. It supports
+  eight 2D texture inputs, 2x anisotropic minification, linear StretchRect,
+  and private CPU depth and stencil surfaces. The [Windows draw checks](MULTITEXTURE.md)
+  and [native shader trials](TRANSLATION.md) cover different paths.
 
-Track the D3D10.1 BGRA feature-level 9_1 probe independently of event
-9007. The Aurora CSM and J516c previously returned `0x80004002` for
-that request. These observations identify missing functionality but
-do not establish which check stopped the compositor. Keep unsupported
-capabilities disabled and retain the live glass check.
+## Tracing the Windows 7 SP1 device request
+
+Run the probe with the compositor device flags (0x99) and record every
+level separately. On QEMU without the Glass IRQ registers, the previous
+driver failed the VSync request with STATUS_NOT_SUPPORTED. Device creation
+then stopped with 0x8007000E. Reporting the missing callback through
+STATUS_NOT_IMPLEMENTED lets the request continue. No IRQ is fabricated.
+The Glass IRQ path still uses the hardware registers.
+
+Aurora's instrumented guest reopened the adapter via d3d10level9.dll,
+queried the driver's capabilities, and closed it before UMD device
+creation. The returned HRESULT was 0x80004002. The updated QEMU run now
+reaches the same HRESULT. Track this independently from event 9007.
+The Windows 7 SP1 level 9_1 capability table checks at least eight blend
+stages, eight simultaneous textures, 2x anisotropy and a maximum volume
+extent of 256. The receipt reports the missing numeric minima separately.
+The PS20 build meets three of those four numeric minima. Comparing the
+compiled D3DCAPS9 fields against the x64 SP1 minimum table shows these
+remaining mismatches.
+
+| Field | Missing value | Feature |
+| --- | --- | --- |
+| Caps2 | 0x00020000 | Fullscreen gamma |
+| ShadeCaps | 0x00000200 | Gouraud-interpolated specular color |
+| TextureCaps | 0x00004800 | Cube maps and mipmapped textures |
+| MaxVolumeExtent | 256 required, 0 exposed | Volume textures |
+
+Windows also checks additional texture formats and per-format operations.
+Keep unsupported flags clear. A passing D3D9 draw or an empty list of
+numeric shortfalls cannot qualify the compositor.
 
 A second diagnostic used Aurora CSM with the WDDM interrupt extension,
 the expanded aperture and the PS20 package. The driver and API checks

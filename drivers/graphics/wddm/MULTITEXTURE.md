@@ -1,4 +1,4 @@
-# Two-stage Windows 7 qualification
+# Windows 7 texture and vertex qualification
 
 Failure cases to exclude before raising the PS20 profile's texture limits
 
@@ -41,3 +41,27 @@ Replay the Windows serial capture with `receipt.py SERIAL --require-shader
 per-fence backend masks as well as the Windows readbacks. Check
 `--require-aero` independently. The grid exercises the opaque queue.
 The two-stage, depth and stencil paths run in the CPU rasterizer.
+
+## Eight-input qualification
+
+Before increasing the PS20 limits, check for dropped high sampler indices,
+aliasing between bindings, a repeated coordinate set, truncated FVF stride,
+missing CURRENT accumulation, and stale output from an earlier draw. Bind
+eight two-texel images with independent bit weights, alternating UV direction
+and a cleared background. Require both fixed-function and compiled shader
+paths to reproduce the expected image across all 16,384 pixels. Preserve
+the two-input and sampler-filter cases. Shared texture handles must map
+once, with the sampler state still selected by stage. Clipping, perspective
+division, gradients, point/line setup and the constant-input triangle path
+must all preserve high coordinate sets. Out-of-range register numbers must
+fail validation before shifts or indexing. A passing draw is insufficient
+to claim Aero without live compositor readback.
+
+## Feature-level input and blit checks
+
+Packed vertex data can fail through an incorrect stream stride, component
+order, sign extension, normalization, or use of a default Z/W. Combine all
+four packed formats in one VS and read back the complete target. For a
+2x2 to 128x128 linear stretch, use independent red and green ramps and
+check the clamped half-texel borders. A point lookup, stale surface,
+one-axis interpolation, bad stride, or swapped channels must fail.

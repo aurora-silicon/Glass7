@@ -38,7 +38,7 @@
 #define CHK_MAX_BUDGET_MS       15000u
 #define CHK_STRESS_BUDGET_MS    90000u
 #define CHK_MAX_LINE_BYTES      180u
-#define CHK_MAX_TOTAL_BYTES     3072u
+#define CHK_MAX_TOTAL_BYTES     4096u
 #define CHK_UNATTEMPTED         0xFFFFFFFFu
 
 #define CHK_EXIT_PASS           0u
@@ -2131,8 +2131,12 @@ static void run_render_pass(IDirect3DDevice9 *dev, int is_ex,
         }
     }
     if (is_ex && g_ctx.queue_stress && r->ok) {
-        verify_textures(dev, 0);
-        verify_textures(dev, 1);
+        verify_textures(dev, 0, 2);
+        verify_textures(dev, 1, 2);
+        verify_textures(dev, 0, 8);
+        verify_textures(dev, 1, 8);
+        verify_packed(dev);
+        verify_stretch(dev);
         verify_ring(dev);
     }
 }

@@ -943,11 +943,57 @@ static HRESULT APIENTRY G7UmdClear(HANDLE hDevice, CONST D3DDDIARG_CLEAR *pData,
 #endif
 }
 
+#ifdef G7_LAB_PS20
+/* Bilinear StretchRect / Blt failure modes & invariants:
+ * 1. Right/bottom edge or 1x1 source OOB read: clamp source coordinate into
+ *    [0, src_len - 1] inside SrcRect, clamp i1 < src_len and weight <= 256.
+ * 2. Half-texel shift or mirror inversion error: map destination pixel center
+ *    ((mirror ? dst_len - 1 - i : i) + 0.5) * (src_len / dst_len) - 0.5.
+ * 3. Overlapping self-blit feedback: copy SrcRect to scratch when same_sub.
+ * 4. Undefined X channel leaking on X8R8G8B8 -> A8R8G8B8: force opaque 0xFF
+ *    alpha whenever either source or destination is X8R8G8B8.
+ * 5. Channel overflow or rounding bias: weights sum to 65536 (256 * 256),
+ *    max weighted channel sum 255 * 65536 fits in UINT32, round via +32768 >> 16.
+ * 6. Unsupported Linear combinations: reject Linear on depth/stencil or with
+ *    SrcColorKey honestly via D3DDDIERR_NOTAVAILABLE. */
+static void umd_blt_linear_axis(UINT dst_idx, UINT dst_len, UINT src_len,
+                                BOOLEAN mirror, double scale,
+                                UINT *out_i0, UINT *out_i1, UINT *out_w) {
+    double center = (mirror ? (double)(dst_len - 1u - dst_idx) : (double)dst_idx) + 0.5;
+    double pos = center * scale - 0.5;
+    if (pos <= 0.0 || src_len <= 1u) {
+        *out_i0 = 0u;
+        *out_i1 = 0u;
+        *out_w = 0u;
+        return;
+    }
+    double max_pos = (double)(src_len - 1u);
+    if (pos >= max_pos) {
+        *out_i0 = src_len - 1u;
+        *out_i1 = src_len - 1u;
+        *out_w = 0u;
+        return;
+    }
+    UINT i0 = (UINT)pos;
+    UINT i1 = (i0 + 1u < src_len) ? (i0 + 1u) : (src_len - 1u);
+    UINT w = (UINT)((pos - (double)i0) * 256.0 + 0.5);
+    if (w > 256u)
+        w = 256u;
+    *out_i0 = i0;
+    *out_i1 = i1;
+    *out_w = w;
+}
+#endif
+
 static HRESULT umd_blt_2d(G7_DEVICE *dev,
                           G7_RESOURCE *src_res, UINT src_sub, RECT sr,
                           G7_RESOURCE *dst_res, UINT dst_sub, RECT dr,
                           BOOLEAN mirror_x, BOOLEAN mirror_y,
-                          BOOLEAN src_ckey, UINT32 ckey) {
+                          BOOLEAN src_ckey, UINT32 ckey,
+                          BOOLEAN linear) {
+#ifndef G7_LAB_PS20
+    (void)linear;
+#endif
     if (sr.left < 0 || sr.top < 0 || sr.right <= sr.left || sr.bottom <= sr.top)
         return E_INVALIDARG;
     if (dr.left < 0 || dr.top < 0 || dr.right <= dr.left || dr.bottom <= dr.top)
@@ -982,9 +1028,13 @@ static HRESULT umd_blt_2d(G7_DEVICE *dev,
     UINT sh = (UINT)(sr.bottom - sr.top);
     UINT dw = (UINT)(dr.right - dr.left);
     UINT dh = (UINT)(dr.bottom - dr.top);
-    UINT32 alpha_or = (dst_res->format == D3DDDIFMT_X8R8G8B8) ? 0xFF000000u : 0u;
+    UINT32 alpha_or = (dst_res->format == D3DDDIFMT_X8R8G8B8 ||
+                       src_res->format == D3DDDIFMT_X8R8G8B8)
+                          ? 0xFF000000u
+                          : 0u;
 
-    /* Fast path: 1:1 non-mirrored, non-colorkey copy with overlap safety. */
+    /* Fast path: 1:1 non-mirrored, non-colorkey copy with overlap safety.
+     * At 1:1 scale, texel-center linear sampling is identical to exact copy. */
     if (sw == dw && sh == dh && !mirror_x && !mirror_y && !src_ckey) {
         BOOLEAN reverse_y = (same_sub && dr.top > sr.top) ? TRUE : FALSE;
         for (UINT line = 0u; line < dh; line++) {
@@ -1011,7 +1061,7 @@ static HRESULT umd_blt_2d(G7_DEVICE *dev,
         return S_OK;
     }
 
-    /* General path: nearest-neighbor stretch, mirror, and/or src color key.
+    /* General path: point or bilinear stretch, mirror, and/or src color key.
      * If blitting within the same subresource with transform, copy source rect first. */
     UINT32 *scratch = NULL;
     const UINT8 *src_base = (const UINT8 *)smap.ptr;
@@ -1038,24 +1088,75 @@ static HRESULT umd_blt_2d(G7_DEVICE *dev,
         src_oy = 0;
     }
 
-    UINT32 ckey_rgb = ckey & 0x00FFFFFFu;
-    for (UINT y = 0u; y < dh; y++) {
-        UINT sy = (UINT)(((UINT64)y * (UINT64)sh) / (UINT64)dh);
-        if (mirror_y)
-            sy = sh - 1u - sy;
-        const UINT32 *src_row =
-            (const UINT32 *)(src_base + (SIZE_T)(src_oy + (LONG)sy) * (SIZE_T)src_pitch) + src_ox;
-        UINT32 *dst_row =
-            (UINT32 *)((UINT8 *)dmap.ptr + (SIZE_T)(dr.top + (LONG)y) * (SIZE_T)dmap.pitch) +
-            dr.left;
-        for (UINT x = 0u; x < dw; x++) {
-            UINT sx = (UINT)(((UINT64)x * (UINT64)sw) / (UINT64)dw);
-            if (mirror_x)
-                sx = sw - 1u - sx;
-            UINT32 px = src_row[sx];
-            if (src_ckey && ((px & 0x00FFFFFFu) == ckey_rgb))
-                continue;
-            dst_row[x] = px | alpha_or;
+#ifdef G7_LAB_PS20
+    if (linear && !src_ckey && (sw != dw || sh != dh)) {
+        double scale_x = (double)sw / (double)dw;
+        double scale_y = (double)sh / (double)dh;
+        for (UINT y = 0u; y < dh; y++) {
+            UINT y0 = 0u, y1 = 0u, wy = 0u;
+            umd_blt_linear_axis(y, dh, sh, mirror_y, scale_y, &y0, &y1, &wy);
+            UINT iwy = 256u - wy;
+            const UINT32 *row0 =
+                (const UINT32 *)(src_base + (SIZE_T)(src_oy + (LONG)y0) * (SIZE_T)src_pitch) +
+                src_ox;
+            const UINT32 *row1 =
+                (const UINT32 *)(src_base + (SIZE_T)(src_oy + (LONG)y1) * (SIZE_T)src_pitch) +
+                src_ox;
+            UINT32 *dst_row =
+                (UINT32 *)((UINT8 *)dmap.ptr + (SIZE_T)(dr.top + (LONG)y) * (SIZE_T)dmap.pitch) +
+                dr.left;
+            for (UINT x = 0u; x < dw; x++) {
+                UINT x0 = 0u, x1 = 0u, wx = 0u;
+                umd_blt_linear_axis(x, dw, sw, mirror_x, scale_x, &x0, &x1, &wx);
+                UINT iwx = 256u - wx;
+                UINT32 w00 = iwx * iwy;
+                UINT32 w10 = wx * iwy;
+                UINT32 w01 = iwx * wy;
+                UINT32 w11 = wx * wy;
+                UINT32 p00 = row0[x0];
+                UINT32 p10 = row0[x1];
+                UINT32 p01 = row1[x0];
+                UINT32 p11 = row1[x1];
+                UINT32 b = ((p00 & 0xFFu) * w00 + (p10 & 0xFFu) * w10 +
+                            (p01 & 0xFFu) * w01 + (p11 & 0xFFu) * w11 + 32768u) >> 16u;
+                UINT32 g = (((p00 >> 8u) & 0xFFu) * w00 + ((p10 >> 8u) & 0xFFu) * w10 +
+                            ((p01 >> 8u) & 0xFFu) * w01 + ((p11 >> 8u) & 0xFFu) * w11 + 32768u) >>
+                           16u;
+                UINT32 r = (((p00 >> 16u) & 0xFFu) * w00 + ((p10 >> 16u) & 0xFFu) * w10 +
+                            ((p01 >> 16u) & 0xFFu) * w01 + ((p11 >> 16u) & 0xFFu) * w11 + 32768u) >>
+                           16u;
+                UINT32 a = alpha_or ? 0xFFu
+                                    : ((((p00 >> 24u) & 0xFFu) * w00 +
+                                        ((p10 >> 24u) & 0xFFu) * w10 +
+                                        ((p01 >> 24u) & 0xFFu) * w01 +
+                                        ((p11 >> 24u) & 0xFFu) * w11 + 32768u) >>
+                                       16u);
+                dst_row[x] = (a << 24u) | (r << 16u) | (g << 8u) | b;
+            }
+        }
+    } else
+#endif
+    {
+        UINT32 ckey_rgb = ckey & 0x00FFFFFFu;
+        for (UINT y = 0u; y < dh; y++) {
+            UINT sy = (UINT)(((UINT64)y * (UINT64)sh) / (UINT64)dh);
+            if (mirror_y)
+                sy = sh - 1u - sy;
+            const UINT32 *src_row =
+                (const UINT32 *)(src_base + (SIZE_T)(src_oy + (LONG)sy) * (SIZE_T)src_pitch) +
+                src_ox;
+            UINT32 *dst_row =
+                (UINT32 *)((UINT8 *)dmap.ptr + (SIZE_T)(dr.top + (LONG)y) * (SIZE_T)dmap.pitch) +
+                dr.left;
+            for (UINT x = 0u; x < dw; x++) {
+                UINT sx = (UINT)(((UINT64)x * (UINT64)sw) / (UINT64)dw);
+                if (mirror_x)
+                    sx = sw - 1u - sx;
+                UINT32 px = src_row[sx];
+                if (src_ckey && ((px & 0x00FFFFFFu) == ckey_rgb))
+                    continue;
+                dst_row[x] = px | alpha_or;
+            }
         }
     }
 
@@ -1214,10 +1315,11 @@ static HRESULT APIENTRY G7UmdBlt(HANDLE hDevice, CONST D3DDDIARG_BLT *pData) {
         return D3DDDIERR_INVALIDHANDLE;
 
 #ifdef G7_LAB_PS20
+    BOOLEAN linear = (pData->Flags.Linear && !pData->Flags.Point) ? TRUE : FALSE;
     if (src->is_depth_stencil != dst->is_depth_stencil)
         return D3DDDIERR_NOTAVAILABLE;
     if (src->is_depth_stencil) {
-        if (src->format != dst->format || pData->Flags.SrcColorKey)
+        if (src->format != dst->format || pData->Flags.SrcColorKey || linear)
             return D3DDDIERR_NOTAVAILABLE;
         return umd_blt_depth_2d(dev,
                                 src, pData->SrcSubResourceIndex, pData->SrcRect,
@@ -1225,6 +1327,10 @@ static HRESULT APIENTRY G7UmdBlt(HANDLE hDevice, CONST D3DDDIARG_BLT *pData) {
                                 pData->Flags.MirrorLeftRight ? TRUE : FALSE,
                                 pData->Flags.MirrorUpDown ? TRUE : FALSE);
     }
+    if (linear && pData->Flags.SrcColorKey)
+        return D3DDDIERR_NOTAVAILABLE;
+#else
+    BOOLEAN linear = FALSE;
 #endif
 
     return umd_blt_2d(dev,
@@ -1233,7 +1339,8 @@ static HRESULT APIENTRY G7UmdBlt(HANDLE hDevice, CONST D3DDDIARG_BLT *pData) {
                       pData->Flags.MirrorLeftRight ? TRUE : FALSE,
                       pData->Flags.MirrorUpDown ? TRUE : FALSE,
                       pData->Flags.SrcColorKey ? TRUE : FALSE,
-                      pData->ColorKey);
+                      pData->ColorKey,
+                      linear);
 }
 
 static HRESULT APIENTRY G7UmdTexBlt(HANDLE hDevice, CONST D3DDDIARG_TEXBLT *pData) {
@@ -1249,13 +1356,67 @@ static HRESULT APIENTRY G7UmdTexBlt(HANDLE hDevice, CONST D3DDDIARG_TEXBLT *pDat
         src->is_depth_stencil || dst->is_depth_stencil)
         return D3DDDIERR_INVALIDHANDLE;
 
+    if (pData->SrcRect.left < 0 || pData->SrcRect.top < 0 ||
+        pData->SrcRect.right <= pData->SrcRect.left ||
+        pData->SrcRect.bottom <= pData->SrcRect.top ||
+        pData->DstPoint.x < 0 || pData->DstPoint.y < 0)
+        return E_INVALIDARG;
+
     RECT dr = {
         pData->DstPoint.x,
         pData->DstPoint.y,
         pData->DstPoint.x + (pData->SrcRect.right - pData->SrcRect.left),
         pData->DstPoint.y + (pData->SrcRect.bottom - pData->SrcRect.top),
     };
-    return umd_blt_2d(dev, src, 0u, pData->SrcRect, dst, 0u, dr, FALSE, FALSE, FALSE, 0u);
+    HRESULT hr = umd_blt_2d(dev, src, 0u, pData->SrcRect, dst, 0u, dr,
+                            FALSE, FALSE, FALSE, 0u, FALSE);
+    if (FAILED(hr) || src->surf_count <= 1u || dst->surf_count <= 1u)
+        return hr;
+
+    /* Per WDDM TexBlt semantics, propagate matching lower mip levels when both
+     * 2D textures carry sublevels of identical top-level dimensions. */
+    if (src->subs[0].width != dst->subs[0].width || src->subs[0].height != dst->subs[0].height)
+        return hr;
+
+    UINT levels = (src->surf_count < dst->surf_count) ? src->surf_count : dst->surf_count;
+    for (UINT k = 1u; k < levels; k++) {
+        if (src->subs[k].width != dst->subs[k].width ||
+            src->subs[k].height != dst->subs[k].height)
+            break;
+        LONG max_w = (LONG)src->subs[k].width;
+        LONG max_h = (LONG)src->subs[k].height;
+        LONG sr_l = pData->SrcRect.left >> k;
+        LONG sr_t = pData->SrcRect.top >> k;
+        LONG sr_r = (pData->SrcRect.right + (LONG)((1u << k) - 1u)) >> k;
+        LONG sr_b = (pData->SrcRect.bottom + (LONG)((1u << k) - 1u)) >> k;
+        if (sr_l >= max_w) sr_l = max_w - 1;
+        if (sr_t >= max_h) sr_t = max_h - 1;
+        if (sr_r > max_w) sr_r = max_w;
+        if (sr_b > max_h) sr_b = max_h;
+        if (sr_r <= sr_l) sr_r = sr_l + 1;
+        if (sr_b <= sr_t) sr_b = sr_t + 1;
+
+        LONG dx = pData->DstPoint.x >> k;
+        LONG dy = pData->DstPoint.y >> k;
+        if (dx >= max_w) dx = max_w - 1;
+        if (dy >= max_h) dy = max_h - 1;
+        LONG dw_k = sr_r - sr_l;
+        LONG dh_k = sr_b - sr_t;
+        if (dx + dw_k > max_w) {
+            dw_k = max_w - dx;
+            sr_r = sr_l + dw_k;
+        }
+        if (dy + dh_k > max_h) {
+            dh_k = max_h - dy;
+            sr_b = sr_t + dh_k;
+        }
+        RECT sr_k = { sr_l, sr_t, sr_r, sr_b };
+        RECT dr_k = { dx, dy, dx + dw_k, dy + dh_k };
+        hr = umd_blt_2d(dev, src, k, sr_k, dst, k, dr_k, FALSE, FALSE, FALSE, 0u, FALSE);
+        if (FAILED(hr))
+            return hr;
+    }
+    return S_OK;
 }
 
 static HRESULT APIENTRY G7UmdBufBlt(HANDLE hDevice, CONST D3DDDIARG_BUFFERBLT *pData) {

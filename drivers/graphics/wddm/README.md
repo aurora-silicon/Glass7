@@ -119,15 +119,15 @@ Keep `software_fallback` with the results when reporting performance.
 ## Experimental shaders and composition
 
 Build with `PS20=1` and package with `--ps20` for a separate trial. The
-regular package keeps the fixed-function driver. The shader trial adds
-a bounded CPU interpreter for a subset of ps_2_0. It accepts one diffuse
-color, two 2D samplers, two UV sets and one color target. The lab profile
-also supports private depth and stencil surfaces. Unsupported programs fail
-creation. The experimental profile also accepts hardware vertex
-processing devices and a subset of vs_2_0. The
-[pinned SM2 trial](../../../firmware/agx/SHADER_TRIAL.md) checks which
-work actually executes on G15C. It requires disposable media. It does
-not implement the full Shader Model 2 or Direct3D 10 API.
+regular package keeps the fixed-function driver. The shader build compiles supported
+vs_2_0 and ps_2_0 programs at creation. Its profile includes one diffuse
+color, eight 2D samplers and UV pairs, one color target and private
+depth/stencil surfaces. It accepts hardware vertex processing devices.
+The [SM2 compiler](TRANSLATION.md) selects compatible native draws and
+runs the broader supported instruction set on the CPU. Use the
+[G15C trial](../../../firmware/agx/SHADER_TRIAL.md) on disposable media
+to prove physical execution. Full Shader Model 2 and Direct3D 10 support
+remain incomplete.
 
 The extra probe attempts D3D10CreateDevice1 with BGRA support at feature
 level 9_1 on the DXGI adapter matching KMT. On Windows 7 it also tests
@@ -145,7 +145,7 @@ The [RAM-only J516c trial](../../../firmware/agx/TRIANGLE.md) adds a
 four-slot command queue to the PS20 build. Post and collect use separate
 escapes. The driver collects fences in order before releasing the target. Use `--require-native` on a
 matching guest and host capture to verify the ten solid triangles. Use
-`--require-queue` for the batched transport. See the [two-texture and
+`--require-queue` for the batched transport. See the [texture and
 queue workload](MULTITEXTURE.md) for the extended profile.
 The regular driver retains its existing CPU rendering path. Use
 `--require-linear` to verify the separate software texture sampler.

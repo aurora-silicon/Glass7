@@ -186,18 +186,11 @@ typedef struct {
     BOOLEAN      is_um;
 } G7_INDEX_STATE;
 
-typedef struct G7_PIXEL_SHADER {
-    struct G7_PIXEL_SHADER *next;
-    UINT words;
-    UINT code[];
-} G7_PIXEL_SHADER;
-
 #ifdef G7_LAB_PS20
 #define G7_VS_OUT_POS         (1u << 0u)
 #define G7_VS_OUT_COLOR0      (1u << 1u)
 #define G7_VS_OUT_TEX0        (1u << 2u)
-#define G7_VS_OUT_TEX1        (1u << 3u)
-#define G7_VS_OUT_FOG         (1u << 4u)
+#define G7_VS_OUT_FOG         (1u << 10u)
 
 typedef struct {
     UCHAR   usage;
@@ -211,18 +204,21 @@ typedef struct {
     FLOAT val[4];
 } G7_VS_DEF;
 
+#include "umd_sm2.h"
+
 typedef struct G7_VERTEX_SHADER {
-    UINT                     magic;
+    UINT magic;
     struct G7_VERTEX_SHADER *next;
-    UINT                     words;
-    UINT                     dcl_mask;
-    UINT                     def_count;
-    UINT                     output_mask;
-    G7_VS_DCL                dcls[G7_MAX_VS_INPUTS];
-    G7_VS_DEF                defs[G7_MAX_VS_DEFS];
-    UINT                     code[];
+    G7_SM2_PROGRAM program;
 } G7_VERTEX_SHADER;
 #endif
+
+typedef struct G7_PIXEL_SHADER {
+    struct G7_PIXEL_SHADER *next;
+#ifdef G7_LAB_PS20
+    G7_SM2_PROGRAM program;
+#endif
+} G7_PIXEL_SHADER;
 
 typedef struct {
     G7_PIXEL_SHADER *ps;

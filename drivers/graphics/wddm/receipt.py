@@ -255,12 +255,14 @@ def check(guest, bench=None, board=None, previous=None, *, native=False, require
                   d3d9_hal=flag("d3d9_hal_ok"), d3d9ex=flag("d3d9ex_ok"),
                   glass_verified=glass[0].endswith("verified=1"),
                   guest_sha256=hashlib.sha256(raw).hexdigest())
-    for tag in ("multi_ff", "multi_ps", "grid"):
+    for tag in ("multi_ff", "multi_ps", "eight_ff", "eight_ps", "packed", "stretch", "grid"):
         rows = [line for line in lines if line.startswith(f"D3DCHECK {tag} ")]
         if rows:
             require(len(rows) == 1, f"duplicate {tag} probe")
-            step = "" if tag == "grid" else " step=8"
-            result[tag + "_verified"] = rows[0] == f"D3DCHECK {tag} hr=0x00000000{step} matched=16384"
+            step = "" if tag in ("grid", "packed", "stretch") else " step=8"
+            result[tag + "_verified"] = (
+                lines.index(outcome) < lines.index(rows[0]) < versions[1] and
+                rows[0] == f"D3DCHECK {tag} hr=0x00000000{step} matched=16384")
     # Older trial media reported just two summary flags. Keep those receipts
     # readable, but require independent device, pixel and present evidence
     # before allowing a Direct3D or Aero qualification.
@@ -462,6 +464,8 @@ if __name__ == "__main__":
                         help="require verified batched native queue submissions")
     parser.add_argument("--require-combined", action="store_true",
                         help="require physical GPU queue and verified desktop conversion in the same boot")
+    parser.add_argument("--require-packed", action="store_true", help="require packed input and bilinear stretch readbacks")
+    parser.add_argument("--require-eight", action="store_true", help="require all eight texture stages and samplers")
     parser.add_argument("--require-stress", action="store_true",
                         help="require complete Windows readback of both two-texture paths and the grid")
     parser.add_argument("--require-depth", action="store_true", help="require all nine depth/stencil samples")
@@ -485,6 +489,15 @@ if __name__ == "__main__":
             result["passed"] &= result.get("direct3d", {}).get("passed", False)
         if args.require_depth:
             result["passed"] &= result.get("direct3d", {}).get("depth_verified", False)
+        if args.require_packed:
+            result["passed"] &= (result.get("direct3d", {}).get("passed", False) and
+                                 all(result.get(tag + "_verified") for tag in ("packed", "stretch")))
+        if args.require_eight:
+            direct = result.get("direct3d", {})
+            limits = direct.get("texture_limits", {})
+            result["passed"] &= (direct.get("passed", False) and
+                                 all(limits.get(k, 0) >= 8 for k in ("stages", "textures")) and
+                                 all(result.get(tag + "_verified") for tag in ("eight_ff", "eight_ps")))
         if args.require_stress:
             result["passed"] &= all(result.get(tag + "_verified") for tag in ("multi_ff", "multi_ps", "grid"))
         if args.require_linear:

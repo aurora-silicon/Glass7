@@ -198,21 +198,24 @@ static void g7_umd_fill_d3d9_caps(D3DCAPS9 *c) {
     /* The regular build relies on Windows software vertex processing. */
     c->VertexShaderVersion = D3DVS_VERSION(0u, 0u);
     c->MaxVertexShaderConst = 0u;
+    c->StretchRectFilterCaps = D3DPTFILTERCAPS_MINFPOINT | D3DPTFILTERCAPS_MAGFPOINT;
 #ifdef G7_LAB_PS20
-    /* Only enable in the dedicated PS20 shader lab. Both the bounded vs_2_0
-       and ps_2_0 interpreters reject unsupported programs at creation; HW
+    /* The PS20 profile compiles vs_2_0 and ps_2_0 to typed instructions.
+       It rejects unsupported programs when creating the shader. Hardware
        vertex processing is enabled for bounded transformed draws (vs_2_0
        and unlit fixed-function world/view/projection) without claiming
        PUREDEVICE, fixed-function lighting, user clip planes, vertex blending,
        nested or dynamic flow control, relative addressing, or vertex textures.
-       Linear filtering is implemented for supported 2D XRGB/ARGB textures;
+       Linear and 2x anisotropic minification filtering are implemented for
+       supported 2D XRGB/ARGB textures across all 8 stages/samplers; bilinear
+       StretchRect/Blt filtering, Gouraud-interpolated vertex fog,
        depth/stencil testing (D24S8/D24X8/D16/D16_LOCKABLE), depth bias,
        two-sided stencil, perspective-correct interpolation, separate alpha
        blend, and blend factor are genuinely implemented in software.
-       W-buffer, mip, cube, volume, vertex-texture, and
-       StretchRect linear filter caps remain disabled. */
+       W-buffer, specular Gouraud, fullscreen gamma, extra FL 9_1
+       formats, mip, cube, volume, and vertex-texture caps remain disabled. */
     c->DevCaps |= D3DDEVCAPS_HWTRANSFORMANDLIGHT;
-    c->FVFCaps = 2u | D3DFVFCAPS_DONOTSTRIPELEMENTS;
+    c->FVFCaps = G7_MAX_TEX_STAGES | D3DFVFCAPS_DONOTSTRIPELEMENTS;
     c->VertexShaderVersion = D3DVS_VERSION(2u, 0u);
     c->MaxVertexShaderConst = G7_MAX_VS_CONSTS;
     c->VS20Caps.Caps = 0u;
@@ -228,6 +231,7 @@ static void g7_umd_fill_d3d9_caps(D3DCAPS9 *c) {
                      D3DPRASTERCAPS_SLOPESCALEDEPTHBIAS |
                      D3DPRASTERCAPS_COLORPERSPECTIVE |
                      D3DPRASTERCAPS_MIPMAPLODBIAS;
+    c->ShadeCaps |= D3DPSHADECAPS_FOGGOURAUD;
     c->ZCmpCaps = D3DPCMPCAPS_NEVER |
                   D3DPCMPCAPS_LESS |
                   D3DPCMPCAPS_EQUAL |
@@ -245,7 +249,8 @@ static void g7_umd_fill_d3d9_caps(D3DCAPS9 *c) {
                      D3DSTENCILCAPS_INCR |
                      D3DSTENCILCAPS_DECR |
                      D3DSTENCILCAPS_TWOSIDED;
-    c->LineCaps |= D3DLINECAPS_ZTEST;
+    c->LineCaps |= D3DLINECAPS_ZTEST |
+                   D3DLINECAPS_FOG;
     c->SrcBlendCaps |= D3DPBLENDCAPS_SRCALPHASAT |
                        D3DPBLENDCAPS_BLENDFACTOR;
     c->DestBlendCaps = c->SrcBlendCaps;
@@ -253,12 +258,15 @@ static void g7_umd_fill_d3d9_caps(D3DCAPS9 *c) {
     c->MaxAnisotropy = 2u;
     c->RasterCaps |= D3DPRASTERCAPS_ANISOTROPY;
     c->TextureFilterCaps |= D3DPTFILTERCAPS_MINFANISOTROPIC;
+    c->StretchRectFilterCaps |= D3DPTFILTERCAPS_MINFLINEAR |
+                                D3DPTFILTERCAPS_MAGFLINEAR;
     c->PixelShaderVersion = D3DPS_VERSION(2u, 0u);
     c->PixelShader1xMaxValue = 8.0f;
     c->PS20Caps.NumTemps = D3DPS20_MIN_NUMTEMPS;
     c->PS20Caps.NumInstructionSlots = D3DPS20_MIN_NUMINSTRUCTIONSLOTS;
-    c->MaxTextureBlendStages = 2u;
-    c->MaxSimultaneousTextures = 2u;
+    c->MaxPShaderInstructionsExecuted = 256u;
+    c->MaxTextureBlendStages = G7_MAX_TEX_STAGES;
+    c->MaxSimultaneousTextures = G7_MAX_TEX_STAGES;
     c->TextureFilterCaps |= D3DPTFILTERCAPS_MINFLINEAR |
                             D3DPTFILTERCAPS_MAGFLINEAR;
 #else
@@ -273,9 +281,10 @@ static void g7_umd_fill_d3d9_caps(D3DCAPS9 *c) {
     c->MasterAdapterOrdinal = 0u;
     c->AdapterOrdinalInGroup = 0u;
     c->NumberOfAdaptersInGroup = 1u;
-    c->DeclTypes = 0u;
+#ifdef G7_LAB_PS20
+    c->DeclTypes = D3DDTCAPS_UBYTE4 | D3DDTCAPS_UBYTE4N | D3DDTCAPS_SHORT2N | D3DDTCAPS_SHORT4N;
+#endif
     c->NumSimultaneousRTs = 1u;
-    c->StretchRectFilterCaps = D3DPTFILTERCAPS_MINFPOINT | D3DPTFILTERCAPS_MAGFPOINT;
 }
 
 static HRESULT APIENTRY G7UmdGetCaps(HANDLE hAdapter, CONST D3DDDIARG_GETCAPS *pData) {

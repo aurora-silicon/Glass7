@@ -29,7 +29,7 @@ if the separate G7D3D program passes.
 | Stub `S_OK`, no-op Clear/Draw, bbox fill, R/B swap, or stale backbuffer | A stub UMD can return `S_OK` without drawing; BGRA/RGBA swaps invert red/blue; a broken rasterizer can fill the bounding box or leave the previous frame intact. | Use asymmetric colors (`R != G != B`) and two distinct clockwise screen-space triangles: D3D9 clears to `0x102030` and draws upper-right (`y < x`) in `0xE03020`; D3D9Ex clears to `0x182838` and draws lower-left (`y > x`) in `0xE0A020`. Read back 4 points (outside bbox, 2 interior points >= 12 px from edges, 1 point inside bbox but outside hypotenuse) via `GetRenderTargetData` BEFORE `Present`/`PresentEx`, logging sampled hex RGB values and exact per-stage HRESULTs. Even if `DrawPrimitiveUP` fails, still attempt readback to separate Clear vs Draw failures. |
 | Unattempted status mistaken for `S_OK` | Zero-initialized `HRESULT`/`NTSTATUS` fields print `0x00000000` (`S_OK` / `STATUS_SUCCESS`) even when skipped. | Initialize every `*_hr` and `*_nt` field to `0xFFFFFFFF` and overwrite it only when the API is actually invoked. |
 | Aero Basic or opaque DWM mistaken for Aero Glass, or post-Present DWM crash | `aero.msstyles` works without DWM; DWM can run opaque (`opq=1`); a driver reset during `Present` can silently disable DWM; an overlapping window can occlude a glass check. | Check UxTheme (`aero.msstyles`), DWM composition, NC rendering, extended/caption bounds, colorization + `opq`, and timing/`DwmFlush` separately. When `en=1 && opq=0 && theme_active=1`, run a bounded non-activating two-window extended-frame glass check verifying `WindowFromPoint == front` (reporting `occ=1` if covered, never capturing desktop content) and Red->Blue->Red delta > 8. Re-query `DwmIsCompositionEnabled` after D3D9/9Ex Present (`dwm_post`). |
-| Mid-run crash, COM1 buffer overflow, or hung driver call | Buffered output loses every HRESULT on crash/hang; oversized logs overrun serial buffers; deadlocked UMD calls stall automated E2E runs. | Write and flush each line immediately as each step completes; enforce a hard 3,072-byte output cap (`<= 180` chars/line); run a `KERNEL32` watchdog thread (default 8,000 ms, bounded 1,000–15,000 ms by default, up to 90,000 ms for the queue workload) that logs `D3DCHECK timeout` with the active step name and terminates cleanly. |
+| Mid-run crash, COM1 buffer overflow, or hung driver call | Buffered output loses every HRESULT on crash/hang; oversized logs overrun serial buffers; deadlocked UMD calls stall automated E2E runs. | Write and flush each line immediately as each step completes; enforce a hard 4,096-byte output cap (`<= 180` chars/line); run a `KERNEL32` watchdog thread (default 8,000 ms, bounded 1,000–15,000 ms by default, up to 90,000 ms for the queue workload) that logs `D3DCHECK timeout` with the active step name and terminates cleanly. |
 | Unintended system modification or private data leakage | Changing DWM/display/registry state contaminates the guest; emitting file paths, LUIDs, usernames, or desktop pixels leaks identifiers. | Keep the default probe read-only. Only the explicit lab flag may request composition. Sanitize driver names, compare LUIDs in memory and sample only our own windows. |
 
 ## Build (macOS host via MinGW-w64)
@@ -84,7 +84,7 @@ Optional CLI flags (accept `--flag` or `/flag`, case-insensitive):
 | `--require-hw-vp` | Require hardware vertex processing (`vp=hw`) on both D3D9 and D3D9Ex for exit code `0`. |
 | `--allow-sw` | Allow non-WDDM / app-local / software-fallback `d3d9=1` to exit `0` (for software-DLL diagnostics). |
 | `--no-glass` | Skip the live two-window glass transparency check (read-only DWM/UxTheme queries still run). |
-| `--queue-stress` | Exercise two fixed-function and shader texture inputs and the 2,048-triangle grid on the Ex device. Pair with [receipt verification](MULTITEXTURE.md). |
+| `--queue-stress` | Exercise two and eight texture inputs, packed vertex inputs, linear stretch, and the 2,048-triangle grid on the Ex device. Pair with [receipt verification](MULTITEXTURE.md). |
 | `--timeout:<ms>` / `--timeout=<ms>` | Override watchdog runtime budget (`1000..15000` ms, up to `90000` with `--queue-stress`, default `8000` ms). |
 
 ### Exit codes
@@ -102,7 +102,7 @@ Optional CLI flags (accept `--flag` or `/flag`, case-insensitive):
 ## Machine-readable stdout protocol
 
 Every emitted line is strictly printable ASCII, terminated by `\r\n`,
-`<= 180` bytes per line, total output strictly capped at `<= 3072` bytes
+`<= 180` bytes per line, total output strictly capped at `<= 4096` bytes
 (the PS20 composition run uses about 2,900 bytes). Each line is flushed
 immediately upon step completion so partial runs preserve all prior results.
 
