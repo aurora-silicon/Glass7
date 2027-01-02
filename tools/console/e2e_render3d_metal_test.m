@@ -290,7 +290,7 @@ int main(int argc, char **argv)
 
         g7_r3d_host_ops ops = { &ram, mock_guest_read, mock_guest_write, mock_sync_2d };
 
-        /* Verify default SM3-masked caps (0x17F) and opt-in SM3 caps (0x1FF). */
+        /* Verify default SM3+SHARED_VM-masked caps (0x07F) and opt-in SM3 caps (0x0FF). */
         const char *orig_sm3_env = getenv("G7_3D_ENABLE_SM3");
         NSString *saved_sm3_env = orig_sm3_env ? [NSString stringWithUTF8String:orig_sm3_env] : nil;
 
@@ -322,11 +322,12 @@ int main(int argc, char **argv)
         uint32_t reg_ver    = g7_r3d_bar2_mmio(&g_bar2, G7_3D_REG_VERSION, 0, 0);
         uint32_t reg_caps   = g7_r3d_bar2_mmio(&g_bar2, G7_3D_REG_CAPS, 0, 0);
         uint32_t reg_status = g7_r3d_bar2_mmio(&g_bar2, G7_3D_REG_STATUS, 0, 0);
-        const uint32_t expected_default_caps = G7_3D_CAPS_ALL_V2 & ~G7_3D_CAP_SM3_DYNAMIC;
+        const uint32_t expected_optin_caps = G7_3D_CAPS_ALL_V2 & ~G7_3D_CAP_SHARED_VM_WITH_2D;
+        const uint32_t expected_default_caps = expected_optin_caps & ~G7_3D_CAP_SM3_DYNAMIC;
         BOOL bar2_ok = (reg_id == G7_3D_ID &&
                         reg_ver == G7_3D_VERSION &&
                         reg_caps == expected_default_caps &&
-                        optin_caps == G7_3D_CAPS_ALL_V2 &&
+                        optin_caps == expected_optin_caps &&
                         reg_status == G7_3D_STATUS_IDLE);
 
         g7_r3d_metal_stats init_stats;

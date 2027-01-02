@@ -116,6 +116,22 @@ static HRESULT umd_flush_gpu(G7_DEVICE *dev) {
     return hr;
 }
 
+static void umd_r3d_invalidate_dst_alloc(G7_DEVICE *dev, D3DKMT_HANDLE dst_alloc) {
+    if (!dev || !dev->r3d.caps || !dst_alloc)
+        return;
+    if (dev->r3d.bound_rt_alloc == dst_alloc)
+        dev->r3d.bound_rt_alloc = 0u;
+    for (G7_RESOURCE *r = dev->resources; r; r = r->next) {
+        for (UINT k = 0u; k < r->surf_count; ++k) {
+            if (r->subs[k].has_km_alloc && r->subs[k].hAllocation == dst_alloc) {
+                r->subs[k].r3d_cpu_dirty = TRUE;
+                r->subs[k].r3d_gpu_dirty = FALSE;
+                r->r3d_cpu_ver++;
+            }
+        }
+    }
+}
+
 static HRESULT umd_accel2d_emit_op(G7_DEVICE *dev,
                                    D3DKMT_HANDLE src_alloc,
                                    D3DKMT_HANDLE dst_alloc,
@@ -214,6 +230,7 @@ static HRESULT umd_accel2d_emit_op(G7_DEVICE *dev,
 
     dev->accel2d_batch.op_count++;
     dev->accel2d_batch.op_bytes += op_size;
+    umd_r3d_invalidate_dst_alloc(dev, dst_alloc);
     /* Prefer an owned, lockable allocation for subsequent D3DQUERYTYPE_EVENT
      * VidSch fence waits; opened_shared targets cannot be locked in a non-owner. */
     {
@@ -360,15 +377,19 @@ static HRESULT umd_accel2d_emit_solid_rect(G7_DEVICE *dev,
 
 static HRESULT umd_accel2d_emit_stretch(G7_DEVICE *dev,
                                         G7_RESOURCE *src,
+                                        UINT src_sub_idx,
                                         G7_RESOURCE *dst,
+                                        UINT dst_sub_idx,
                                         RECT sr,
                                         RECT dr,
                                         BOOLEAN linear,
                                         BOOLEAN mirror_x,
                                         BOOLEAN mirror_y,
                                         BOOLEAN flush_now) {
-    G7_SUBRES *ss = &src->subs[0];
-    G7_SUBRES *ds = &dst->subs[0];
+    if (src_sub_idx >= src->surf_count || dst_sub_idx >= dst->surf_count)
+        return E_INVALIDARG;
+    G7_SUBRES *ss = &src->subs[src_sub_idx];
+    G7_SUBRES *ds = &dst->subs[dst_sub_idx];
     if (sr.left < 0 || sr.top < 0 || sr.right <= sr.left || sr.bottom <= sr.top)
         return E_INVALIDARG;
     if (dr.left < 0 || dr.top < 0 || dr.right <= dr.left || dr.bottom <= dr.top)
@@ -535,6 +556,7 @@ static HRESULT umd_submit_km_blt_1to1(G7_DEVICE *dev,
         dev->pending_blts.force_opaque = force_opaque;
     }
     dev->pending_blts.rects[dev->pending_blts.rect_count++] = *rect;
+    umd_r3d_invalidate_dst_alloc(dev, dst_alloc);
 
     if (flush_now || dev->pending_blts.rect_count >= max_rects)
         return umd_flush_pending_blts(dev);
@@ -1884,13 +1906,19 @@ static HRESULT APIENTRY G7UmdPresent(HANDLE hDevice, CONST D3DDDIARG_PRESENT *pD
 #ifdef G7_LAB_PS20
     /* With G7_2D_CAP_ZEROCOPY_SCANOUT, per-batch SYNC_AFTER is omitted on
      * Primary VRAM draws and FlipOnVSyncMmIo=1 flips run SetVidPnSourceAddress
-     * at DIRQL (where KMD cannot issue SYNC_TO_CPU). Sync the flipped primary
-     * back to BAR0 VRAM once per flip here at PASSIVE_LEVEL so direct Win32k/GDI
-     * screen reads (GetPixel(GetDC(NULL))) stay coherent while G7PresentFrame
-     * continues scanning out zero-copy from the GPU-resident primary slot. */
+     * at DIRQL (where KMD cannot issue SYNC_TO_CPU). On compact modes
+     * (<= 1280x1024, e.g. 800x600 GDI/GetPixel verification), sync the flipped
+     * primary back to BAR0 VRAM at PASSIVE_LEVEL so direct Win32k/GDI screen
+     * reads stay coherent. On HiDPI / native panel modes (e.g. 1728x1117 and
+     * 3456x2234, 7.7-30.9 MiB/frame), skip the synchronous per-flip readback
+     * stall so Direct-to-GOP Zero-Copy flips stay zero-stall at 60-120 Hz;
+     * explicit G7UmdLock still syncs on demand. */
     if (src_res && h_src != 0u && h_dst == 0u && pData->Flags.Flip &&
         (dev->accel2d_caps & G7_2D_CAP_ZEROCOPY_SCANOUT) != 0u) {
-        umd_accel2d_prepare_subres(dev, src_res, pData->SrcSubResourceIndex);
+        G7_SUBRES *flip_sub = &src_res->subs[pData->SrcSubResourceIndex];
+        if (flip_sub->width <= 1280u && flip_sub->height <= 1024u) {
+            umd_accel2d_prepare_subres(dev, src_res, pData->SrcSubResourceIndex);
+        }
     }
 #endif
 
@@ -1947,21 +1975,26 @@ static HRESULT APIENTRY G7UmdColorFill(HANDLE hDevice, CONST D3DDDIARG_COLORFILL
 #ifdef G7_LAB_PS20
     if (!umd_is_rt_format(res->format))
         return D3DDDIERR_NOTAVAILABLE;
-    if (umd_is_color32_format(res->format) &&
-        (dev->accel2d_caps & G7_2D_CAP_QUAD2D) != 0u && pData->SubResourceIndex == 0u &&
-        res->subs[0].has_km_alloc && !res->subs[0].app_locked &&
-        !(res->subs[0].width == 128u && res->subs[0].height == 128u)) {
-        RECT clipped;
-        if (umd_clip_rect(pData->DstRect, 0, 0, (LONG)res->subs[0].width,
-                          (LONG)res->subs[0].height, &clipped)) {
-            HRESULT hr2d = umd_accel2d_emit_solid_rect(
-                dev, res->subs[0].hAllocation,
-                (res->format == D3DDDIFMT_X8R8G8B8) ? TRUE : FALSE,
-                clipped, (UINT32)pData->Color);
-            if (SUCCEEDED(hr2d))
+    {
+        G7_SUBRES *sub = &res->subs[pData->SubResourceIndex];
+        if (umd_is_color32_format(res->format) &&
+            !res->is_cubemap && !res->is_volume &&
+            (dev->accel2d_caps & G7_2D_CAP_QUAD2D) != 0u &&
+            pData->SubResourceIndex < res->surf_count &&
+            sub->has_km_alloc && !sub->app_locked &&
+            !(sub->width == 128u && sub->height == 128u)) {
+            RECT clipped;
+            if (umd_clip_rect(pData->DstRect, 0, 0, (LONG)sub->width,
+                              (LONG)sub->height, &clipped)) {
+                HRESULT hr2d = umd_accel2d_emit_solid_rect(
+                    dev, sub->hAllocation,
+                    (res->format == D3DDDIFMT_X8R8G8B8) ? TRUE : FALSE,
+                    clipped, (UINT32)pData->Color);
+                if (SUCCEEDED(hr2d))
+                    return S_OK;
+            } else {
                 return S_OK;
-        } else {
-            return S_OK;
+            }
         }
     }
 #endif
@@ -2102,11 +2135,14 @@ static HRESULT APIENTRY G7UmdClear(HANDLE hDevice, CONST D3DDDIARG_CLEAR *pData,
     }
 
     if (clear_color) {
+        G7_SUBRES *rt_sub = &dev->rt0->subs[dev->rt0_sub];
         if (umd_is_color32_format(dev->rt0->format) &&
-            (dev->accel2d_caps & G7_2D_CAP_QUAD2D) != 0u && dev->rt0_sub == 0u &&
-            dev->rt0->subs[0].has_km_alloc && !dev->rt0->subs[0].app_locked &&
-            !(dev->rt0->subs[0].width == 128u && dev->rt0->subs[0].height == 128u)) {
-            RECT bounds = { 0, 0, (LONG)dev->rt0->subs[0].width, (LONG)dev->rt0->subs[0].height };
+            !dev->rt0->is_cubemap && !dev->rt0->is_volume &&
+            (dev->accel2d_caps & G7_2D_CAP_QUAD2D) != 0u &&
+            dev->rt0_sub < dev->rt0->surf_count &&
+            rt_sub->has_km_alloc && !rt_sub->app_locked &&
+            !(rt_sub->width == 128u && rt_sub->height == 128u)) {
+            RECT bounds = { 0, 0, (LONG)rt_sub->width, (LONG)rt_sub->height };
             BOOLEAN non_empty = TRUE;
             if (dev->state.has_viewport) {
                 RECT vp = {
@@ -2115,8 +2151,8 @@ static HRESULT APIENTRY G7UmdClear(HANDLE hDevice, CONST D3DDDIARG_CLEAR *pData,
                     (LONG)(dev->state.viewport.X + dev->state.viewport.Width),
                     (LONG)(dev->state.viewport.Y + dev->state.viewport.Height),
                 };
-                non_empty = umd_clip_rect(vp, 0, 0, (LONG)dev->rt0->subs[0].width,
-                                          (LONG)dev->rt0->subs[0].height, &bounds);
+                non_empty = umd_clip_rect(vp, 0, 0, (LONG)rt_sub->width,
+                                          (LONG)rt_sub->height, &bounds);
             }
             if (non_empty && dev->state.rs[D3DDDIRS_SCISSORTESTENABLE] && dev->state.has_scissor) {
                 non_empty = umd_clip_rect(dev->state.scissor, bounds.left, bounds.top,
@@ -2127,7 +2163,7 @@ static HRESULT APIENTRY G7UmdClear(HANDLE hDevice, CONST D3DDDIARG_CLEAR *pData,
                 BOOLEAN is_xrgb = (dev->rt0->format == D3DDDIFMT_X8R8G8B8) ? TRUE : FALSE;
                 UINT32 color = (UINT32)pData->FillColor;
                 if (NumRect == 0u || !pRect) {
-                    if (FAILED(umd_accel2d_emit_solid_rect(dev, dev->rt0->subs[0].hAllocation,
+                    if (FAILED(umd_accel2d_emit_solid_rect(dev, rt_sub->hAllocation,
                                                            is_xrgb, bounds, color)))
                         gpu_ok = FALSE;
                 } else {
@@ -2135,7 +2171,7 @@ static HRESULT APIENTRY G7UmdClear(HANDLE hDevice, CONST D3DDDIARG_CLEAR *pData,
                         RECT r;
                         if (umd_clip_rect(pRect[i], bounds.left, bounds.top,
                                           bounds.right, bounds.bottom, &r)) {
-                            if (FAILED(umd_accel2d_emit_solid_rect(dev, dev->rt0->subs[0].hAllocation,
+                            if (FAILED(umd_accel2d_emit_solid_rect(dev, rt_sub->hAllocation,
                                                                    is_xrgb, r, color))) {
                                 gpu_ok = FALSE;
                                 break;
@@ -3095,25 +3131,31 @@ static HRESULT APIENTRY G7UmdBlt(HANDLE hDevice, CONST D3DDDIARG_BLT *pData) {
                               pData->Flags.EndPresentToDwm)
                                  ? TRUE
                                  : FALSE;
-    if ((dev->accel2d_caps & G7_2D_CAP_BLT) != 0u &&
-        !src->is_depth_stencil && !dst->is_depth_stencil &&
-        !src->is_cubemap && !dst->is_cubemap &&
-        umd_is_color32_format(src->format) && umd_is_color32_format(dst->format) &&
-        pData->SrcSubResourceIndex == 0u && pData->DstSubResourceIndex == 0u &&
-        src->subs[0].has_km_alloc && dst->subs[0].has_km_alloc &&
-        !src->subs[0].app_locked && !dst->subs[0].app_locked &&
-        !pData->Flags.SrcColorKey) {
-        BOOLEAN flush_now = present_to_dwm
-                                ? (pData->Flags.EndPresentToDwm ? TRUE : FALSE)
-                                : ((src->opened_shared || dst->opened_shared) ? TRUE : FALSE);
-        HRESULT hr2d = umd_accel2d_emit_stretch(
-            dev, src, dst, pData->SrcRect, pData->DstRect,
-            linear,
-            pData->Flags.MirrorLeftRight ? TRUE : FALSE,
-            pData->Flags.MirrorUpDown ? TRUE : FALSE,
-            flush_now);
-        if (SUCCEEDED(hr2d) || hr2d == E_INVALIDARG)
-            return hr2d;
+    {
+        G7_SUBRES *src_sub = &src->subs[pData->SrcSubResourceIndex];
+        G7_SUBRES *dst_sub = &dst->subs[pData->DstSubResourceIndex];
+        if ((dev->accel2d_caps & G7_2D_CAP_BLT) != 0u &&
+            !src->is_depth_stencil && !dst->is_depth_stencil &&
+            !src->is_cubemap && !dst->is_cubemap &&
+            !src->is_volume && !dst->is_volume &&
+            umd_is_color32_format(src->format) && umd_is_color32_format(dst->format) &&
+            src_sub->has_km_alloc && dst_sub->has_km_alloc &&
+            !src_sub->app_locked && !dst_sub->app_locked &&
+            !pData->Flags.SrcColorKey) {
+            BOOLEAN flush_now = present_to_dwm
+                                    ? (pData->Flags.EndPresentToDwm ? TRUE : FALSE)
+                                    : ((src->opened_shared || dst->opened_shared) ? TRUE : FALSE);
+            HRESULT hr2d = umd_accel2d_emit_stretch(
+                dev, src, pData->SrcSubResourceIndex,
+                dst, pData->DstSubResourceIndex,
+                pData->SrcRect, pData->DstRect,
+                linear,
+                pData->Flags.MirrorLeftRight ? TRUE : FALSE,
+                pData->Flags.MirrorUpDown ? TRUE : FALSE,
+                flush_now);
+            if (SUCCEEDED(hr2d) || hr2d == E_INVALIDARG)
+                return hr2d;
+        }
     }
     BOOLEAN needs_km_blt = (present_to_dwm || src->opened_shared || dst->opened_shared)
                                ? TRUE

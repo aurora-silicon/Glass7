@@ -42,38 +42,65 @@ def catalog(folder, files=FILES):
     )
 
 
-def _apply_d3d10_ogl_inf(text):
-    text = text.replace(
-        "g7umd.dll=1\n",
-        "g7umd.dll=1\ng7umd10.dll=1\ng7ogl.dll=1\n",
-        1,
-    )
-    text = text.replace(
-        "g7umd.dll,,,0x100\n",
-        "g7umd.dll,,,0x100\ng7umd10.dll,,,0x100\ng7ogl.dll,,,0x100\n",
-        1,
-    )
-    text = text.replace(
-        "HKR,,InstalledDisplayDrivers,0x00010000,g7umd\n",
-        "HKR,,InstalledDisplayDrivers,0x00010000,g7umd,g7umd10,g7umd10\n",
-        1,
-    )
-    text = text.replace(
-        "HKR,,UserModeDriverName,0x00010000,g7umd.dll\n",
-        "HKR,,UserModeDriverName,0x00010000,g7umd.dll,g7umd10.dll,g7umd10.dll\n"
-        "HKR,,OpenGLDriverName,0x00010000,g7ogl.dll\n"
-        "HKR,,OpenGLVersion,0x00010001,0x00000001\n"
-        "HKR,,OpenGLFlags,0x00010001,0x00000003\n",
-        1,
-    )
+def _apply_optional_inf(text, *, with_d3d10=False, with_ogl=False):
+    extra_src = []
+    extra_copy = []
+    if with_d3d10:
+        extra_src.append("g7umd10.dll=1\n")
+        extra_copy.append("g7umd10.dll,,,0x100\n")
+    if with_ogl:
+        extra_src.append("g7ogl.dll=1\n")
+        extra_copy.append("g7ogl.dll,,,0x100\n")
+    if extra_src:
+        text = text.replace(
+            "g7umd.dll=1\n",
+            "g7umd.dll=1\n" + "".join(extra_src),
+            1,
+        )
+        text = text.replace(
+            "g7umd.dll,,,0x100\n",
+            "g7umd.dll,,,0x100\n" + "".join(extra_copy),
+            1,
+        )
+    if with_d3d10:
+        text = text.replace(
+            "HKR,,InstalledDisplayDrivers,0x00010000,g7umd\n",
+            "HKR,,InstalledDisplayDrivers,0x00010000,g7umd,g7umd10,g7umd10\n",
+            1,
+        )
+    if with_d3d10 or with_ogl:
+        umd_line = (
+            "HKR,,UserModeDriverName,0x00010000,g7umd.dll,g7umd10.dll,g7umd10.dll\n"
+            if with_d3d10
+            else "HKR,,UserModeDriverName,0x00010000,g7umd.dll\n"
+        )
+        ogl_lines = (
+            "HKR,,OpenGLDriverName,0x00010000,g7ogl.dll\n"
+            "HKR,,OpenGLVersion,0x00010001,0x00000001\n"
+            "HKR,,OpenGLFlags,0x00010001,0x00000003\n"
+            if with_ogl
+            else ""
+        )
+        text = text.replace(
+            "HKR,,UserModeDriverName,0x00010000,g7umd.dll\n",
+            umd_line + ogl_lines,
+            1,
+        )
     return text
 
 
+def _apply_d3d10_ogl_inf(text):
+    return _apply_optional_inf(text, with_d3d10=True, with_ogl=True)
+
+
 def sign_media(out, work, panel, ps20, stress=False, aero=False, with_d3d10_ogl=False,
+               with_d3d10=False, with_ogl=False,
                driver_dir=None, d3dcheck_path=None, d3d10_dir=None, opengl_dir=None):
     # Shared NT 6.0-6.3 signing: SHA-1 cert + dual SHA-1/SHA-256 PE signatures
     # work on unpatched Vista/Win7 SP1 as well as Windows 8.1 Update. Only
     # public material goes on the CD. Do not retain a reusable signing key.
+    use_d3d10 = bool(with_d3d10 or with_d3d10_ogl)
+    use_ogl = bool(with_ogl or with_d3d10_ogl)
     pem, key, cert = work / "lab.pem", work / "lab.key", out / "lab.cer"
     subprocess.run([
         "openssl", "req", "-new", "-x509", "-newkey", "rsa:2048", "-nodes",
@@ -89,19 +116,24 @@ def sign_media(out, work, panel, ps20, stress=False, aero=False, with_d3d10_ogl=
         "wddm" + ("-panel" if panel else "") + ("-ps20" if ps20 else "")
     )
     pkg_sources = [(name, driver / name) for name in FILES]
-    if with_d3d10_ogl:
+    if use_d3d10:
         d10_path = (Path(d3d10_dir) if d3d10_dir else binaries / "d3d10") / "g7umd10.dll"
         if not d10_path.is_file() and (driver / "g7umd10.dll").is_file():
             d10_path = driver / "g7umd10.dll"
+        if not d10_path.is_file():
+            raise FileNotFoundError(
+                f"--with-d3d10 requires g7umd10.dll (not found at {d10_path})"
+            )
+        pkg_sources.append(("g7umd10.dll", d10_path))
+    if use_ogl:
         ogl_path = (Path(opengl_dir) if opengl_dir else binaries / "opengl") / "g7ogl.dll"
         if not ogl_path.is_file() and (driver / "g7ogl.dll").is_file():
             ogl_path = driver / "g7ogl.dll"
-        for opt_name, opt_path in (("g7umd10.dll", d10_path), ("g7ogl.dll", ogl_path)):
-            if not opt_path.is_file():
-                raise FileNotFoundError(
-                    f"--with-d3d10-ogl requires {opt_name} (not found at {opt_path})"
-                )
-            pkg_sources.append((opt_name, opt_path))
+        if not ogl_path.is_file():
+            raise FileNotFoundError(
+                f"--with-ogl requires g7ogl.dll (not found at {ogl_path})"
+            )
+        pkg_sources.append(("g7ogl.dll", ogl_path))
     pkg_files = tuple(name for name, _ in pkg_sources)
     for name, src_path in pkg_sources:
         step1 = work / f"sha1-{name}"
@@ -113,8 +145,8 @@ def sign_media(out, work, panel, ps20, stress=False, aero=False, with_d3d10_ogl=
             if panel:
                 text = text.replace("XResolution,0x00010001,800", "XResolution,0x00010001,1728")
                 text = text.replace("YResolution,0x00010001,600", "YResolution,0x00010001,1117")
-            if with_d3d10_ogl:
-                text = _apply_d3d10_ogl_inf(text)
+            if use_d3d10 or use_ogl:
+                text = _apply_optional_inf(text, with_d3d10=use_d3d10, with_ogl=use_ogl)
         if ps20 and name == "run.cmd":
             text = text.replace("D3DCHECK.EXE --timeout:", "D3DCHECK.EXE --request-composition --timeout:")
             if stress:
@@ -151,6 +183,10 @@ def sign_media(out, work, panel, ps20, stress=False, aero=False, with_d3d10_ogl=
         shutil.copyfile(src_probe, out / name)
     if (binaries / "G7D11.EXE").is_file():
         shutil.copyfile(binaries / "G7D11.EXE", out / "G7D11.EXE")
+    if use_ogl:
+        for extra_exe in ("G7DIAG.EXE", "G7OGLCHECK.EXE"):
+            if (binaries / extra_exe).is_file():
+                shutil.copyfile(binaries / extra_exe, out / extra_exe)
 
 
 def main():
@@ -160,16 +196,20 @@ def main():
     parser.add_argument("--ps20", action="store_true", help="package the PS20=1 experimental shader build")
     parser.add_argument("--queue-stress", action="store_true", help="add large grid and two-texture probes")
     parser.add_argument("--aero", action="store_true", help="run genuine WinSAT DWM assessment and restart uxsms before probing")
+    parser.add_argument("--with-ogl", action="store_true",
+                        help="opt-in: bundle g7ogl.dll + OpenGL registry keys only (safe on Win7; keeps single-entry UserModeDriverName)")
+    parser.add_argument("--with-d3d10", action="store_true",
+                        help="opt-in: bundle g7umd10.dll + 3-entry UserModeDriverName")
     parser.add_argument("--with-d3d10-ogl", action="store_true",
-                        help="opt-in: bundle g7umd10.dll & g7ogl.dll and add 3-entry UserModeDriverName + OpenGLDriverName keys")
+                        help="opt-in alias enabling both --with-d3d10 and --with-ogl")
     parser.add_argument("--driver-dir", type=Path, default=None,
                         help="override directory containing built g7w11.sys and g7umd.dll")
     parser.add_argument("--d3dcheck", type=Path, default=None,
                         help="override path to built D3DCHECK.EXE")
     parser.add_argument("--d3d10-dir", type=Path, default=None,
-                        help="override directory containing built g7umd10.dll (for --with-d3d10-ogl)")
+                        help="override directory containing built g7umd10.dll (for --with-d3d10 / --with-d3d10-ogl)")
     parser.add_argument("--opengl-dir", type=Path, default=None,
-                        help="override directory containing built g7ogl.dll (for --with-d3d10-ogl)")
+                        help="override directory containing built g7ogl.dll (for --with-ogl / --with-d3d10-ogl)")
     args = parser.parse_args()
     if args.queue_stress and not args.ps20:
         parser.error("--queue-stress requires --ps20")
@@ -185,6 +225,8 @@ def main():
     with tempfile.TemporaryDirectory(dir=dest) as temp:
         sign_media(cd, Path(temp), args.panel, args.ps20, args.queue_stress, args.aero,
                    with_d3d10_ogl=args.with_d3d10_ogl,
+                   with_d3d10=args.with_d3d10,
+                   with_ogl=args.with_ogl,
                    driver_dir=args.driver_dir,
                    d3dcheck_path=args.d3dcheck,
                    d3d10_dir=args.d3d10_dir,

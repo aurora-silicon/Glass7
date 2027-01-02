@@ -2014,7 +2014,9 @@ static MTLVertexDescriptor *g7_build_vertex_descriptor(uint32_t decl_mask, uint3
     lruClock = 1u;
     nextShaderUid = 1u;
     curCmdGen = 1u;
-    caps = G7_3D_CAPS_ALL_V2;
+    /* Metal G73D and Metal G72D maintain independent MTLTexture pools; clear
+     * G7_3D_CAP_SHARED_VM_WITH_2D so KMD enforces guest-RAM sync on 2D<->3D. */
+    caps = G7_3D_CAPS_ALL_V2 & ~G7_3D_CAP_SHARED_VM_WITH_2D;
     {
         /* Win7 WinSAT crashes with STATUS_HEAP_CORRUPTION (0xC0000374) when
          * SM 3.0 is advertised; gate G7_3D_CAP_SM3_DYNAMIC behind opt-in env. */
