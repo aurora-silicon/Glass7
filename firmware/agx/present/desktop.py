@@ -585,9 +585,11 @@ def patch_host(overlay, triangle=False, combined=False, accel2d=False, render3d=
                        "  (VOID)QueryAuraCsmCaps (NULL, NULL, NULL);\n"
                        "  CSM_U32 Count = G7PollFirmwareInput (Ctx, Events, MaxEvents);\n",
                        "service idle firmware")
-    if accel2d or render3d:
+    if has_present or accel2d or render3d:
         bsp_disk_done = "    __atomic_store_n (&H->BspDiskReq.State, 2u, __ATOMIC_RELEASE);\n  }\n}\n"
         svc_calls = ""
+        if has_present:
+            svc_calls += "    G7DisplayPromotionPoll (H);\n"
         if accel2d:
             svc_calls += "    G7Accel2dService (H->Machine);\n"
         if render3d:
@@ -617,6 +619,7 @@ def patch_host(overlay, triangle=False, combined=False, accel2d=False, render3d=
             agx.fail(f"upload safety check failed: live {func}() call remained")
     if (text.count("G7AgxSelfTest (H);") != 1 or
             text.count("G7PresentFrame (Host, Pixels, W, H, Pitch)") != int(has_present) or
+            text.count("G7DisplayPromotionPoll (H);") != int(has_present) or
             text.count("G7PresentService ();") != 1 or
             text.count("G7PresentAbort ();") != 1 or
             text.count("G7Accel2dService (H->Machine);") != int(accel2d) or

@@ -12,6 +12,13 @@
 #endif
 #include "accel2d_abi.h"
 
+#ifndef G7_2D_CAP_RAM_STATUS
+#define G7_2D_CAP_RAM_STATUS  (1u << 6)
+#endif
+#ifndef G7_2D_RAM_STATUS_OFF
+#define G7_2D_RAM_STATUS_OFF  0xFF00u
+#endif
+
 static inline CSM_U8 *
 G7Accel2dRamPage (
   const CSM_MACHINE  *M,
@@ -62,6 +69,36 @@ G7Accel2dDescPageValid (
     }
   }
   return CSM_TRUE;
+}
+
+static inline void
+G7Accel2dWriteRamStatus (
+  const CSM_MACHINE  *M,
+  CSM_U64            DescGpa,
+  CSM_U32            DoneSeq,
+  CSM_U32            Status,
+  CSM_U32            LastErr
+  )
+{
+  CSM_U8            *Page15;
+  volatile CSM_U32  *Blk;
+
+  if (!M || DescGpa == 0ULL || (DescGpa & 0xFFFULL) != 0ULL) {
+    return;
+  }
+  Page15 = G7Accel2dRamPage (M, DescGpa + (G7_2D_RAM_STATUS_OFF & ~0xFFFu));
+  if (!Page15) {
+    return;
+  }
+  Blk = (volatile CSM_U32 *)(void *)(Page15 + (G7_2D_RAM_STATUS_OFF & 0xFFFu));
+  Blk[2] = LastErr;
+  Blk[0] = DoneSeq;
+#if defined(__aarch64__) || defined(_M_ARM64)
+  __asm__ volatile ("dmb ishst" ::: "memory");
+#else
+  __atomic_thread_fence (__ATOMIC_RELEASE);
+#endif
+  __atomic_store_n (&Blk[1], Status, __ATOMIC_RELEASE);
 }
 
 static CSM_U32
@@ -140,6 +177,9 @@ G7Accel2dRegister (
       if (Gpa == 0ULL || G7Accel2dDescPageValid (M, Gpa)) {
         A->DescHi  = Value;
         A->DescGpa = Gpa;
+        if (Gpa != 0ULL) {
+          G7Accel2dWriteRamStatus (M, Gpa, __atomic_load_n (&A->DoneSeq, __ATOMIC_ACQUIRE), Status, G7_2D_OK);
+        }
         __atomic_store_n (&A->LastErr, G7_2D_OK, __ATOMIC_RELEASE);
       } else {
         A->DescLo  = 0u;
@@ -157,17 +197,22 @@ G7Accel2dRegister (
     case G7_2D_REG_SYNC_OP:
       A->LastSyncOp = Value;
       if (Value == G7_2D_SYNC_NOP) {
+        G7Accel2dWriteRamStatus (M, A->DescGpa, __atomic_load_n (&A->DoneSeq, __ATOMIC_ACQUIRE), Status, G7_2D_OK);
         __atomic_store_n (&A->LastErr, G7_2D_OK, __ATOMIC_RELEASE);
       } else if (Value >= G7_2D_SYNC_TO_CPU && Value <= G7_2D_SYNC_REGISTER) {
         A->PendingKind    = 2u;
         A->PendingSyncOp  = Value;
         A->PendingSyncArg = A->SyncArg;
         A->PendingDescGpa = A->DescGpa;
+        G7Accel2dWriteRamStatus (M, A->DescGpa, __atomic_load_n (&A->DoneSeq, __ATOMIC_ACQUIRE),
+                                 G7_2D_STATUS_PENDING, __atomic_load_n (&A->LastErr, __ATOMIC_RELAXED));
         __atomic_store_n (&A->Status, G7_2D_STATUS_PENDING, __ATOMIC_RELEASE);
         if (KickOut) {
           *KickOut = CSM_TRUE;
         }
       } else {
+        G7Accel2dWriteRamStatus (M, A->DescGpa, __atomic_load_n (&A->DoneSeq, __ATOMIC_ACQUIRE),
+                                 Status, G7_2D_ERR_ARGUMENT);
         __atomic_store_n (&A->LastErr, G7_2D_ERR_ARGUMENT, __ATOMIC_RELEASE);
       }
       break;
@@ -181,6 +226,7 @@ G7Accel2dRegister (
       if (A->DescGpa == 0ULL) {
         __atomic_store_n (&A->LastErr, G7_2D_ERR_STATE, __ATOMIC_RELEASE);
       } else if (Value != Expected) {
+        G7Accel2dWriteRamStatus (M, A->DescGpa, A->DoneSeq, Status, G7_2D_ERR_ARGUMENT);
         __atomic_store_n (&A->LastErr, G7_2D_ERR_ARGUMENT, __ATOMIC_RELEASE);
       } else if (!G7Accel2dDescPageValid (M, A->DescGpa)) {
         __atomic_store_n (&A->LastErr, G7_2D_ERR_GUEST_MEM, __ATOMIC_RELEASE);
@@ -189,6 +235,8 @@ G7Accel2dRegister (
         A->PendingKind    = 1u;
         A->PendingSeq     = Value;
         A->PendingDescGpa = A->DescGpa;
+        G7Accel2dWriteRamStatus (M, A->DescGpa, A->DoneSeq, G7_2D_STATUS_PENDING,
+                                 __atomic_load_n (&A->LastErr, __ATOMIC_RELAXED));
         __atomic_store_n (&A->Status, G7_2D_STATUS_PENDING, __ATOMIC_RELEASE);
         if (KickOut) {
           *KickOut = CSM_TRUE;

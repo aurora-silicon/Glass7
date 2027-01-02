@@ -206,7 +206,8 @@ struct g7p_submit_state {
     uint8_t  closed;
     uint8_t  faulted;
     uint8_t  gop_dst_mapped;
-    uint8_t  pad_tail[3];
+    uint8_t  steady_vm_verified;
+    uint8_t  pad_tail[2];
 };
 
 static struct g7p_submit_state g_psub;
@@ -1601,6 +1602,7 @@ int g7_present_submit_map_gop(uint64_t phys_base, uint64_t bytes)
     g_psub.gop_dst_pa = phys_base;
     g_psub.gop_dst_bytes = bytes;
     g_psub.gop_dst_mapped = 1u;
+    g_psub.steady_vm_verified = 0u;
     g_psub.verified_pages += gop_verified;
     g_psub.last_error = G7P_SUBMIT_OK;
     g_psub.last_upstream_status = 0;
@@ -1692,6 +1694,7 @@ int g7_present_submit_zc(const struct g7_present *params,
         return psub_fail(st, 0);
 
     if (g_psub.shared != NULL) {
+        int role_switched = (g_psub.shared->active_role != G7_AGX_SHARED_ROLE_PRESENT);
         int ast = g7_agx_shared_job_acquire(g_psub.shared, G7_AGX_SHARED_ROLE_PRESENT);
         if (ast == G7_AGX_SHARED_ERR_BUSY)
             return psub_fail(G7P_SUBMIT_ERR_BUSY, 0);
@@ -1704,6 +1707,8 @@ int g7_present_submit_zc(const struct g7_present *params,
             return psub_fail(G7P_SUBMIT_ERR_STATE,
                              g_psub.shared->last_upstream_status);
         }
+        if (role_switched)
+            g_psub.steady_vm_verified = 0u;
     } else {
         /* Never reuse private GPU buffers unless prior hardware work is proven retired. */
         if (job->inflight_generation != 0u ||
@@ -1773,27 +1778,32 @@ int g7_present_submit_zc(const struct g7_present *params,
     agxw_boot_clean_poc(boot, g_psub.cdm_mem.cpu, G7P_CDM_DISPATCH_BYTES);
     agxw_boot_barrier(boot);
 
-    /* Validate compute UAPI command against UAT and verify physical readback. */
-    st = agxw_g15_job_check_compute_vm(job, &g_psub.user_vm,
-                                       g_psub.cmd_scratch, G7P_COMPUTE_CMD_BYTES);
-    if (st != 0) {
-        return terminal_fault("g7p_check_vm", G7P_SUBMIT_ERR_INVALID_CMD, st,
-                              AGXW_G17_JOB_ERR_TRANSLATE,
-                              job->refusal.detail.range_address, 0, 0u, 0u);
-    }
+    /* Validate compute UAPI command against UAT and verify physical readback on
+     * first frame after open, UAT remap, or shared-job VM switch; skip redundant
+     * per-frame re-walks on steady-state UAT. */
+    if (!g_psub.steady_vm_verified) {
+        st = agxw_g15_job_check_compute_vm(job, &g_psub.user_vm,
+                                           g_psub.cmd_scratch, G7P_COMPUTE_CMD_BYTES);
+        if (st != 0) {
+            return terminal_fault("g7p_check_vm", G7P_SUBMIT_ERR_INVALID_CMD, st,
+                                  AGXW_G17_JOB_ERR_TRANSLATE,
+                                  job->refusal.detail.range_address, 0, 0u, 0u);
+        }
 
-    st = verify_phys_exact(G7P_CDM_VA, g_psub.cdm_scratch,
-                           G7P_CDM_DISPATCH_BYTES, "g7p_cdm_phys");
-    if (st != G7P_SUBMIT_OK) {
-        return terminal_fault("g7p_cdm_phys", st, g_psub.last_upstream_status,
-                              AGXW_G17_JOB_ERR_MAPPING, G7P_CDM_VA, 0, 0u, 0u);
-    }
+        st = verify_phys_exact(G7P_CDM_VA, g_psub.cdm_scratch,
+                               G7P_CDM_DISPATCH_BYTES, "g7p_cdm_phys");
+        if (st != G7P_SUBMIT_OK) {
+            return terminal_fault("g7p_cdm_phys", st, g_psub.last_upstream_status,
+                                  AGXW_G17_JOB_ERR_MAPPING, G7P_CDM_VA, 0, 0u, 0u);
+        }
 
-    st = verify_phys_exact(G7P_PARAMS_VA, g_psub.params_scratch,
-                           (uint32_t)sizeof(g_psub.params_scratch), "g7p_params_phys");
-    if (st != G7P_SUBMIT_OK) {
-        return terminal_fault("g7p_params_phys", st, g_psub.last_upstream_status,
-                              AGXW_G17_JOB_ERR_MAPPING, G7P_PARAMS_VA, 0, 0u, 0u);
+        st = verify_phys_exact(G7P_PARAMS_VA, g_psub.params_scratch,
+                               (uint32_t)sizeof(g_psub.params_scratch), "g7p_params_phys");
+        if (st != G7P_SUBMIT_OK) {
+            return terminal_fault("g7p_params_phys", st, g_psub.last_upstream_status,
+                                  AGXW_G17_JOB_ERR_MAPPING, G7P_PARAMS_VA, 0, 0u, 0u);
+        }
+        g_psub.steady_vm_verified = 1u;
     }
 
     expected_gen = job->compute_generation + 1u;

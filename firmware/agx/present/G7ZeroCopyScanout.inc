@@ -447,6 +447,9 @@ G7ZeroCopyOnAccel2dBatchRetired (
                                      FenceSeq, BatchStartCpuEpoch);
   if (Rc == G7_ZC_OK) {
     M->Vga.Dirty = CSM_TRUE;
+#ifdef G7_DISP_REG_BASE
+    __atomic_store_n (&M->Vga.DispFlipPending, 1u, __ATOMIC_RELEASE);
+#endif
   }
   return Rc;
 }
@@ -554,7 +557,7 @@ G7ZeroCopyTryPresentFrame (
     return G7_ZC_TRY_FALLBACK;
   }
 
-  /* Populate scanout query directly from live VBE/DISPI registers. */
+  /* Populate scanout query directly from live VBE/DISPI (and BAR2 primary pitch/offset) registers. */
   CsmZeroMem (&Req, sizeof (Req));
   Req.query.primary_gpa        = CSM_GPA_LFB_BASE;
   Req.query.width              = W;
@@ -563,10 +566,18 @@ G7ZeroCopyTryPresentFrame (
   Req.query.format             = G7_ZC_FMT_ANY_32BPP_BGRX;
   Req.query.bpp                = M->Vga.Bpp;
   Req.query.vbe_enabled        = M->Vga.VbeEnabled ? 1u : 0u;
-  Req.query.virt_width         = (M->Vga.BgaRegs[6] >= W) ? (uint32_t)M->Vga.BgaRegs[6] : PitchPx;
   Req.query.dispi_x_offset     = (uint32_t)M->Vga.BgaRegs[8];
   Req.query.dispi_y_offset     = (uint32_t)M->Vga.BgaRegs[9];
+#ifdef G7_DISP_REG_BASE
+  Req.query.virt_width         = (M->Vga.DispPriPitch != 0u)
+                                 ? PitchPx
+                                 : ((M->Vga.BgaRegs[6] >= W) ? (uint32_t)M->Vga.BgaRegs[6] : PitchPx);
+  Req.query.explicit_byte_off  = (Req.query.dispi_x_offset == 0u && Req.query.dispi_y_offset == 0u)
+                                 ? M->Vga.DispPriOffset : 0u;
+#else
+  Req.query.virt_width         = (M->Vga.BgaRegs[6] >= W) ? (uint32_t)M->Vga.BgaRegs[6] : PitchPx;
   Req.query.explicit_byte_off  = 0u;
+#endif
   Req.query.expected_gen_epoch = 0u;
 
   /* Fast side-effect-free eligibility probe: if ineligible (CPU dirty, mode
@@ -685,6 +696,67 @@ G7ZeroCopyTryPresentFrame (
   Host->LastPresentH   = H;
   Host->LastFrameValid = CSM_FALSE;
   return G7_ZC_TRY_PRESENTED;
+}
+
+/* Resolve an eligible, retired GPU-resident primary slot in Arena 1
+ * (g_2d.pool_mem) for Direct Zero-Copy DCP Scanout (zero AGX shader,
+ * zero 30.8 MiB GOP copy, zero dc cvac). */
+static int
+G7ZeroCopyResolvePrimaryForDcp (
+  CSM_MACHINE                   *M,
+  uint32_t                      W,
+  uint32_t                      H,
+  uint32_t                      PitchPx,
+  struct g7_zc_resolved_source  *ProbeOut
+  )
+{
+  struct g7_zc_scanout_query  Query;
+  uint64_t                    ObsFence = 0u;
+
+  if (!M || !ProbeOut || CsmGetVcpuId () != 0u ||
+      !gG7ZcState.initialized || !gG7ZcState.enabled || gG7ZcState.faulted) {
+    return 0;
+  }
+  if (!g7_agx_2d_is_healthy ()) {
+    return 0;
+  }
+  if (W == 0u || H == 0u || PitchPx < W ||
+      W > G7_ZC_MAX_SRC_WIDTH || H > G7_ZC_MAX_SRC_HEIGHT ||
+      PitchPx > G7_ZC_MAX_SRC_PITCH_PX) {
+    return 0;
+  }
+
+  CsmZeroMem (&Query, sizeof (Query));
+  Query.primary_gpa        = CSM_GPA_LFB_BASE;
+  Query.width              = W;
+  Query.height             = H;
+  Query.pitch_bytes        = PitchPx * 4u;
+  Query.format             = G7_ZC_FMT_ANY_32BPP_BGRX;
+  Query.bpp                = M->Vga.Bpp;
+  Query.vbe_enabled        = M->Vga.VbeEnabled ? 1u : 0u;
+  Query.dispi_x_offset     = (uint32_t)M->Vga.BgaRegs[8];
+  Query.dispi_y_offset     = (uint32_t)M->Vga.BgaRegs[9];
+#ifdef G7_DISP_REG_BASE
+  Query.virt_width         = (M->Vga.DispPriPitch != 0u)
+                             ? PitchPx
+                             : ((M->Vga.BgaRegs[6] >= W) ? (uint32_t)M->Vga.BgaRegs[6] : PitchPx);
+  Query.explicit_byte_off  = (Query.dispi_x_offset == 0u && Query.dispi_y_offset == 0u)
+                             ? M->Vga.DispPriOffset : 0u;
+#else
+  Query.virt_width         = (M->Vga.BgaRegs[6] >= W) ? (uint32_t)M->Vga.BgaRegs[6] : PitchPx;
+  Query.explicit_byte_off  = 0u;
+#endif
+  Query.expected_gen_epoch = 0u;
+
+  if (g7_zc_resolve_source (&gG7ZcState, &Query, ProbeOut) != G7_ZC_OK ||
+      ProbeOut->eligible == 0u || ProbeOut->pool_pa == 0u) {
+    return 0;
+  }
+  if (g7_agx_2d_wait_fence (ProbeOut->gpu_fence_seq, &ObsFence) != 0 ||
+      ObsFence < ProbeOut->gpu_fence_seq) {
+    return 0;
+  }
+  return 1;
 }
 
 /* Terminal fault/teardown hook invoked from G7PresentAbort(). */

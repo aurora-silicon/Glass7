@@ -132,13 +132,24 @@ extern "C" {
 /* Sentinel for explicit "no IOTO LDIMM relocation" (byte offset +0 is valid!). */
 #define G7_3D_IOTO_RELOC_NONE          UINT32_MAX
 
+/* RAM-resident completion status block at ring_page + 0xFF00 (+0=done_seq,
+ * +4=status, +8=last_err). Bit 9 is strictly disjoint from SM3_DYNAMIC (bit 7)
+ * and SHARED_VM_WITH_2D (bit 8). */
+#ifndef G7_3D_CAP_RAM_STATUS
+#define G7_3D_CAP_RAM_STATUS           (1u << 9)
+#endif
+#ifndef G7_3D_RAM_STATUS_OFF
+#define G7_3D_RAM_STATUS_OFF           0xFF00u
+#endif
+
 /* Phase 1 runtime capability bitmasks:
- *   0x0000003F = RENDER3D | DEPTH_STENCIL | ALPHA_BLEND | TEXTURES_8 | DXT_BC123 | CUBEMAP
+ *   0x0000023F = RENDER3D | DEPTH_STENCIL | ALPHA_BLEND | TEXTURES_8 | DXT_BC123 | CUBEMAP | RAM_STATUS
  *   + G7_3D_CAP_SM2_DYNAMIC when compiled with G7_3D_HAS_RUNTIME_SHADER=1
  *   G7_3D_CAP_SHARED_VM_WITH_2D stays 0 by default for Phase 1 safety. */
 #define G7_3D_CAPS_BASE_V2             (G7_3D_CAP_RENDER3D | G7_3D_CAP_DEPTH_STENCIL | \
                                         G7_3D_CAP_ALPHA_BLEND | G7_3D_CAP_TEXTURES_8 | \
-                                        G7_3D_CAP_DXT_BC123 | G7_3D_CAP_CUBEMAP)
+                                        G7_3D_CAP_DXT_BC123 | G7_3D_CAP_CUBEMAP | \
+                                        G7_3D_CAP_RAM_STATUS)
 #if defined(G7_3D_HAS_RUNTIME_SHADER) && (G7_3D_HAS_RUNTIME_SHADER != 0)
 #define G7_3D_CAPS_DEFAULT             (G7_3D_CAPS_BASE_V2 | G7_3D_CAP_SM2_DYNAMIC)
 #else

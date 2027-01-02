@@ -64,6 +64,10 @@ static CONST G7_AGX_HOST_SOC_DESC *G7AgxHostSocLookup (UINT32 ChipId, UINT32 Boa
 static UEFI_CSM_HOST_CTX *G7PresentHost;
 static BOOLEAN G7AgxAborting;
 extern int g7_agx_idle (void);
+#if !defined(G7_NATIVE_TRIANGLES) || defined(G7_COMBINED_PRESENT_TRIANGLE)
+STATIC VOID G7DirectDcpRestoreGop (VOID);
+STATIC VOID G7DisplayPromotionPoll (UEFI_CSM_HOST_CTX *Host);
+#endif
 #ifdef G7_ACCEL2D
 static BOOLEAN G7Accel2dReported;
 static BOOLEAN G7Accel2dFaulted;
@@ -441,21 +445,41 @@ STATIC VOID G7PresentAbort (VOID) {
   }
 #endif
   if (Host) {
+#if !defined(G7_NATIVE_TRIANGLES) || defined(G7_COMBINED_PRESENT_TRIANGLE)
+    G7DirectDcpRestoreGop ();
+#endif
 #if defined(G7_NATIVE_TRIANGLES) || defined(G7_ACCEL2D) || defined(G7_RENDER3D)
     if (Host->Machine) {
 #ifdef G7_ACCEL2D
       if (__atomic_load_n (&Host->Machine->Vga.G7Accel2d.Status, __ATOMIC_ACQUIRE) != G7_2D_STATUS_DISABLED) {
-        if (__atomic_load_n (&Host->Machine->Vga.G7Accel2d.LastErr, __ATOMIC_ACQUIRE) == G7_2D_OK) {
-          __atomic_store_n (&Host->Machine->Vga.G7Accel2d.LastErr, G7_2D_ERR_GPU_FAULT, __ATOMIC_RELEASE);
+        CSM_U32  Abort2dErr = __atomic_load_n (&Host->Machine->Vga.G7Accel2d.LastErr, __ATOMIC_ACQUIRE);
+        if (Abort2dErr == G7_2D_OK) {
+          Abort2dErr = G7_2D_ERR_GPU_FAULT;
+          __atomic_store_n (&Host->Machine->Vga.G7Accel2d.LastErr, Abort2dErr, __ATOMIC_RELEASE);
         }
+        G7Accel2dSrvWriteRamStatus (Host->Machine,
+                                    Host->Machine->Vga.G7Accel2d.PendingDescGpa
+                                      ? Host->Machine->Vga.G7Accel2d.PendingDescGpa
+                                      : Host->Machine->Vga.G7Accel2d.DescGpa,
+                                    __atomic_load_n (&Host->Machine->Vga.G7Accel2d.DoneSeq, __ATOMIC_ACQUIRE),
+                                    G7_2D_STATUS_FAULT, Abort2dErr);
         __atomic_store_n (&Host->Machine->Vga.G7Accel2d.Status, G7_2D_STATUS_FAULT, __ATOMIC_RELEASE);
       }
 #endif
 #ifdef G7_RENDER3D
       if (__atomic_load_n (&Host->Machine->Vga.G7Render3d.Status, __ATOMIC_ACQUIRE) != 0u) {
-        if (__atomic_load_n (&Host->Machine->Vga.G7Render3d.LastErr, __ATOMIC_ACQUIRE) == G7_3D_OK) {
-          __atomic_store_n (&Host->Machine->Vga.G7Render3d.LastErr, G7_3D_ERR_GPU_FAULT, __ATOMIC_RELEASE);
+        CSM_U32  Abort3dErr = __atomic_load_n (&Host->Machine->Vga.G7Render3d.LastErr, __ATOMIC_ACQUIRE);
+        CSM_U64  Abort3dGpa = Host->Machine->Vga.G7Render3d.PendingRingGpa
+                              ? Host->Machine->Vga.G7Render3d.PendingRingGpa
+                              : (((CSM_U64)Host->Machine->Vga.G7Render3d.RingGpaHi << 32) |
+                                 (CSM_U64)Host->Machine->Vga.G7Render3d.RingGpaLo);
+        if (Abort3dErr == G7_3D_OK) {
+          Abort3dErr = G7_3D_ERR_GPU_FAULT;
+          __atomic_store_n (&Host->Machine->Vga.G7Render3d.LastErr, Abort3dErr, __ATOMIC_RELEASE);
         }
+        G7Render3dSrvWriteRamStatus (Host->Machine, Abort3dGpa,
+                                     __atomic_load_n (&Host->Machine->Vga.G7Render3d.CompletedSeq, __ATOMIC_ACQUIRE),
+                                     G7_3D_STATUS_FAULT, Abort3dErr);
         __atomic_store_n (&Host->Machine->Vga.G7Render3d.Status, G7_3D_STATUS_FAULT, __ATOMIC_RELEASE);
       }
 #endif
@@ -526,6 +550,10 @@ STATIC BOOLEAN G7PresentReady (VOID) {
 STATIC VOID G7PresentService (VOID) {
   STATIC UINT64 Last;
   if (!G7PresentReady ()) return;
+#if !defined(G7_NATIVE_TRIANGLES) || defined(G7_COMBINED_PRESENT_TRIANGLE)
+  G7DisplayPromotionPoll (G7PresentHost);
+  if (!G7PresentHost) return;
+#endif
 #ifdef G7_NATIVE_TRIANGLES
   G7TriangleService (G7PresentHost->Machine);
   if (!G7PresentHost) return;

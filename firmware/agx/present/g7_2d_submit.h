@@ -29,6 +29,13 @@
 extern "C" {
 #endif
 
+#ifndef G7_2D_CAP_RAM_STATUS
+#define G7_2D_CAP_RAM_STATUS  (1u << 6)
+#endif
+#ifndef G7_2D_RAM_STATUS_OFF
+#define G7_2D_RAM_STATUS_OFF  0xFF00u
+#endif
+
 /* Private allocator roles for ops->allocate (never exposed to guest or AGX). */
 #define G7_2D_MEM_POOL      UINT32_C(0x47373250) /* "G72P": 128 MiB cached GPU surface pool */
 #define G7_2D_MEM_SCRATCH   UINT32_C(0x47373253) /* "G72S":  32 MiB GPU scratch slot */
@@ -195,6 +202,10 @@ int g7_2d_get_dirty_rows(uint32_t surf_id,
                          uint32_t *min_y_out,
                          uint32_t *max_y_out,
                          uint32_t consume);
+
+/* Return physical base and size of the 128 MiB 16 KiB-aligned GPU surface
+ * pool (Arena 1 for Direct Zero-Copy DCP scanout). Returns 0 on success. */
+int g7_2d_get_pool_phys(uint64_t *pa_out, uint64_t *bytes_out);
 
 #ifdef G7P_HOST_TEST_RESET
 /* Host-only offline test harness helper; never compiled into UEFI builds. */

@@ -529,6 +529,17 @@ int g7_agx_2d_get_dirty_rows(uint32_t surf_id,
         return -1;
     return g7_2d_get_dirty_rows(surf_id, min_y_out, max_y_out, consume);
 }
+
+int g7_agx_2d_get_pool_phys(uint64_t *pa_out, uint64_t *bytes_out)
+{
+    if (pa_out != NULL)
+        *pa_out = 0u;
+    if (bytes_out != NULL)
+        *bytes_out = 0u;
+    if (!pool.active || pool.fault || !gpu.running)
+        return -1;
+    return g7_2d_get_pool_phys(pa_out, bytes_out);
+}
 #endif
 #if defined(G7_ZEROCOPY_SCANOUT) && (G7_AGX_MODE == 4 || G7_AGX_MODE == 6)
 int g7_agx_present_map_gop(uint64_t phys_base, uint64_t bytes)

@@ -1213,7 +1213,7 @@
      }
    }
    if (UseShadow) {
-@@ -3414,15 +4207,24 @@
+@@ -3414,15 +4207,29 @@
    ZeroMem ((VOID *)(UINTN)VramAddr, (UINTN)CSM_GPA_LFB_SIZE);
    ZeroMem ((VOID *)(UINTN)ScratchAddr, ScratchBytes);
  
@@ -1225,15 +1225,20 @@
 -    if (!EFI_ERROR (gBS->AllocatePages (AllocateAnyPages, EfiBootServicesData,
 -                                        EFI_SIZE_TO_PAGES (SfBytes), &SfAddr))) {
 +    EFI_PHYSICAL_ADDRESS  SfAddr   = 0;
-+    UINT32                SfPixels = 1920u * 1200u;
++    UINT32                SfPixels = 3456u * 2234u;
 +    UINTN                 SfBytes  = (UINTN)SfPixels * sizeof (UINT32);
 +    if (EFI_ERROR (gBS->AllocatePages (AllocateAnyPages, EfiBootServicesData,
 +                                       EFI_SIZE_TO_PAGES (SfBytes), &SfAddr))) {
-+      SfPixels = 1280u * 1024u;
++      SfPixels = 1920u * 1200u;
 +      SfBytes  = (UINTN)SfPixels * sizeof (UINT32);
 +      if (EFI_ERROR (gBS->AllocatePages (AllocateAnyPages, EfiBootServicesData,
 +                                         EFI_SIZE_TO_PAGES (SfBytes), &SfAddr))) {
-+        SfAddr = 0;
++        SfPixels = 1280u * 1024u;
++        SfBytes  = (UINTN)SfPixels * sizeof (UINT32);
++        if (EFI_ERROR (gBS->AllocatePages (AllocateAnyPages, EfiBootServicesData,
++                                           EFI_SIZE_TO_PAGES (SfBytes), &SfAddr))) {
++          SfAddr = 0;
++        }
 +      }
 +    }
 +    if (SfAddr != 0) {

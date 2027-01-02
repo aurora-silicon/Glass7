@@ -343,3 +343,85 @@ Wave 2 integration (not modified in Wave 1) wires `g7_present.comp` v2 to load
 `G7Accel2dService.inc` / `G7PresentFrame.inc` / `AuroraCsmDevices.c`, removes
 `G7_2D_SURF_FLAG_SYNC_AFTER` on Primary VRAM draws in `present.inc` when
 `G7_2D_CAP_ZEROCOPY_SCANOUT` is advertised, and qualifies on live J516c silicon.
+
+---
+
+## 8. Direct Zero-Copy DCP Scanout, Hardware Cursor & RAM-Status Failure Modes
+
+21. **FM-DCP-01 — Unaligned LFB (`M->Vram`) or Cursor Slab PA rejected by DCP DART `dart_map()`**:
+    - Apple Silicon DCP DART requires 16 KiB (`0x4000`) alignment for all mapped
+      arenas (`Arena 0 = M->Vram`, `Arena 1 = g_2d.pool_mem`, `Arena 2 = Cursor
+      Slab`). UEFI `AllocatePages` only guarantees 4 KiB alignment.
+    - *Mitigation*: Over-allocate `M->Vram` by `+12 KiB` (`0x3000`) and align
+      `VramAddr` up to 16 KiB (preserving `VramRawAddr`/`VramRawBytes` for
+      `FreePages`). Validate every Arena 2 guest cursor slab GPA is 16 KiB
+      aligned, spans 32 contiguous 4 KiB guest RAM pages (128 KiB), and maps
+      to a 16 KiB-aligned host physical address before calling
+      `OP_DISPLAY_MAP_ARENA`. Fail closed on any alignment or mapping error.
+
+22. **FM-DCP-02 — DCP scaler panic on `< 32x32` rect, `> 4.0x` upscale, `< 0.5x` downscale, or notch/panel overflow**:
+    - Apple DCP hardware panics or drops output if `pri_dst` or `cur_dst` is
+      smaller than `32x32`, exceeds panel bounds, or requests a scale factor
+      outside `[min_scale_q8, max_scale_q8]` (`[0.5x, 4.0x]`).
+    - *Mitigation*: `g7_dcp_compute_primary_dst()` routes full-panel aspect
+      modes (`panel_w x panel_h` or `(panel_w/2) x (panel_h/2)`) to
+      `{0, 0, panel_w, panel_h}` and all other modes strictly below the notch
+      (`{0, notch_rows, panel_w, panel_h - notch_rows}`), clamping scale
+      strictly inside `[min_scale_q8, max_scale_q8]` and rejecting `< 32x32`
+      so the caller fails closed to GOP fallback.
+
+23. **FM-DCP-03 — Layer-1/3 hardware cursor panic at screen edges, negative coordinates, or small glyphs**:
+    - Dragging a 1x1..64x64 cursor to negative coordinates (`x = -63`) or
+      right/bottom edges (`x = pri_w - 1`) clips the visible glyph below 32 px;
+      naive `ceil(x1*S) - floor(x0*S)` rounding near `4.0x` can overshoot `4.0x`
+      by 1 px and crash DCP.
+    - *Mitigation*: Place glyphs at `(32, 32)` inside a 128x128 transparent
+      padded canvas (`512 B` stride, 2 x 64 KiB double-buffered slots in Arena 2).
+      `g7_dcp_compute_cursor_geom()` shifts `cur_src` into the transparent
+      padding to keep `cur_src >= 32x32` inside `[0, 128]^2`, computes `cur_dst`
+      with scale-clamped width/height strictly inside `pri_dst`, and verifies
+      all bounds/scale invariants — hiding the cursor (`cur_visible = 0`)
+      whenever clipped empty or unsatisfiable.
+
+24. **FM-DCP-04 — Cursor-only kick stalling behind full primary commits or marking primary dirty**:
+    - Setting `M->Vga.Dirty = CSM_TRUE` on `G7_CUR_REG_KICK` forces redundant
+      full-frame primary scans/commits on every mouse move.
+    - *Mitigation*: `G7_CUR_REG_KICK` sets ONLY `M->Vga.CurDirty = 1` (never
+      `Vga.Dirty`) and wakes BSP service so `G7DisplayPromotionPoll()` issues
+      an immediate `G7_DCP_COMMIT_CUR_UPD`-only `OP_DISPLAY_COMMIT` (adding
+      `CURSOR_CLEAN` only when W1S `G7_CUR_CTRL_SHAPE_DIRTY` is set).
+
+25. **FM-DCP-05 — Shutdown / BSOD / GPU abort leaving DCP scanning unmapped or stale guest LFB instead of `/vram` L10R GOP**:
+    - *Mitigation*: `G7PresentAbort()` and every Direct DCP fail-closed path
+      submit `G7_DCP_COMMIT_RESTORE_GOP | G7_DCP_COMMIT_SYNC_WAIT` before
+      tearing down AGX or returning to UEFI GOP.
+
+26. **FM-DCP-06 — 1,000 Hz dirty-present storm and VSync phase beat judder**:
+    - Unconditional `NowNs - LastPresentNs >= 1ms` on `Vga.Dirty` hammers
+      `PresentFb` mid-frame during CPU GDI/VRAM writes.
+    - *Mitigation*: Gate low-latency immediate present (`>= 2 ms` cooldown)
+      strictly on explicit `DispFlipPending` (WDDM flip / DISPI pan / retired
+      accel2d primary batch), keep ordinary `Vga.Dirty` paced at `kFrameIntervalNs`
+      / VSync edges, and phase-lock `VgaWddmTick()` to physical DCP `D594`
+      timestamps from `OP_DISPLAY_VSYNC_INFO` with a `±1.5 ms` per-frame slew clamp.
+
+27. **FM-DCP-07 — RAM-resident completion status race or stale `IDLE` read (`+0xFF00..+0xFF08`)**:
+    - Guest polling RAM `+0xFF00` (`DoneSeq`) / `+0xFF04` (`Status`) / `+0xFF08`
+      (`LastErr`) eliminates BAR2 MMIO HWMMU bail storms, but could see stale
+      `IDLE` immediately after doorbell or torn `DoneSeq`/`Status` on completion,
+      or hang forever on GPU abort.
+    - *Mitigation*: Synchronously write `PENDING`/`BUSY` to `RAM[+0xFF04]` on
+      doorbell (when ring length does not overlap `+0xFF00`), write `LastErr`
+      and `DoneSeq`, emit `dmb ishst`, then store `Status` with `__ATOMIC_RELEASE`
+      BEFORE updating BAR2 on every completion, soft-reject, reset, and abort.
+      Use disjoint cap bits `G7_2D_CAP_RAM_STATUS = (1u << 6)` and
+      `G7_3D_CAP_RAM_STATUS = (1u << 9)` (preserving `SM3_DYNAMIC = BIT7` and
+      `SHARED_VM_WITH_2D = BIT8`).
+
+28. **FM-DCP-08 — Stale UAT validation skip after remap or dual-VM switch**:
+    - Skipping per-frame `agxw_g15_job_check_compute_vm()` + physical readback
+      checks on steady-state UAT removes redundant CPU overhead, but must never
+      mask a fresh open, GOP UAT remap, or `VM_render <-> VM_present` switch.
+    - *Mitigation*: Maintain `steady_vm_verified` in both `g7_present_submit.c`
+      and `g7_2d_submit.c`, cleared on open, `g7_present_submit_map_gop()` UAT
+      remap, and any `g7_agx_shared_job` role handoff.

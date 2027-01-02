@@ -4210,6 +4210,24 @@ uint32_t g7_render3d_mmio_read(uint32_t reg_off)
     }
 }
 
+static void r3d_publish_ram_status(uint64_t ring_gpa,
+                                   uint32_t done_seq,
+                                   uint32_t status,
+                                   uint32_t last_err)
+{
+    uint32_t blk[3];
+    if (ring_gpa == 0u || (ring_gpa & UINT64_C(0xfff)) != 0u ||
+        g_r3d.guest_ops.copy_guest == NULL ||
+        !g7_3d_gpa_range_valid(ring_gpa + G7_3D_RAM_STATUS_OFF, sizeof(blk)))
+        return;
+    blk[0] = done_seq;
+    blk[1] = status;
+    blk[2] = last_err;
+    (void)g_r3d.guest_ops.copy_guest(g_r3d.guest_ops.context,
+                                     ring_gpa + G7_3D_RAM_STATUS_OFF,
+                                     blk, (uint32_t)sizeof(blk), 0u);
+}
+
 void g7_render3d_mmio_write(uint32_t reg_off, uint32_t value)
 {
     switch (reg_off) {
@@ -4228,8 +4246,11 @@ void g7_render3d_mmio_write(uint32_t reg_off, uint32_t value)
         uint32_t len = g_r3d.reg_ring_bytes;
         (void)value;
         if (!g_r3d.initialized || g_r3d.closed || g_r3d.hard_fault || g_r3d.faulted) {
-            (void)r3d_fail((g_r3d.hard_fault || g_r3d.faulted)
-                               ? G7_3D_ERR_GPU_FAULT : G7_3D_ERR_STATE, 0);
+            uint32_t err = (g_r3d.hard_fault || g_r3d.faulted)
+                               ? G7_3D_ERR_GPU_FAULT : G7_3D_ERR_STATE;
+            (void)r3d_fail(err, 0);
+            r3d_publish_ram_status(gpa, g_r3d.completed_seq,
+                                   g7_render3d_mmio_read(G7_3D_REG_STATUS), err);
             break;
         }
         if (len < (uint32_t)sizeof(G7_3D_CMD_HEADER) || len > G7_3D_RING_MAX_BYTES ||
@@ -4237,6 +4258,8 @@ void g7_render3d_mmio_write(uint32_t reg_off, uint32_t value)
             g_r3d.soft_fault = 1u;
             g_r3d.fault_count++;
             (void)r3d_fail(G7_3D_ERR_BOUNDS, 0);
+            r3d_publish_ram_status(gpa, g_r3d.completed_seq,
+                                   G7_3D_STATUS_IDLE | G7_3D_STATUS_FAULT, G7_3D_ERR_BOUNDS);
             break;
         }
         if (g_r3d.guest_ops.copy_guest(g_r3d.guest_ops.context, gpa,
@@ -4244,14 +4267,23 @@ void g7_render3d_mmio_write(uint32_t reg_off, uint32_t value)
             g_r3d.soft_fault = 1u;
             g_r3d.fault_count++;
             (void)r3d_fail(G7_3D_ERR_GUEST_MEM, -1);
+            r3d_publish_ram_status(gpa, g_r3d.completed_seq,
+                                   G7_3D_STATUS_IDLE | G7_3D_STATUS_FAULT, G7_3D_ERR_GUEST_MEM);
             break;
         }
         (void)g7_render3d_submit_buf(&g_r3d, g_r3d.ring_staging, len, NULL, NULL, NULL);
+        r3d_publish_ram_status(gpa, g_r3d.completed_seq,
+                               g7_render3d_mmio_read(G7_3D_REG_STATUS), g_r3d.last_err);
         break;
     }
     case G7_3D_REG_RESET:
-        if (value == G7_3D_RESET_MAGIC)
+        if (value == G7_3D_RESET_MAGIC) {
+            uint64_t gpa = (uint64_t)g_r3d.reg_ring_gpa_lo |
+                           ((uint64_t)g_r3d.reg_ring_gpa_hi << 32);
             (void)g7_render3d_reset_soft(&g_r3d);
+            r3d_publish_ram_status(gpa, g_r3d.completed_seq,
+                                   g7_render3d_mmio_read(G7_3D_REG_STATUS), g_r3d.last_err);
+        }
         break;
     default:
         break;

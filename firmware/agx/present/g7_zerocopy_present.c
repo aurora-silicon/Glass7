@@ -697,6 +697,8 @@ int g7_zc_resolve_source(const struct g7_zc_state *ctx,
     out->src_pitch_px = s->pitch_bytes >> 2;
     out->pitch_bytes = s->pitch_bytes;
     out->gpu_va = s->gpu_va;
+    out->pool_pa = s->pool_pa;
+    out->pool_page_start = s->pool_page_start;
     out->gpu_backing_bytes = backing_bytes;
     out->gpu_fence_seq = s->gpu_fence_seq;
     out->gpu_gen_epoch = s->gpu_gen_epoch;
@@ -973,8 +975,10 @@ int g7_zc_present_submit_frame(struct g7_zc_state *ctx,
     zc_zero_mem(&uniform, sizeof(uniform));
     zc_copy_mem(&uniform.base, &params, sizeof(params));
     uniform.src_gpu_va = G7_ZC_PRESENT_SRC_FALLBACK_VA;
-    uniform.dst_gpu_va = G7_ZC_PRESENT_DST_VA;
+    uniform.dst_gpu_va = target_dst_va;
     uniform.flags = was_clamped != 0u ? G7_ZC_UNIFORM_FLAG_CLAMPED_BAND : 0u;
+    if (target_dst_va == G7_ZC_PRESENT_GOP_DST_VA)
+        uniform.flags |= G7_ZC_UNIFORM_FLAG_DIRECT_GOP;
     uniform.source_epoch = 0u;
 
     rc = ops->submit_present_gpu(ops->context, &uniform, req->cpu_source, &result_ptr);
@@ -985,7 +989,10 @@ int g7_zc_present_submit_frame(struct g7_zc_state *ctx,
     }
 
     ctx->stats.cpu_fallback_frames++;
+    if (target_dst_va == G7_ZC_PRESENT_GOP_DST_VA)
+        ctx->stats.direct_gop_frames++;
     out->used_zerocopy = 0u;
+    out->used_direct_gop = (target_dst_va == G7_ZC_PRESENT_GOP_DST_VA) ? 1u : 0u;
     zc_copy_mem(&out->uniform, &uniform, sizeof(uniform));
     out->result_pixels = result_ptr;
     return G7_ZC_OK;

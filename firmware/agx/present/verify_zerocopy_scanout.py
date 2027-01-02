@@ -147,11 +147,28 @@ int g7_zc_inc_compile_probe(UEFI_CSM_HOST_CTX *H, CSM_MACHINE *M,
     if (G7ZeroCopyTryPresentFrame(H, M, Px, D->width, D->height,
                                   D->pitch_bytes >> 2, 0u, D->height, CSM_FALSE) != G7_ZC_TRY_SKIPPED)
         return -6;
+    {
+        struct g7_zc_resolved_source probe;
+        if (!G7ZeroCopyResolvePrimaryForDcp(M, D->width, D->height, D->pitch_bytes >> 2, &probe))
+            return -9;
+    }
     G7ZeroCopyOnGuestBar0Write(M, D->primary_gpa, 64u);
     G7ZeroCopyOnVbeModeOrPanChange(M);
     G7ZeroCopyOnAccel2dSyncOp(G7_2D_SYNC_FROM_CPU, D->surf_id);
     (void)G7ZeroCopyOnSlotEvicted(D->surf_id);
     G7ZeroCopyAbort(M);
+    {
+        struct hv_csm_display_rect pri_dst, cur_src, cur_dst;
+        struct hv_csm_display_commit_desc dcp;
+        uint8_t cur_vis = 0u;
+        if (!g7_dcp_compute_primary_dst(1728u, 1080u, 3456u, 2234u, 74u, 128u, 1024u, &pri_dst))
+            return -7;
+        g7_dcp_compute_cursor_geom(-31, 0, 32u, 32u, 1u, 1728u, 1080u, &pri_dst,
+                                   128u, 1024u, &cur_vis, &cur_src, &cur_dst);
+        g7_dcp_build_restore_gop_desc(&dcp);
+        if (!cur_vis || dcp.version != G7_DCP_COMMIT_VERSION)
+            return -8;
+    }
     return 0;
 }
 """
@@ -1864,10 +1881,188 @@ static int test_t10_3456x2234_direct_gop_and_idle_skip(uint64_t *pixels_checked_
     return 0;
 }
 
+static int test_t11_direct_dcp_rect_cursor_and_cpu_gop_fallback(uint32_t *cursor_cases_out)
+{
+    struct hv_csm_display_commit_desc desc;
+    struct hv_csm_display_rect pri_dst, cur_src, cur_dst;
+    uint32_t cursor_cases = 0u;
+
+    /* 11a. 128-byte commit descriptor ABI & RESTORE_GOP|SYNC_WAIT builder */
+    memset(&desc, 0xA5, sizeof(desc));
+    g7_dcp_build_restore_gop_desc(&desc);
+    REQUIRE(sizeof(desc) == 128u, "t11 desc size 128");
+    REQUIRE(desc.version == 1u &&
+            desc.flags == (G7_DCP_COMMIT_RESTORE_GOP | G7_DCP_COMMIT_SYNC_WAIT) &&
+            desc.pri_arena_id == 0u && desc.pri_offset == 0u &&
+            desc.cur_visible == 0u && desc.reserved == 0u,
+            "t11 restore_gop builder fields");
+
+    /* 11b. Primary rect notch routing, full-panel match, 4x max clamp, 0.5x min refusal */
+    REQUIRE(g7_dcp_compute_primary_dst(3456u, 2234u, 3456u, 2234u, 74u, 128u, 1024u, &pri_dst) == 1 &&
+            pri_dst.x == 0u && pri_dst.y == 0u && pri_dst.w == 3456u && pri_dst.h == 2234u,
+            "t11 3456x2234 full-panel");
+    REQUIRE(g7_dcp_compute_primary_dst(1728u, 1117u, 3456u, 2234u, 74u, 128u, 1024u, &pri_dst) == 1 &&
+            pri_dst.x == 0u && pri_dst.y == 0u && pri_dst.w == 3456u && pri_dst.h == 2234u,
+            "t11 1728x1117 half-panel full-panel");
+    REQUIRE(g7_dcp_compute_primary_dst(1728u, 1080u, 3456u, 2234u, 74u, 128u, 1024u, &pri_dst) == 1 &&
+            pri_dst.x == 0u && pri_dst.y == 74u && pri_dst.w == 3456u && pri_dst.h == 2160u,
+            "t11 1728x1080 exact 2x below notch");
+    REQUIRE(g7_dcp_compute_primary_dst(1920u, 1080u, 3456u, 2234u, 74u, 128u, 1024u, &pri_dst) == 1 &&
+            pri_dst.x == 0u && pri_dst.y == 182u && pri_dst.w == 3456u && pri_dst.h == 1944u,
+            "t11 1920x1080 aspect-fit below notch");
+    REQUIRE(g7_dcp_compute_primary_dst(1280u, 1024u, 3456u, 2234u, 74u, 128u, 1024u, &pri_dst) == 1 &&
+            pri_dst.x == 378u && pri_dst.y == 74u && pri_dst.w == 2700u && pri_dst.h == 2160u,
+            "t11 1280x1024 aspect-fit below notch");
+    /* 640x400 would be 5.4x on 3456x2160 -> MUST clamp to 4.0x = 2560x1600! */
+    REQUIRE(g7_dcp_compute_primary_dst(640u, 400u, 3456u, 2234u, 74u, 128u, 1024u, &pri_dst) == 1 &&
+            pri_dst.w == 2560u && pri_dst.h == 1600u &&
+            pri_dst.x == 448u && pri_dst.y == 354u,
+            "t11 640x400 clamped to 4.0x max scale below notch");
+    /* < 0.5x downscale and < 32x32 refused cleanly */
+    REQUIRE(g7_dcp_compute_primary_dst(8000u, 4000u, 3456u, 2234u, 74u, 128u, 1024u, &pri_dst) == 0,
+            "t11 < 0.5x refused");
+    REQUIRE(g7_dcp_compute_primary_dst(16u, 16u, 3456u, 2234u, 74u, 128u, 1024u, &pri_dst) == 0,
+            "t11 < 32x32 refused");
+
+    /* 11c. Crash-proof cursor geometry across edges, negative coords, sizes & scales */
+    static const struct { uint32_t pw, ph; struct hv_csm_display_rect dst; } modes[] = {
+        { 3456u, 2234u, {   0u,   0u, 3456u, 2234u } }, /* 1.0x native */
+        { 1728u, 1080u, {   0u,  74u, 3456u, 2160u } }, /* 2.0x below notch */
+        { 1920u, 1080u, {   0u, 182u, 3456u, 1944u } }, /* 1.8x letterbox */
+        {  865u,  541u, {   0u,  74u, 3456u, 2160u } }, /* 3.995x edge rounding */
+        {  640u,  400u, { 448u, 354u, 2560u, 1600u } }, /* 4.0x exact max */
+        { 3456u, 2160u, {   0u,   0u, 1728u, 1080u } }, /* 0.5x exact min */
+    };
+    static const uint32_t cur_dims[] = { 1u, 16u, 32u, 64u };
+    for (size_t mi = 0u; mi < sizeof(modes) / sizeof(modes[0]); ++mi) {
+        uint32_t pw = modes[mi].pw, ph = modes[mi].ph;
+        const struct hv_csm_display_rect *pd = &modes[mi].dst;
+        int32_t xs[] = { -65, -64, -63, -32, -1, 0, 1, 15, (int32_t)(pw / 2u),
+                         (int32_t)pw - 64, (int32_t)pw - 32, (int32_t)pw - 1, (int32_t)pw, (int32_t)pw + 10 };
+        int32_t ys[] = { -65, -64, -63, -32, -1, 0, 1, 15, (int32_t)(ph / 2u),
+                         (int32_t)ph - 64, (int32_t)ph - 32, (int32_t)ph - 1, (int32_t)ph, (int32_t)ph + 10 };
+        for (size_t di = 0u; di < sizeof(cur_dims) / sizeof(cur_dims[0]); ++di) {
+            uint32_t cw = cur_dims[di], ch = cur_dims[di];
+            for (size_t xi = 0u; xi < sizeof(xs) / sizeof(xs[0]); ++xi) {
+                for (size_t yi = 0u; yi < sizeof(ys) / sizeof(ys[0]); ++yi) {
+                    uint8_t vis = 0u;
+                    int32_t cx = xs[xi], cy = ys[yi];
+                    int offscreen = (cx + (int32_t)cw <= 0 || cx >= (int32_t)pw ||
+                                     cy + (int32_t)ch <= 0 || cy >= (int32_t)ph);
+                    g7_dcp_compute_cursor_geom(cx, cy, cw, ch, 1u, pw, ph, pd,
+                                               128u, 1024u, &vis, &cur_src, &cur_dst);
+                    if (offscreen) {
+                        REQUIRE(vis == 0u, "t11 offscreen cursor must be hidden");
+                    } else if (vis != 0u) {
+                        REQUIRE(cur_src.w >= 32u && cur_src.h >= 32u &&
+                                cur_src.x + cur_src.w <= 128u && cur_src.y + cur_src.h <= 128u,
+                                "t11 cur_src bounds/min32");
+                        REQUIRE(cur_dst.w >= 32u && cur_dst.h >= 32u &&
+                                cur_dst.x >= pd->x && cur_dst.x + cur_dst.w <= pd->x + pd->w &&
+                                cur_dst.y >= pd->y && cur_dst.y + cur_dst.h <= pd->y + pd->h,
+                                "t11 cur_dst inside pri_dst and min32");
+                        REQUIRE((uint64_t)cur_dst.w * 256u >= (uint64_t)cur_src.w * 128u &&
+                                (uint64_t)cur_dst.w * 256u <= (uint64_t)cur_src.w * 1024u &&
+                                (uint64_t)cur_dst.h * 256u >= (uint64_t)cur_src.h * 128u &&
+                                (uint64_t)cur_dst.h * 256u <= (uint64_t)cur_src.h * 1024u,
+                                "t11 cursor scale strictly in [0.5x, 4.0x]");
+                    } else {
+                        /* Only downscale (0.5x) edge-clipped cases may hide when non-empty. */
+                        REQUIRE(pd->w < pw || pd->h < ph,
+                                "t11 >=1x scale visible cursor must never be dropped");
+                    }
+                    cursor_cases++;
+                }
+            }
+        }
+        /* Explicit req_visible == 0 must always hide */
+        {
+            uint8_t vis = 1u;
+            g7_dcp_compute_cursor_geom(100, 100, 32u, 32u, 0u, pw, ph, pd,
+                                       128u, 1024u, &vis, &cur_src, &cur_dst);
+            REQUIRE(vis == 0u, "t11 req_visible=0 hides cursor");
+        }
+    }
+
+    /* 11d. g7_zerocopy_present.c:976 CPU fallback honors G7_ZC_PRESENT_GOP_DST_VA */
+    {
+        struct g7_zc_state zc;
+        struct g7_zc_present_request req;
+        struct g7_zc_present_outcome out;
+        struct g7_zc_present_ops ops = {
+            &g_gpu, sim_op_is_healthy, sim_op_pin_slot, sim_op_wait_fence, sim_op_submit_gpu
+        };
+        uint32_t w = 1280u, h = 1024u;
+        reset_sim_knobs();
+        g_gpu.gop_mapped = 1;
+        g_gpu.gop_mapped_base = (uint64_t)(uintptr_t)g_gpu.gop_fb;
+        g_gpu.gop_mapped_bytes = SIM_DST_BYTES;
+        fill_surface(g_gpu.bar0_vram, w, h, w * 4u, 91u, 0xffu);
+        REQUIRE(g7_zc_init(&zc, 1u) == G7_ZC_OK, "t11d zc_init");
+        memset(&req, 0, sizeof(req));
+        req.query.primary_gpa = SIM_BAR0_GPA;
+        req.query.width = w; req.query.height = h; req.query.pitch_bytes = w * 4u;
+        req.query.format = G7_ZC_FMT_X8R8G8B8; req.query.bpp = 32u; req.query.vbe_enabled = 1u;
+        req.panel_w = w; req.panel_h = h; req.panel_stride_px = w;
+        req.dst_bytes = (size_t)w * (size_t)h * 4u;
+        req.dirty_first_row = 0u; req.dirty_end_row = h;
+        req.cpu_source = (const uint32_t *)(const void *)g_gpu.bar0_vram;
+        req.cpu_pitch_px = w; req.cpu_src_bytes = (size_t)w * (size_t)h * 4u;
+        req.dst_gpu_va = G7_ZC_PRESENT_GOP_DST_VA;
+        REQUIRE(g7_zc_present_submit_frame(&zc, &ops, &req, &out) == G7_ZC_OK, "t11d cpu fallback direct gop");
+        REQUIRE(out.used_zerocopy == 0u && out.used_direct_gop == 1u &&
+                out.uniform.src_gpu_va == G7_ZC_PRESENT_SRC_FALLBACK_VA &&
+                out.uniform.dst_gpu_va == G7_ZC_PRESENT_GOP_DST_VA &&
+                (out.uniform.flags & G7_ZC_UNIFORM_FLAG_DIRECT_GOP) != 0u &&
+                out.result_pixels == g_gpu.gop_fb,
+                "t11d CPU fallback did not honor G7_ZC_PRESENT_GOP_DST_VA");
+    }
+
+    /* 11e. G7ZeroCopyResolvePrimaryForDcp returns Arena 1 pool_pa for clean primary */
+    {
+        CSM_MACHINE M;
+        struct g7_zc_primary_bind_desc bd;
+        struct g7_zc_resolved_source probe;
+        reset_sim_knobs();
+        memset(&M, 0, sizeof(M));
+        M.Vga.Bpp = 32u;
+        M.Vga.VbeEnabled = CSM_TRUE;
+        M.Vga.BgaRegs[6] = 1728u;
+        M.Vga.G7Accel2d.Status = G7_2D_STATUS_IDLE;
+        g_mock_present_ready = CSM_TRUE;
+        REQUIRE(G7ZeroCopyInit(&M) == CSM_TRUE, "t11e init");
+        memset(&bd, 0, sizeof(bd));
+        bd.surf_id = 1101u;
+        bd.slot_index = 2u;
+        bd.primary_gpa = SIM_BAR0_GPA;
+        bd.byte_offset = 0u;
+        bd.width = 1728u;
+        bd.height = 1080u;
+        bd.pitch_bytes = 1728u * 4u;
+        bd.format = G7_ZC_FMT_X8R8G8B8;
+        bd.pool_page_start = 16u;
+        bd.pool_page_count = pages_for(1080u, 1728u * 4u);
+        bd.gpu_va = G7_ZC_POOL_VA_BASE + (uint64_t)bd.pool_page_start * G7_ZC_PAGE_SIZE;
+        bd.pool_pa = UINT64_C(0x10080000000) + (uint64_t)bd.pool_page_start * G7_ZC_PAGE_SIZE;
+        bd.pool_cpu_ptr = g_gpu.pool_mem + (size_t)bd.pool_page_start * (size_t)G7_ZC_PAGE_SIZE;
+        REQUIRE(G7ZeroCopyOnAccel2dPrimaryBind(&bd) == G7_ZC_OK, "t11e bind");
+        g_gpu.retired_fence_seq = 500u;
+        REQUIRE(G7ZeroCopyOnAccel2dBatchRetired(&M, 1101u, 500u, 0u) == G7_ZC_OK, "t11e retire");
+        REQUIRE(G7ZeroCopyResolvePrimaryForDcp(&M, 1728u, 1080u, 1728u, &probe) == 1 &&
+                probe.eligible == 1u && probe.pool_pa == bd.pool_pa &&
+                probe.pool_page_start == 16u,
+                "t11e G7ZeroCopyResolvePrimaryForDcp Arena 1 pool_pa mismatch");
+    }
+
+    if (cursor_cases_out) *cursor_cases_out = cursor_cases;
+    return 0;
+}
+
 int main(void)
 {
     uint64_t px1 = 0u, px2 = 0u, px3 = 0u, px4 = 0u, px5 = 0u, px6 = 0u, px9 = 0u, px10 = 0u;
     uint64_t t10_direct_gop = 0u, t10_idle_skipped = 0u;
+    uint32_t t11_cursor_cases = 0u;
     int rc = 0;
 
     memset(&g_gpu, 0, sizeof(g_gpu));
@@ -1896,6 +2091,7 @@ int main(void)
     if (test_t8_fence_va_and_fault_isolation() != 0)             { rc = 18; goto done; }
     if (test_t9_bsp_inc_glue(&px9) != 0)                         { rc = 19; goto done; }
     if (test_t10_3456x2234_direct_gop_and_idle_skip(&px10, &t10_direct_gop, &t10_idle_skipped) != 0) { rc = 20; goto done; }
+    if (test_t11_direct_dcp_rect_cursor_and_cpu_gop_fallback(&t11_cursor_cases) != 0) { rc = 21; goto done; }
 
     {
         printf("{\n");
@@ -1914,8 +2110,10 @@ int main(void)
         printf("    \"t7_lru_eviction_pin_safety\": {\"pass\": true},\n");
         printf("    \"t8_fence_va_and_fault_isolation\": {\"pass\": true},\n");
         printf("    \"t9_bsp_inc_glue\": {\"pass\": true, \"pixels_verified\": %" PRIu64 "},\n", px9);
-        printf("    \"t10_3456x2234_direct_gop_and_idle_skip\": {\"pass\": true, \"pixels_verified\": %" PRIu64 ", \"direct_gop_frames\": %" PRIu64 ", \"idle_skipped\": %" PRIu64 "}\n",
+        printf("    \"t10_3456x2234_direct_gop_and_idle_skip\": {\"pass\": true, \"pixels_verified\": %" PRIu64 ", \"direct_gop_frames\": %" PRIu64 ", \"idle_skipped\": %" PRIu64 "},\n",
                px10, t10_direct_gop, t10_idle_skipped);
+        printf("    \"t11_direct_dcp_rect_cursor_and_cpu_gop_fallback\": {\"pass\": true, \"cursor_cases_verified\": %u}\n",
+               t11_cursor_cases);
         printf("  }\n");
         printf("}\n");
     }
@@ -2069,6 +2267,14 @@ def audit_arm64_obj(
     inc_hdr = run_checked([llvm_readobj, "--file-headers", str(inc_probe_obj)])
     if "IMAGE_FILE_MACHINE_ARM64" not in inc_hdr:
         raise RuntimeError("G7ZeroCopyScanout.inc ARM64 compile probe failed")
+    inc_dis = run_checked([llvm_objdump, "-d", str(inc_probe_obj)])
+    inc_bad = [ln.strip() for ln in inc_dis.splitlines() if bad_pat.search(ln)]
+    if inc_bad:
+        raise RuntimeError(f"disallowed ARM64 instructions in inc probe: {inc_bad[:10]}")
+    inc_nm = run_checked([llvm_nm, "--undefined-only", str(inc_probe_obj)])
+    for bad_sym in ("_fltused", "__chkstk", "___chkstk_ms"):
+        if bad_sym in inc_nm:
+            raise RuntimeError(f"forbidden symbol {bad_sym} in inc probe")
 
     return {
         "machine": "IMAGE_FILE_MACHINE_ARM64",
