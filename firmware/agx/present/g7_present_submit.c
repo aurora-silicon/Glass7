@@ -73,9 +73,9 @@ extern void g7_agx_log(const char *name, uint64_t a, uint64_t b, uint64_t c);
 
 /* Private GPU VM layout (documented shader VAs + dedicated guarded CDM page). */
 #define G7P_CDM_VA          UINT64_C(0x4000100000)
-#define G7P_PARAMS_SIZE     UINT64_C(0x4000)     /*  16 KiB (   1 page) */
-#define G7P_CDM_SIZE        UINT64_C(0x4000)     /*  16 KiB (   1 page) */
-#define G7P_SRC_SIZE        UINT64_C(0x00c00000) /*  12 MiB ( 768 pages: 2048*1536*4) */
+#define G7P_PARAMS_SIZE     UINT64_C(0x4000)     /*  16 KiB (    1 page) */
+#define G7P_CDM_SIZE        UINT64_C(0x4000)     /*  16 KiB (    1 page) */
+#define G7P_SRC_SIZE        UINT64_C(0x02400000) /*  36 MiB ( 2304 pages: 4096*2304*4) */
 #define G7P_DST_SIZE        G7P_READBACK_BYTES
 
 #define G7P_PARAMS_PAGES     ((uint32_t)(G7P_PARAMS_SIZE / G7P_PAGE_SIZE))
@@ -88,10 +88,11 @@ extern void g7_agx_log(const char *name, uint64_t a, uint64_t b, uint64_t c);
     (G7P_PARAMS_PAGES + G7P_CDM_PAGES + G7P_SRC_PAGES + G7P_DST_PAGES + \
      G7P_USC_HELPER_PAGES + G7P_USC_CODE_PAGES)
 
-#define G7P_UAT_CHUNK_PAGES  256u /* 4 MiB per UAT mapping chunk */
-#define G7P_SPAN_COUNT       6u
-#define G7P_GUARD_COUNT      13u
-#define G7P_UAT_MAP_SLOTS    (1u + 1u + 3u + 9u + 1u + 1u) /* 16 mapping records */
+#define G7P_UAT_CHUNK_PAGES   1024u /* 16 MiB per UAT mapping chunk */
+#define G7P_SPAN_COUNT        6u
+#define G7P_GUARD_COUNT       13u
+#define G7P_UAT_MAP_SLOTS     (1u + 1u + 3u + 3u + 1u + 1u) /* 10 mapping records */
+#define G7P_GOP_DST_UAT_SLOTS 3u                            /* <= 36 MiB GOP span */
 
 #define G7P_CTX_MIN          5u
 #define G7P_CTX_MAX          62u
@@ -110,7 +111,7 @@ _Static_assert(G7P_LOCAL_SIZE_X == 8u && G7P_LOCAL_SIZE_Y == 8u && G7P_LOCAL_SIZ
 _Static_assert(G7P_COMPUTE_CMD_BYTES == 200u, "G15C UAPI compute command is 200 bytes");
 _Static_assert(G7P_SRC_SIZE == (uint64_t)G7P_SUBMIT_MAX_SRC_PITCH *
                                (uint64_t)G7P_SUBMIT_MAX_SRC_HEIGHT * 4u,
-               "source DMA size matches max 2048x1536 XRGB8888");
+               "source DMA size matches max 4096x2304 XRGB8888");
 _Static_assert(G7P_DST_SIZE == (uint64_t)G7P_SUBMIT_MAX_DST_PITCH *
                                (uint64_t)G7P_SUBMIT_MAX_DST_HEIGHT * 4u,
                "destination DMA size matches max 4096x2304 30-bit output");
@@ -121,19 +122,23 @@ _Static_assert((G7P_PARAMS_SIZE & (G7P_PAGE_SIZE - 1u)) == 0u &&
                (G7P_USC_HELPER_SIZE & (G7P_PAGE_SIZE - 1u)) == 0u &&
                (G7P_USC_CODE_SIZE & (G7P_PAGE_SIZE - 1u)) == 0u,
                "all private DMA allocations must be strict 16 KiB multiples");
-_Static_assert(G7P_SRC_PAGES == 3u * G7P_UAT_CHUNK_PAGES &&
-               G7P_DST_PAGES == 9u * G7P_UAT_CHUNK_PAGES &&
-               G7P_TOTAL_USER_PAGES == 3076u &&
-               G7P_UAT_MAP_SLOTS + 464u <= AGXW_KERNEL_UAT_MAX_MAPPINGS,
-               "present VM fits UAT mapping slot budget alongside G15C job objects");
+_Static_assert(((G7P_SRC_PAGES + G7P_UAT_CHUNK_PAGES - 1u) / G7P_UAT_CHUNK_PAGES) == 3u &&
+               ((G7P_DST_PAGES + G7P_UAT_CHUNK_PAGES - 1u) / G7P_UAT_CHUNK_PAGES) == 3u &&
+               G7P_TOTAL_USER_PAGES == 4612u &&
+               G7P_UAT_MAP_SLOTS + G7P_GOP_DST_UAT_SLOTS + 464u + 9u + 8u <=
+                   AGXW_KERNEL_UAT_MAX_MAPPINGS,
+               "present VM + GOP_DST + 2D + 3D + G15C job must stay <= 512 UAT mappings");
 _Static_assert(G7P_PARAMS_VA == UINT64_C(0x4000000000) &&
+               G7P_GOP_DST_VA == UINT64_C(0x4600000000) &&
                G7P_SRC_VA == UINT64_C(0x5000000000) &&
                G7P_DST_VA == UINT64_C(0x6000000000) &&
                G7P_USC_HELPER_VA == UINT64_C(0x10000000000),
                "present shader fixed VA contract");
 _Static_assert(G7P_PARAMS_VA - G7P_PAGE_SIZE >= G7P_KMD_HOLE1_END &&
                G7P_PARAMS_VA + G7P_PARAMS_SIZE + G7P_PAGE_SIZE <= G7P_CDM_VA &&
-               G7P_CDM_VA + G7P_CDM_SIZE + G7P_PAGE_SIZE <= G7P_SRC_VA &&
+               G7P_CDM_VA + G7P_CDM_SIZE + G7P_PAGE_SIZE <= G7P_GOP_DST_VA &&
+               G7P_GOP_DST_VA - G7P_PAGE_SIZE >= UINT64_C(0x4408000000) &&
+               G7P_GOP_DST_VA + G7P_DST_SIZE + G7P_PAGE_SIZE <= G7P_SRC_VA &&
                G7P_SRC_VA + G7P_SRC_SIZE + G7P_PAGE_SIZE <= G7P_DST_VA &&
                G7P_DST_VA + G7P_DST_SIZE + G7P_PAGE_SIZE <= G7P_KMD_HOLE2_START,
                "data spans must lie between KMD holes with unmapped guard pages");
@@ -191,6 +196,8 @@ struct g7p_submit_state {
     uint64_t last_tag;
     uint64_t ttb0;
     uint64_t ttb1;
+    uint64_t gop_dst_pa;
+    uint64_t gop_dst_bytes;
     uint64_t last_gpu_start;
     uint64_t last_gpu_end;
     uint64_t last_elapsed_us;
@@ -198,6 +205,8 @@ struct g7p_submit_state {
     uint8_t  initialized;
     uint8_t  closed;
     uint8_t  faulted;
+    uint8_t  gop_dst_mapped;
+    uint8_t  pad_tail[3];
 };
 
 static struct g7p_submit_state g_psub;
@@ -978,8 +987,10 @@ static int validate_present_params_ex(const struct g7_present *p,
     if (p == NULL)
         return G7P_SUBMIT_ERR_ARGUMENT;
 
-    if (dst_gpu_va != 0u && dst_gpu_va != G7P_DST_VA)
-        return G7P_SUBMIT_ERR_ARGUMENT;
+    if (dst_gpu_va != 0u && dst_gpu_va != G7P_DST_VA) {
+        if (dst_gpu_va != G7P_GOP_DST_VA || !g_psub.gop_dst_mapped)
+            return G7P_SUBMIT_ERR_ARGUMENT;
+    }
 
     if (p->src_width == 0u || p->src_width > G7P_SUBMIT_MAX_SRC_WIDTH ||
         p->src_height == 0u || p->src_height > G7P_SUBMIT_MAX_SRC_HEIGHT ||
@@ -996,6 +1007,13 @@ static int validate_present_params_ex(const struct g7_present *p,
     if (p->dst_y > G7P_SUBMIT_MAX_DST_HEIGHT ||
         p->dst_height > G7P_SUBMIT_MAX_DST_HEIGHT - p->dst_y)
         return G7P_SUBMIT_ERR_BOUNDS;
+
+    if (dst_gpu_va == G7P_GOP_DST_VA) {
+        uint64_t dst_end_bytes =
+            (uint64_t)(p->dst_y + p->dst_height) * (uint64_t)p->dst_pitch * UINT64_C(4);
+        if (dst_end_bytes == 0u || dst_end_bytes > g_psub.gop_dst_bytes)
+            return G7P_SUBMIT_ERR_BOUNDS;
+    }
 
     if (p->row_count == 0u || p->first_row >= p->dst_height ||
         p->row_count > p->dst_height - p->first_row)
@@ -1034,6 +1052,10 @@ static int validate_present_params_ex(const struct g7_present *p,
                                (uint64_t)(uintptr_t)priv[i]->cpu, priv[i]->bytes))
                 return G7P_SUBMIT_ERR_ARGUMENT;
         }
+        if (g_psub.gop_dst_mapped &&
+            ranges_overlap((uint64_t)(uintptr_t)source, src_span_bytes,
+                           g_psub.gop_dst_pa, g_psub.gop_dst_bytes))
+            return G7P_SUBMIT_ERR_ARGUMENT;
         if (g_psub.shared != NULL) {
             for (i = 0u; i < g_psub.shared->span_count; ++i) {
                 if (g_psub.shared->spans[i].cpu != 0u &&
@@ -1060,6 +1082,7 @@ static int validate_present_params_ex(const struct g7_present *p,
         if (ranges_overlap(src_gpu_va, full_bytes, G7P_ZERO_PAGE_VA, G7P_PAGE_SIZE) ||
             ranges_overlap(src_gpu_va, full_bytes, G7P_PARAMS_VA, G7P_PARAMS_SIZE) ||
             ranges_overlap(src_gpu_va, full_bytes, G7P_CDM_VA, G7P_CDM_SIZE) ||
+            ranges_overlap(src_gpu_va, full_bytes, G7P_GOP_DST_VA, G7P_DST_SIZE) ||
             ranges_overlap(src_gpu_va, full_bytes, G7P_SRC_VA, G7P_SRC_SIZE) ||
             ranges_overlap(src_gpu_va, full_bytes, G7P_DST_VA, G7P_DST_SIZE) ||
             ranges_overlap(src_gpu_va, full_bytes, G7P_USC_HELPER_VA, G7P_USC_HELPER_SIZE) ||
@@ -1451,6 +1474,139 @@ int g7_present_open_shared(struct agxw_g17_boot *boot,
     return present_open_common(boot, ops, shared);
 }
 
+int g7_present_submit_map_gop(uint64_t phys_base, uint64_t bytes)
+{
+    const struct agxw_hardware_profile *prof;
+    struct agxw_g17_boot *boot;
+    struct agxw_g17_job *job;
+    struct ntasi_agx_uat_prot prot_rw;
+    struct g7p_span_spec sp;
+    const struct agxw_g17_job_memory *priv[G7P_SPAN_COUNT];
+    uint32_t gop_verified = 0u;
+    uint32_t i;
+    int st;
+
+    if (g_psub.faulted || (g_psub.shared != NULL && g_psub.shared->faulted))
+        return psub_fail(G7P_SUBMIT_ERR_FAULT, 0);
+    if (!g_psub.initialized || g_psub.closed ||
+        (g_psub.shared != NULL && g_psub.shared->closed))
+        return psub_fail(G7P_SUBMIT_ERR_STATE, 0);
+
+    boot = g_psub.boot;
+    job = psub_job();
+    if (!boot_live(boot) || !job->published || job->faulted)
+        return psub_fail(G7P_SUBMIT_ERR_STATE, 0);
+
+    if (g_psub.shared != NULL) {
+        if (g_psub.shared->busy)
+            return psub_fail(G7P_SUBMIT_ERR_BUSY, 0);
+    } else {
+        if (job->inflight_generation != 0u || job->inflight_count != 0u ||
+            !agxw_g15_job_retirement_proven(job))
+            return psub_fail(G7P_SUBMIT_ERR_BUSY, 0);
+    }
+
+    if (!phys_span_valid(phys_base, bytes) || bytes > G7P_DST_SIZE)
+        return psub_fail(G7P_SUBMIT_ERR_BOUNDS, 0);
+
+    if (g_psub.gop_dst_mapped) {
+        if (g_psub.gop_dst_pa == phys_base && g_psub.gop_dst_bytes == bytes)
+            return G7P_SUBMIT_OK;
+        return psub_fail(G7P_SUBMIT_ERR_STATE, 0);
+    }
+
+    prof = agxw_profile_lookup(AGXW_PROFILE_J516C);
+    if (prof == NULL || !agxw_profile_user_range(prof, G7P_GOP_DST_VA, bytes))
+        return psub_fail(G7P_SUBMIT_ERR_UAT, 0);
+
+    /* Prove external GOP span is strictly disjoint from all private DMA spans,
+     * UAT roots, firmware carveouts, and any shared-job spans. */
+    priv[0] = &g_psub.params_mem;
+    priv[1] = &g_psub.cdm_mem;
+    priv[2] = &g_psub.src_mem;
+    priv[3] = &g_psub.dst_mem;
+    priv[4] = &g_psub.usc_helper_mem;
+    priv[5] = &g_psub.usc_code_mem;
+    for (i = 0u; i < G7P_SPAN_COUNT; ++i) {
+        if (ranges_overlap(phys_base, bytes, priv[i]->physical, priv[i]->bytes))
+            return psub_fail(G7P_SUBMIT_ERR_ALLOC, 0);
+    }
+    if (ranges_overlap(phys_base, bytes, g_psub.ttb0_root.physical_address, G7P_PAGE_SIZE) ||
+        ranges_overlap(phys_base, bytes, g_psub.ttb1_root.physical_address, G7P_PAGE_SIZE))
+        return psub_fail(G7P_SUBMIT_ERR_ALLOC, 0);
+    for (i = 0u; i < AGXW_G17_REGIONS; ++i) {
+        if (ranges_overlap(phys_base, bytes,
+                           boot->config.regions[i].physical,
+                           boot->config.regions[i].size))
+            return psub_fail(G7P_SUBMIT_ERR_ALLOC, 0);
+    }
+    if (ranges_overlap(phys_base, bytes,
+                       boot->config.g15c_text.physical,
+                       boot->config.g15c_text.size) ||
+        ranges_overlap(phys_base, bytes,
+                       boot->config.g15c_shared_ro.physical,
+                       boot->config.g15c_shared_ro.size) ||
+        (boot->config.lower_root.physical_address != 0u &&
+         ranges_overlap(phys_base, bytes,
+                        boot->config.lower_root.physical_address,
+                        G7P_PAGE_SIZE)))
+        return psub_fail(G7P_SUBMIT_ERR_ALLOC, 0);
+    if (g_psub.shared != NULL) {
+        for (i = 0u; i < g_psub.shared->span_count; ++i) {
+            if (ranges_overlap(phys_base, bytes,
+                               g_psub.shared->spans[i].pa,
+                               g_psub.shared->spans[i].size))
+                return psub_fail(G7P_SUBMIT_ERR_ALLOC, 0);
+        }
+    }
+
+    if (verify_unmapped_page(G7P_GOP_DST_VA - G7P_PAGE_SIZE) != G7P_SUBMIT_OK ||
+        verify_unmapped_page(G7P_GOP_DST_VA + bytes) != G7P_SUBMIT_OK)
+        return g_psub.last_error;
+
+    if (ntasi_agx_uat_user_protection(true, true, &prot_rw) != NTASI_AGX_UAT_OK)
+        return psub_fail(G7P_SUBMIT_ERR_UAT, 0);
+
+    sp = (struct g7p_span_spec){
+        G7P_GOP_DST_VA, phys_base, NULL, bytes,
+        (uint32_t)(bytes / G7P_PAGE_SIZE), 1u, {0u, 0u, 0u}
+    };
+
+    agxw_kernel_uat_batch_begin(&g_psub.user_vm);
+    st = map_span_chunked(&sp, &prot_rw);
+    agxw_kernel_uat_batch_end(&g_psub.user_vm);
+    if (st != G7P_SUBMIT_OK)
+        return st;
+
+    if (boot->ops.tlbi_asid != NULL)
+        boot->ops.tlbi_asid(boot->ops.context, g_psub.context);
+    else
+        boot->ops.tlbi_all(boot->ops.context);
+
+    st = verify_span_pages(&sp, &prot_rw, &gop_verified);
+    if (st != G7P_SUBMIT_OK || gop_verified != sp.pages) {
+        return terminal_fault("g7p_gop_uat_verify", G7P_SUBMIT_ERR_UAT,
+                              g_psub.last_upstream_status,
+                              AGXW_G17_JOB_ERR_MAPPING, G7P_GOP_DST_VA,
+                              0, 0u, 0u);
+    }
+    if (verify_unmapped_page(G7P_GOP_DST_VA - G7P_PAGE_SIZE) != G7P_SUBMIT_OK ||
+        verify_unmapped_page(G7P_GOP_DST_VA + bytes) != G7P_SUBMIT_OK) {
+        return terminal_fault("g7p_gop_guard", G7P_SUBMIT_ERR_UAT,
+                              g_psub.last_upstream_status,
+                              AGXW_G17_JOB_ERR_MAPPING, G7P_GOP_DST_VA,
+                              0, 0u, 0u);
+    }
+
+    g_psub.gop_dst_pa = phys_base;
+    g_psub.gop_dst_bytes = bytes;
+    g_psub.gop_dst_mapped = 1u;
+    g_psub.verified_pages += gop_verified;
+    g_psub.last_error = G7P_SUBMIT_OK;
+    g_psub.last_upstream_status = 0;
+    return G7P_SUBMIT_OK;
+}
+
 /* This surface has no CPU writers after clean_all_open_buffers. Invalidate the
  * rendered rows plus one adjacent guard row above and below (clamped strictly
  * inside dst_mem) so top/bottom letterbox guards (e.g. 1280x800, 1920x1080) and
@@ -1703,7 +1859,8 @@ int g7_present_submit_zc(const struct g7_present *params,
             }
 
             agxw_boot_barrier(boot);
-            acquire_rows(params);
+            if (dst_gpu_va != G7P_GOP_DST_VA)
+                acquire_rows(params);
             (void)agxw_g15_job_read_compute_timestamps(job, expected_gen,
                                                        &gpu_s, &gpu_e);
             g_psub.retirements++;
@@ -1715,7 +1872,9 @@ int g7_present_submit_zc(const struct g7_present *params,
             g_psub.last_error = G7P_SUBMIT_OK;
             g_psub.last_upstream_status = 0;
             g7_agx_shared_job_release(g_psub.shared);
-            *result = (uint32_t *)(void *)g_psub.dst_mem.cpu;
+            *result = (dst_gpu_va == G7P_GOP_DST_VA)
+                          ? (uint32_t *)(void *)(uintptr_t)g_psub.gop_dst_pa
+                          : (uint32_t *)(void *)g_psub.dst_mem.cpu;
             return G7P_SUBMIT_OK;
         }
 

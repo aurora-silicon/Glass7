@@ -164,6 +164,8 @@ static int zc_validate_slot_va_and_geom(uint32_t width,
         zc_ranges_overlap(gpu_va, backing_bytes, G7_ZC_PRESENT_PARAMS_VA, G7_ZC_PAGE_SIZE) ||
         zc_ranges_overlap(gpu_va, backing_bytes, G7_ZC_PRESENT_CDM_VA, G7_ZC_PAGE_SIZE) ||
         zc_ranges_overlap(gpu_va, backing_bytes,
+                          G7_ZC_PRESENT_GOP_DST_VA, G7_ZC_PRESENT_DST_SZ) ||
+        zc_ranges_overlap(gpu_va, backing_bytes,
                           G7_ZC_PRESENT_SRC_FALLBACK_VA, G7_ZC_PRESENT_SRC_FALLBACK_SZ) ||
         zc_ranges_overlap(gpu_va, backing_bytes,
                           G7_ZC_PRESENT_DST_VA, G7_ZC_PRESENT_DST_SZ))
@@ -766,6 +768,7 @@ int g7_zc_present_submit_frame(struct g7_zc_state *ctx,
     uint32_t clamped_end = 0u;
     uint32_t was_clamped = 0u;
     uint32_t fallback_reason = G7_ZC_SRC_GPU_ZEROCOPY;
+    uint64_t target_dst_va;
     uint32_t *result_ptr = NULL;
     int try_zerocopy = 0;
     int rc;
@@ -778,6 +781,14 @@ int g7_zc_present_submit_frame(struct g7_zc_state *ctx,
     if (!ctx->initialized) {
         out->reason = G7_ZC_SRC_FB_DISABLED;
         return G7_ZC_ERR_STATE;
+    }
+
+    target_dst_va = (req->dst_gpu_va != 0u) ? req->dst_gpu_va : G7_ZC_PRESENT_DST_VA;
+    if (target_dst_va != G7_ZC_PRESENT_DST_VA &&
+        target_dst_va != G7_ZC_PRESENT_GOP_DST_VA) {
+        out->reason = G7_ZC_SRC_FB_VA_INVALID;
+        ctx->stats.reason_counts[G7_ZC_SRC_FB_VA_INVALID]++;
+        return G7_ZC_ERR_INVALID_VA;
     }
 
     /* 1. Clamp dirty band safely (critical for odd heights such as 1728x1117). */
@@ -878,8 +889,10 @@ int g7_zc_present_submit_frame(struct g7_zc_state *ctx,
             zc_zero_mem(&uniform, sizeof(uniform));
             zc_copy_mem(&uniform.base, &params, sizeof(params));
             uniform.src_gpu_va = res.gpu_va;
-            uniform.dst_gpu_va = G7_ZC_PRESENT_DST_VA;
+            uniform.dst_gpu_va = target_dst_va;
             uniform.flags = G7_ZC_UNIFORM_FLAG_ZEROCOPY | G7_ZC_UNIFORM_FLAG_PRE_BARRIER;
+            if (target_dst_va == G7_ZC_PRESENT_GOP_DST_VA)
+                uniform.flags |= G7_ZC_UNIFORM_FLAG_DIRECT_GOP;
             if (res.src_pitch_px > req->query.width)
                 uniform.flags |= G7_ZC_UNIFORM_FLAG_PADDED_PITCH;
             if (was_clamped != 0u)
@@ -906,12 +919,15 @@ int g7_zc_present_submit_frame(struct g7_zc_state *ctx,
             total_saved = rb_saved + up_saved;
 
             ctx->stats.zc_frames++;
+            if (target_dst_va == G7_ZC_PRESENT_GOP_DST_VA)
+                ctx->stats.direct_gop_frames++;
             ctx->stats.readback_bytes_saved += rb_saved;
             ctx->stats.upload_bytes_saved += up_saved;
             ctx->stats.bytes_saved += total_saved;
             ctx->stats.reason_counts[G7_ZC_SRC_GPU_ZEROCOPY]++;
 
             out->used_zerocopy = 1u;
+            out->used_direct_gop = (target_dst_va == G7_ZC_PRESENT_GOP_DST_VA) ? 1u : 0u;
             out->reason = G7_ZC_SRC_GPU_ZEROCOPY;
             out->bound_surf_id = res.surf_id;
             out->bytes_saved_this_frame = total_saved;

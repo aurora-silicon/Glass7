@@ -141,9 +141,12 @@ int g7_zc_inc_compile_probe(UEFI_CSM_HOST_CTX *H, CSM_MACHINE *M,
         return -3;
     if (!G7ZeroCopyCanEvictSlot(D->surf_id))
         return -4;
-    if (!G7ZeroCopyTryPresentFrame(H, M, Px, D->width, D->height,
-                                   D->pitch_bytes >> 2, 0u, D->height, CSM_TRUE))
+    if (G7ZeroCopyTryPresentFrame(H, M, Px, D->width, D->height,
+                                  D->pitch_bytes >> 2, 0u, D->height, CSM_TRUE) != G7_ZC_TRY_PRESENTED)
         return -5;
+    if (G7ZeroCopyTryPresentFrame(H, M, Px, D->width, D->height,
+                                  D->pitch_bytes >> 2, 0u, D->height, CSM_FALSE) != G7_ZC_TRY_SKIPPED)
+        return -6;
     G7ZeroCopyOnGuestBar0Write(M, D->primary_gpa, 64u);
     G7ZeroCopyOnVbeModeOrPanChange(M);
     G7ZeroCopyOnAccel2dSyncOp(G7_2D_SYNC_FROM_CPU, D->surf_id);
@@ -167,9 +170,9 @@ E2E_HOST_C = r"""/* SPDX-License-Identifier: MIT */
 #include "accel2d_abi.h"
 
 #define SIM_BAR0_GPA     UINT64_C(0xE0000000)
-#define SIM_BAR0_BYTES   (32u * 1024u * 1024u)
-#define SIM_POOL_BYTES   (64u * 1024u * 1024u)
-#define SIM_FB_SRC_BYTES (12u * 1024u * 1024u)
+#define SIM_BAR0_BYTES   (128u * 1024u * 1024u)
+#define SIM_POOL_BYTES   (128u * 1024u * 1024u)
+#define SIM_FB_SRC_BYTES (36u * 1024u * 1024u)
 #define SIM_DST_MAX_W    4096u
 #define SIM_DST_MAX_H    2304u
 #define SIM_DST_BYTES    ((size_t)SIM_DST_MAX_W * (size_t)SIM_DST_MAX_H * 4u)
@@ -263,16 +266,29 @@ static void G7PresentCopyToGop(UEFI_CSM_HOST_CTX *Host,
     }
 }
 
-/* ---- Simulated VM_present + accel2d 64 MiB GPU Pool Environment --------- */
+/* ---- Simulated VM_present + accel2d 128 MiB GPU Pool Environment -------- */
 
 struct sim_gpu {
-    uint8_t  *pool_mem;         /* 64 MiB at G7_ZC_POOL_VA_BASE */
-    uint8_t  *fallback_src_mem; /* 12 MiB at G7_ZC_PRESENT_SRC_FALLBACK_VA */
-    uint32_t *dst_mem;          /* 36 MiB at G7_ZC_PRESENT_DST_VA */
+    uint8_t  *pool_mem;         /* 128 MiB at G7_ZC_POOL_VA_BASE */
+    uint8_t  *fallback_src_mem; /*  36 MiB at G7_ZC_PRESENT_SRC_FALLBACK_VA */
+    uint32_t *dst_mem;          /*  36 MiB at G7_ZC_PRESENT_DST_VA */
     uint32_t *ref_dst_mem;      /* Independent CPU reference output */
-    uint8_t  *bar0_vram;        /* 32 MiB simulated guest BAR0 VRAM */
-    uint32_t *gop_fb;           /* Simulated UEFI GOP scanout buffer */
+    uint8_t  *bar0_vram;        /* 128 MiB simulated guest BAR0 VRAM */
+    uint32_t *gop_fb;           /* 16 KiB-aligned simulated UEFI GOP scanout buffer */
     uint8_t   params_page[64];  /* Encoded uniform at G7_ZC_PRESENT_PARAMS_VA */
+
+    /* Direct-to-GOP mapping & dirty-row forwarding simulation */
+    int       force_gop_map_fail;
+    int       gop_mapped;
+    uint64_t  gop_mapped_base;
+    uint64_t  gop_mapped_bytes;
+    uint32_t  gop_map_calls;
+    uint32_t  direct_gop_submit_calls;
+    uint32_t  dirty_surf_id;
+    uint32_t  dirty_min_y;
+    uint32_t  dirty_max_y;
+    int       dirty_valid;
+    uint32_t  dirty_consume_calls;
 
     /* Hardware/backend fault & behavior knobs */
     int       accel2d_healthy;
@@ -291,7 +307,10 @@ struct sim_gpu {
     uint32_t  currently_pinned_surf;
     uint32_t  fence_wait_calls;
     uint64_t  last_src_gpu_va;
+    uint64_t  last_dst_gpu_va;
     uint32_t  last_uniform_flags;
+    uint32_t  last_first_row;
+    uint32_t  last_row_count;
 
     /* In-flight LRU eviction negative test hook */
     struct g7_zc_state *inflight_zc_ctx;
@@ -384,10 +403,17 @@ static int sim_execute_present_shader(struct sim_gpu *g)
     const uint32_t *src_ptr = NULL;
     size_t src_limit_px = 0u;
     uint32_t *dst_ptr = NULL;
+    size_t dst_limit_px = 0u;
 
-    if (dst_gpu_va != G7_ZC_PRESENT_DST_VA)
+    if (dst_gpu_va == G7_ZC_PRESENT_DST_VA) {
+        dst_ptr = g->dst_mem;
+        dst_limit_px = SIM_DST_BYTES / 4u;
+    } else if (dst_gpu_va == G7_ZC_PRESENT_GOP_DST_VA && g->gop_mapped) {
+        dst_ptr = (uint32_t *)(void *)(uintptr_t)g->gop_mapped_base;
+        dst_limit_px = (size_t)(g->gop_mapped_bytes / 4u);
+    } else {
         return -101;
-    dst_ptr = g->dst_mem;
+    }
 
     if (src_gpu_va >= G7_ZC_POOL_VA_BASE &&
         src_gpu_va < G7_ZC_POOL_VA_BASE + SIM_POOL_BYTES &&
@@ -423,7 +449,7 @@ static int sim_execute_present_shader(struct sim_gpu *g)
                     uint32_t src_y = (uint32_t)(((uint64_t)y * (uint64_t)src_h) / (uint64_t)dst_h);
                     size_t sidx = (size_t)src_y * (size_t)src_pitch + src_x;
                     size_t didx = (size_t)(dst_y + y) * (size_t)dst_pitch + (dst_x + x);
-                    if (sidx >= src_limit_px || didx >= SIM_DST_BYTES / 4u)
+                    if (sidx >= src_limit_px || didx >= dst_limit_px)
                         return -103;
                     uint32_t xrgb = src_ptr[sidx];
                     uint32_t packed = UINT32_C(0xc0000000) |
@@ -485,7 +511,10 @@ static int sim_op_submit_gpu(void *ctx,
     struct sim_gpu *g = (struct sim_gpu *)ctx;
     g->submit_calls++;
     g->last_src_gpu_va = u->src_gpu_va;
+    g->last_dst_gpu_va = u->dst_gpu_va;
     g->last_uniform_flags = u->flags;
+    g->last_first_row = u->base.first_row;
+    g->last_row_count = u->base.row_count;
 
     /* If armed, probe LRU eviction & rebind safety WHILE present is in flight! */
     if (g->inflight_zc_ctx != NULL && g->inflight_probe_surf_id != 0u) {
@@ -527,11 +556,54 @@ static int sim_op_submit_gpu(void *ctx,
     int rc = sim_execute_present_shader(g);
     if (rc != 0)
         return rc;
-    *result_out = g->dst_mem;
+    if (u->dst_gpu_va == G7_ZC_PRESENT_GOP_DST_VA) {
+        g->direct_gop_submit_calls++;
+        *result_out = (uint32_t *)(void *)(uintptr_t)g->gop_mapped_base;
+    } else {
+        *result_out = g->dst_mem;
+    }
     return 0;
 }
 
 /* Backend entrypoints required by G7ZeroCopyScanout.inc */
+int g7_agx_present_map_gop(uint64_t phys_base, uint64_t bytes)
+{
+    g_gpu.gop_map_calls++;
+    if (g_gpu.force_gop_map_fail)
+        return -1;
+    if (phys_base == 0u || bytes == 0u ||
+        ((phys_base | bytes) & (G7_ZC_PAGE_SIZE - UINT64_C(1))) != 0u ||
+        bytes > G7_ZC_PRESENT_DST_SZ)
+        return -2;
+    if (g_gpu.gop_mapped) {
+        return (g_gpu.gop_mapped_base == phys_base && g_gpu.gop_mapped_bytes == bytes) ? 0 : -3;
+    }
+    g_gpu.gop_mapped = 1;
+    g_gpu.gop_mapped_base = phys_base;
+    g_gpu.gop_mapped_bytes = bytes;
+    return 0;
+}
+int g7_agx_2d_get_dirty_rows(uint32_t surf_id,
+                             uint32_t *min_y_out,
+                             uint32_t *max_y_out,
+                             uint32_t consume)
+{
+    if (!g_gpu.dirty_valid || g_gpu.dirty_surf_id != surf_id ||
+        g_gpu.dirty_min_y >= g_gpu.dirty_max_y) {
+        if (consume != 0u) {
+            g_gpu.dirty_valid = 0;
+            g_gpu.dirty_consume_calls++;
+        }
+        return -1;
+    }
+    if (min_y_out != NULL) *min_y_out = g_gpu.dirty_min_y;
+    if (max_y_out != NULL) *max_y_out = g_gpu.dirty_max_y;
+    if (consume != 0u) {
+        g_gpu.dirty_valid = 0;
+        g_gpu.dirty_consume_calls++;
+    }
+    return 0;
+}
 int g7_agx_present_submit_zc(const struct g7_zc_present_uniform *u,
                              const uint32_t *cpu_src,
                              uint32_t **result_out)
@@ -592,6 +664,17 @@ static struct g7_zc_present_ops make_ops(void)
 
 static void reset_sim_knobs(void)
 {
+    g_gpu.force_gop_map_fail = 0;
+    g_gpu.gop_mapped = 0;
+    g_gpu.gop_mapped_base = 0u;
+    g_gpu.gop_mapped_bytes = 0u;
+    g_gpu.gop_map_calls = 0u;
+    g_gpu.direct_gop_submit_calls = 0u;
+    g_gpu.dirty_surf_id = 0u;
+    g_gpu.dirty_min_y = 0u;
+    g_gpu.dirty_max_y = 0u;
+    g_gpu.dirty_valid = 0;
+    g_gpu.dirty_consume_calls = 0u;
     g_gpu.accel2d_healthy = 1;
     g_gpu.force_pin_fail = 0;
     g_gpu.force_fence_fail = 0;
@@ -606,7 +689,10 @@ static void reset_sim_knobs(void)
     g_gpu.currently_pinned_surf = 0u;
     g_gpu.fence_wait_calls = 0u;
     g_gpu.last_src_gpu_va = 0u;
+    g_gpu.last_dst_gpu_va = 0u;
     g_gpu.last_uniform_flags = 0u;
+    g_gpu.last_first_row = 0u;
+    g_gpu.last_row_count = 0u;
     g_gpu.inflight_zc_ctx = NULL;
     g_gpu.inflight_probe_surf_id = 0u;
     g_gpu.inflight_probe_ran = 0;
@@ -1411,10 +1497,15 @@ static int test_t8_fence_va_and_fault_isolation(void)
     bd.pool_page_count = 10u; /* Too small for 1280x1024 */
     REQUIRE(g7_zc_primary_bind(&zc, &bd) == G7_ZC_ERR_INVALID_VA, "t8 reject short pool pages");
 
-    bd.pool_page_start = 4000u;
-    bd.pool_page_count = 200u; /* Exceeds 4096-page 64 MiB pool */
-    bd.gpu_va = G7_ZC_POOL_VA_BASE + (uint64_t)4000u * G7_ZC_PAGE_SIZE;
+    bd.pool_page_start = 8100u;
+    bd.pool_page_count = 200u; /* Exceeds 8192-page 128 MiB pool */
+    bd.gpu_va = G7_ZC_POOL_VA_BASE + (uint64_t)8100u * G7_ZC_PAGE_SIZE;
     REQUIRE(g7_zc_primary_bind(&zc, &bd) == G7_ZC_ERR_INVALID_VA, "t8 reject pool overflow");
+
+    bd.pool_page_start = 0u;
+    bd.pool_page_count = pages_for(h, pitch_b);
+    bd.gpu_va = G7_ZC_PRESENT_GOP_DST_VA; /* Aliases direct-GOP destination */
+    REQUIRE(g7_zc_primary_bind(&zc, &bd) == G7_ZC_ERR_INVALID_VA, "t8 reject gop_dst VA");
 
     /* Valid bind */
     bd.pool_page_start = 0u;
@@ -1441,6 +1532,12 @@ static int test_t8_fence_va_and_fault_isolation(void)
     req.cpu_source = (const uint32_t *)(const void *)g_gpu.bar0_vram;
     req.cpu_pitch_px = w;
     req.cpu_src_bytes = (size_t)h * pitch_b;
+
+    /* 8a2. Invalid request dst_gpu_va rejected before GPU kick */
+    req.dst_gpu_va = UINT64_C(0x4500000000);
+    REQUIRE(g7_zc_present_submit_frame(&zc, &ops, &req, &out) == G7_ZC_ERR_INVALID_VA &&
+            out.reason == G7_ZC_SRC_FB_VA_INVALID, "t8 reject invalid dst_gpu_va");
+    req.dst_gpu_va = 0u;
 
     /* 8b. Stale fence (observed < required) -> refuses unordered read, falls back! */
     g_gpu.force_fence_stale = 1;
@@ -1531,25 +1628,38 @@ static int test_t9_bsp_inc_glue(uint64_t *pixels_checked_out)
     REQUIRE(M.Vga.Dirty == CSM_TRUE, "t9 sets Vga.Dirty without CPU readback");
     REQUIRE(G7ZeroCopyCanEvictSlot(901u) == CSM_TRUE, "t9 can evict when idle");
 
+    /* Exercise G7_ZC_PRESENT_DST_VA copy-to-GOP fallback path in T9 by refusing
+     * GOP map once; T10 exercises full 3456x2234 direct-to-GOP (G7P_GOP_DST_VA). */
+    g_gpu.force_gop_map_fail = 1;
     memset(g_gpu.gop_fb, 0, (size_t)w * h * 4u);
     fill_dst_sentinel(g_gpu.ref_dst_mem, w, h);
     REQUIRE(G7ZeroCopyTryPresentFrame(&Host, &M,
                                       (const uint32_t *)(const void *)g_gpu.bar0_vram,
-                                      w, h, w, 0u, h, CSM_TRUE) == CSM_TRUE,
+                                      w, h, w, 0u, h, CSM_TRUE) == G7_ZC_TRY_PRESENTED,
             "t9 zc present succeeds");
-    REQUIRE(g_mock_gop_copies == 1u && Host.PresentCount == 1u, "t9 copied to GOP");
+    REQUIRE(g_mock_gop_copies == 1u && Host.PresentCount == 0u,
+            "t9 copied to GOP without duplicate Host.PresentCount++");
     REQUIRE(g_gpu.cpu_stage_copies == 0u, "t9 zero cpu staging");
+
+    /* Immediate repeat with identical fence/slot and !NeedClear -> G7_ZC_TRY_SKIPPED! */
+    uint32_t prev_submits = g_gpu.submit_calls;
+    REQUIRE(G7ZeroCopyTryPresentFrame(&Host, &M,
+                                      (const uint32_t *)(const void *)g_gpu.bar0_vram,
+                                      w, h, w, 0u, h, CSM_FALSE) == G7_ZC_TRY_SKIPPED,
+            "t9 idle frame skipped with 0 GPU submits");
+    REQUIRE(g_gpu.submit_calls == prev_submits && g_mock_gop_copies == 1u,
+            "t9 idle skip issued 0 submits and 0 panel copies");
 
     struct g7_present ref_p = {w, h, w, w, h, w, 0u, 0u, 0u, h};
     run_cpu_reference(&ref_p, (const uint32_t *)(const void *)slot_cpu, g_gpu.ref_dst_mem);
     REQUIRE(compare_buffers(g_gpu.gop_fb, g_gpu.ref_dst_mem, w, h) == 0u, "t9 GOP pixels exact");
 
-    /* Direct guest CPU BAR0 write -> TryPresentFrame returns CSM_FALSE so
+    /* Direct guest CPU BAR0 write -> TryPresentFrame returns G7_ZC_TRY_FALLBACK so
      * G7PresentFrame takes its CPU BAR0 snapshot path! */
     G7ZeroCopyOnGuestBar0Write(&M, SIM_BAR0_GPA + 128u, 256u);
     REQUIRE(G7ZeroCopyTryPresentFrame(&Host, &M,
                                       (const uint32_t *)(const void *)g_gpu.bar0_vram,
-                                      w, h, w, 0u, h, CSM_FALSE) == CSM_FALSE,
+                                      w, h, w, 0u, h, CSM_FALSE) == G7_ZC_TRY_FALLBACK,
             "t9 bar0 write forces fallback to G7PresentFrame CPU path");
 
     /* Re-promote, then verify VBE mode/pan invalidation, SYNC_FROM_CPU, and slot eviction! */
@@ -1558,7 +1668,7 @@ static int test_t9_bsp_inc_glue(uint64_t *pixels_checked_out)
     G7ZeroCopyOnVbeModeOrPanChange(&M);
     REQUIRE(G7ZeroCopyTryPresentFrame(&Host, &M,
                                       (const uint32_t *)(const void *)g_gpu.bar0_vram,
-                                      w, h, w, 0u, h, CSM_FALSE) == CSM_FALSE,
+                                      w, h, w, 0u, h, CSM_FALSE) == G7_ZC_TRY_FALLBACK,
             "t9 mode/pan invalidates slot");
 
     g_gpu.retired_fence_seq = 93u;
@@ -1566,7 +1676,7 @@ static int test_t9_bsp_inc_glue(uint64_t *pixels_checked_out)
     G7ZeroCopyOnAccel2dSyncOp(G7_2D_SYNC_FROM_CPU, 901u);
     REQUIRE(G7ZeroCopyTryPresentFrame(&Host, &M,
                                       (const uint32_t *)(const void *)g_gpu.bar0_vram,
-                                      w, h, w, 0u, h, CSM_FALSE) == CSM_FALSE,
+                                      w, h, w, 0u, h, CSM_FALSE) == G7_ZC_TRY_FALLBACK,
             "t9 SYNC_FROM_CPU invalidates slot");
 
     REQUIRE(G7ZeroCopyOnSlotEvicted(901u) == G7_ZC_OK, "t9 slot evicted cleanly");
@@ -1582,9 +1692,182 @@ static int test_t9_bsp_inc_glue(uint64_t *pixels_checked_out)
     return 0;
 }
 
+/* ---- T10: Native 3456x2234 Direct-to-GOP (G7P_GOP_DST_VA) + Dirty Rows + Idle Skip */
+static int test_t10_3456x2234_direct_gop_and_idle_skip(uint64_t *pixels_checked_out,
+                                                       uint64_t *direct_gop_out,
+                                                       uint64_t *idle_skipped_out)
+{
+    CSM_MACHINE M;
+    UEFI_CSM_HOST_CTX Host;
+    struct g7_zc_primary_bind_desc bd;
+    const uint32_t w = 3456u, h = 2234u, pitch_b = 3456u * 4u;
+    /* Place primary above 64 MiB mark (page 4096 = +64 MiB) to prove 128 MiB pool! */
+    const uint32_t page_start = 4096u;
+    const uint32_t page_cnt = pages_for(h, pitch_b); /* 1885 pages = 30,883,840 B */
+
+    REQUIRE(page_cnt == 1885u, "t10 3456x2234 must require exactly 1885 16KiB pages");
+    REQUIRE((((uintptr_t)g_gpu.gop_fb) & (G7_ZC_PAGE_SIZE - 1u)) == 0u, "t10 gop_fb 16KiB aligned");
+
+    reset_sim_knobs();
+    g_mock_vcpu_id = 0u;
+    g_mock_present_ready = CSM_TRUE;
+    g_mock_abort_calls = 0u;
+    g_mock_gop_copies = 0u;
+
+    memset(&M, 0, sizeof(M));
+    M.Vga.Bpp = 32u;
+    M.Vga.VbeEnabled = CSM_TRUE;
+    M.Vga.BgaRegs[6] = (uint16_t)w;
+    M.Vga.G7Accel2d.Status = G7_2D_STATUS_IDLE;
+    M.Vga.G7Accel2d.Caps = G7_2D_CAPS_CORE | G7_2D_CAP_BACKEND_G15C;
+
+    memset(&Host, 0, sizeof(Host));
+    Host.FbBase = g_gpu.gop_fb;
+    Host.GopW = w;
+    Host.GopH = h;
+    Host.FbStride = w;
+    Host.FbIs30Bit = CSM_TRUE;
+    Host.FullHeightScale = CSM_TRUE;
+    Host.Machine = &M;
+
+    REQUIRE(G7ZeroCopyInit(&M) == CSM_TRUE, "t10 init");
+
+    uint8_t *slot_cpu = g_gpu.pool_mem + (size_t)page_start * G7_ZC_PAGE_SIZE;
+    fill_surface(slot_cpu, w, h, pitch_b, 110u, 0xffu);
+    fill_surface(g_gpu.bar0_vram, w, h, pitch_b, 7u, 0xffu); /* Stale BAR0 */
+
+    memset(&bd, 0, sizeof(bd));
+    bd.surf_id = 1001u;
+    bd.primary_gpa = SIM_BAR0_GPA;
+    bd.width = w;
+    bd.height = h;
+    bd.pitch_bytes = pitch_b;
+    bd.format = G7_ZC_FMT_X8R8G8B8;
+    bd.pool_page_start = page_start;
+    bd.pool_page_count = page_cnt;
+    bd.gpu_va = G7_ZC_POOL_VA_BASE + (uint64_t)page_start * G7_ZC_PAGE_SIZE;
+    bd.pool_cpu_ptr = slot_cpu;
+
+    REQUIRE(G7ZeroCopyOnAccel2dPrimaryBind(&bd) == G7_ZC_OK, "t10 bind 3456x2234 in upper 64MiB");
+    g_gpu.retired_fence_seq = 100u;
+    REQUIRE(G7ZeroCopyOnAccel2dBatchRetired(&M, 1001u, 100u, 0u) == G7_ZC_OK, "t10 clean");
+
+    /* 10a. Full native 3456x2234 direct-to-GOP (G7P_GOP_DST_VA, panel_us = 0!) */
+    fill_dst_sentinel(g_gpu.gop_fb, w, h);
+    fill_dst_sentinel(g_gpu.ref_dst_mem, w, h);
+    REQUIRE(G7ZeroCopyTryPresentFrame(&Host, &M,
+                                      (const uint32_t *)(const void *)g_gpu.bar0_vram,
+                                      w, h, w, 0u, h, CSM_TRUE) == G7_ZC_TRY_PRESENTED,
+            "t10 full direct-to-GOP present");
+    REQUIRE(g_gpu.gop_map_calls == 1u && g_gpu.gop_mapped == 1, "t10 mapped GOP once");
+    REQUIRE(g_gpu.direct_gop_submit_calls == 1u && g_gpu.last_dst_gpu_va == G7_ZC_PRESENT_GOP_DST_VA,
+            "t10 targeted G7P_GOP_DST_VA");
+    REQUIRE((g_gpu.last_uniform_flags & G7_ZC_UNIFORM_FLAG_DIRECT_GOP) != 0u, "t10 direct GOP flag");
+    REQUIRE(g_mock_gop_copies == 0u, "t10 ZERO G7PresentCopyToGop calls (panel_us = 0)");
+    REQUIRE(g_gpu.cpu_stage_copies == 0u && Host.PresentCount == 0u, "t10 zero cpu copy & no dup count");
+
+    struct g7_present ref_full = {w, h, w, w, h, w, 0u, 0u, 0u, h};
+    run_cpu_reference(&ref_full, (const uint32_t *)(const void *)slot_cpu, g_gpu.ref_dst_mem);
+    REQUIRE(compare_buffers(g_gpu.gop_fb, g_gpu.ref_dst_mem, w, h) == 0u,
+            "t10 3456x2234 direct-to-GOP 7,720,704 pixels bit-exact");
+
+    /* 10b. Idle frame (same surf/fence/pan/geom, !NeedClear) -> G7_ZC_TRY_SKIPPED! */
+    REQUIRE(G7ZeroCopyTryPresentFrame(&Host, &M,
+                                      (const uint32_t *)(const void *)g_gpu.bar0_vram,
+                                      w, h, w, 0u, h, CSM_FALSE) == G7_ZC_TRY_SKIPPED,
+            "t10 idle frame skipped");
+    REQUIRE(g_gpu.submit_calls == 1u && g_gpu.direct_gop_submit_calls == 1u && g_mock_gop_copies == 0u,
+            "t10 idle skip burned 0 GPU submits & 0 panel copies");
+
+    /* 10c. Accel2D partial update [900, 964) forwarded into direct-to-GOP! */
+    for (uint32_t y = 900u; y < 964u; ++y) {
+        uint32_t *row = (uint32_t *)(void *)(slot_cpu + (size_t)y * pitch_b);
+        for (uint32_t x = 0u; x < w; ++x)
+            row[x] = gen_pixel(222u, x, y, 0xffu);
+    }
+    g_gpu.dirty_surf_id = 1001u;
+    g_gpu.dirty_min_y = 900u;
+    g_gpu.dirty_max_y = 964u;
+    g_gpu.dirty_valid = 1;
+    g_gpu.retired_fence_seq = 101u;
+    REQUIRE(G7ZeroCopyOnAccel2dBatchRetired(&M, 1001u, 101u, 0u) == G7_ZC_OK, "t10 clean partial");
+
+    REQUIRE(G7ZeroCopyTryPresentFrame(&Host, &M,
+                                      (const uint32_t *)(const void *)g_gpu.bar0_vram,
+                                      w, h, w, 0u, h, CSM_FALSE) == G7_ZC_TRY_PRESENTED,
+            "t10 dirty-band direct-to-GOP present");
+    REQUIRE(g_gpu.submit_calls == 2u && g_gpu.direct_gop_submit_calls == 2u, "t10 2nd direct GOP submit");
+    REQUIRE(g_gpu.last_first_row == 900u && g_gpu.last_row_count == 64u,
+            "t10 forwarded Accel2D vertical dirty band [900, 964)");
+    REQUIRE(g_gpu.dirty_valid == 0 && g_gpu.dirty_consume_calls >= 1u, "t10 consumed dirty band");
+    REQUIRE(g_mock_gop_copies == 0u, "t10 partial still 0 panel copies");
+
+    struct g7_present ref_band = {w, h, w, w, h, w, 0u, 0u, 900u, 64u};
+    run_cpu_reference(&ref_band, (const uint32_t *)(const void *)slot_cpu, g_gpu.ref_dst_mem);
+    REQUIRE(compare_buffers(g_gpu.gop_fb, g_gpu.ref_dst_mem, w, h) == 0u,
+            "t10 full 3456x2234 GOP matches bit-exact after partial direct-to-GOP update");
+
+    /* 10d. Idle again after partial update -> G7_ZC_TRY_SKIPPED! */
+    REQUIRE(G7ZeroCopyTryPresentFrame(&Host, &M,
+                                      (const uint32_t *)(const void *)g_gpu.bar0_vram,
+                                      w, h, w, 0u, h, CSM_FALSE) == G7_ZC_TRY_SKIPPED,
+            "t10 post-partial idle skip");
+    REQUIRE(g_gpu.submit_calls == 2u, "t10 post-partial skip issued 0 submits");
+
+    /* 10e. NeedClear=TRUE forces full repaint even on identical fence! */
+    REQUIRE(G7ZeroCopyTryPresentFrame(&Host, &M,
+                                      (const uint32_t *)(const void *)g_gpu.bar0_vram,
+                                      w, h, w, 0u, h, CSM_TRUE) == G7_ZC_TRY_PRESENTED,
+            "t10 NeedClear overrides idle skip");
+    REQUIRE(g_gpu.submit_calls == 3u && g_gpu.last_first_row == 0u && g_gpu.last_row_count == h,
+            "t10 NeedClear painted full 2234 rows");
+    REQUIRE(g_mock_gop_copies == 0u, "t10 NeedClear full-panel 0 panel copies");
+
+    /* Capture T10 direct-to-GOP & idle-skip telemetry before 10f re-init. */
+    {
+        struct g7_zc_stats t10_st;
+        g7_zc_get_stats(&gG7ZcState, &t10_st);
+        REQUIRE(t10_st.direct_gop_frames == 3u && gG7ZcIdleSkipped == 2u,
+                "t10 telemetry direct_gop_frames==3 and idle_skipped==2");
+        if (direct_gop_out) *direct_gop_out = t10_st.direct_gop_frames;
+        if (idle_skipped_out) *idle_skipped_out = gG7ZcIdleSkipped;
+    }
+
+    /* 10f. Unaligned GOP base cleanly falls back to G7_ZC_PRESENT_DST_VA + G7PresentCopyToGop */
+    REQUIRE(G7ZeroCopyInit(&M) == CSM_TRUE, "t10 re-init for unaligned test");
+    g_gpu.gop_mapped = 0;
+    Host.FbBase = g_gpu.gop_fb + 1u; /* Misaligned (+4 bytes, not 16 KiB aligned!) */
+    Host.GopW = 1280u;
+    Host.GopH = 1024u;
+    Host.FbStride = 1280u;
+    bd.surf_id = 1002u;
+    bd.width = 1280u;
+    bd.height = 1024u;
+    bd.pitch_bytes = 1280u * 4u;
+    bd.pool_page_start = 0u;
+    bd.pool_page_count = pages_for(1024u, 1280u * 4u);
+    bd.gpu_va = G7_ZC_POOL_VA_BASE;
+    bd.pool_cpu_ptr = g_gpu.pool_mem;
+    fill_surface(g_gpu.pool_mem, 1280u, 1024u, 1280u * 4u, 77u, 0xffu);
+    M.Vga.BgaRegs[6] = 1280u;
+    REQUIRE(G7ZeroCopyOnAccel2dPrimaryBind(&bd) == G7_ZC_OK, "t10 unaligned bind");
+    g_gpu.retired_fence_seq = 102u;
+    REQUIRE(G7ZeroCopyOnAccel2dBatchRetired(&M, 1002u, 102u, 0u) == G7_ZC_OK, "t10 unaligned clean");
+    REQUIRE(G7ZeroCopyTryPresentFrame(&Host, &M,
+                                      (const uint32_t *)(const void *)g_gpu.bar0_vram,
+                                      1280u, 1024u, 1280u, 0u, 1024u, CSM_TRUE) == G7_ZC_TRY_PRESENTED,
+            "t10 unaligned GOP falls back to G7P_DST_VA cleanly");
+    REQUIRE(g_gpu.last_dst_gpu_va == G7_ZC_PRESENT_DST_VA && g_mock_gop_copies == 1u,
+            "t10 unaligned GOP used G7P_DST_VA + G7PresentCopyToGop");
+
+    *pixels_checked_out = 2u * (uint64_t)w * (uint64_t)h;
+    return 0;
+}
+
 int main(void)
 {
-    uint64_t px1 = 0u, px2 = 0u, px3 = 0u, px4 = 0u, px5 = 0u, px6 = 0u, px9 = 0u;
+    uint64_t px1 = 0u, px2 = 0u, px3 = 0u, px4 = 0u, px5 = 0u, px6 = 0u, px9 = 0u, px10 = 0u;
+    uint64_t t10_direct_gop = 0u, t10_idle_skipped = 0u;
     int rc = 0;
 
     memset(&g_gpu, 0, sizeof(g_gpu));
@@ -1593,31 +1876,33 @@ int main(void)
     g_gpu.dst_mem          = (uint32_t *)calloc(1u, SIM_DST_BYTES);
     g_gpu.ref_dst_mem      = (uint32_t *)calloc(1u, SIM_DST_BYTES);
     g_gpu.bar0_vram        = (uint8_t  *)calloc(1u, SIM_BAR0_BYTES);
-    g_gpu.gop_fb           = (uint32_t *)calloc(1u, SIM_DST_BYTES);
+    g_gpu.gop_fb           = (uint32_t *)aligned_alloc((size_t)G7_ZC_PAGE_SIZE, SIM_DST_BYTES);
+    if (g_gpu.gop_fb != NULL) {
+        memset(g_gpu.gop_fb, 0, SIM_DST_BYTES);
+    }
     if (!g_gpu.pool_mem || !g_gpu.fallback_src_mem || !g_gpu.dst_mem ||
         !g_gpu.ref_dst_mem || !g_gpu.bar0_vram || !g_gpu.gop_fb) {
         fprintf(stderr, "OOM allocating simulated GPU arenas\n");
         return 2;
     }
 
-    if (test_t1_1280x1024(&px1) != 0)                { rc = 11; goto done; }
-    if (test_t2_1728x1117_odd_height(&px2) != 0)     { rc = 12; goto done; }
-    if (test_t3_1920x1080(&px3) != 0)                { rc = 13; goto done; }
-    if (test_t4_cpu_dirty_fallback(&px4) != 0)       { rc = 14; goto done; }
-    if (test_t5_mode_stride_format(&px5) != 0)       { rc = 15; goto done; }
-    if (test_t6_dispi_panning_and_flip(&px6) != 0)   { rc = 16; goto done; }
-    if (test_t7_lru_eviction_pin_safety() != 0)      { rc = 17; goto done; }
-    if (test_t8_fence_va_and_fault_isolation() != 0) { rc = 18; goto done; }
-    if (test_t9_bsp_inc_glue(&px9) != 0)             { rc = 19; goto done; }
+    if (test_t1_1280x1024(&px1) != 0)                            { rc = 11; goto done; }
+    if (test_t2_1728x1117_odd_height(&px2) != 0)                 { rc = 12; goto done; }
+    if (test_t3_1920x1080(&px3) != 0)                            { rc = 13; goto done; }
+    if (test_t4_cpu_dirty_fallback(&px4) != 0)                   { rc = 14; goto done; }
+    if (test_t5_mode_stride_format(&px5) != 0)                   { rc = 15; goto done; }
+    if (test_t6_dispi_panning_and_flip(&px6) != 0)               { rc = 16; goto done; }
+    if (test_t7_lru_eviction_pin_safety() != 0)                  { rc = 17; goto done; }
+    if (test_t8_fence_va_and_fault_isolation() != 0)             { rc = 18; goto done; }
+    if (test_t9_bsp_inc_glue(&px9) != 0)                         { rc = 19; goto done; }
+    if (test_t10_3456x2234_direct_gop_and_idle_skip(&px10, &t10_direct_gop, &t10_idle_skipped) != 0) { rc = 20; goto done; }
 
     {
-        struct g7_zc_stats inc_st;
-        g7_zc_get_stats(&gG7ZcState, &inc_st);
         printf("{\n");
         printf("  \"status\": \"ok\",\n");
         printf("  \"executed_on_device\": false,\n");
         printf("  \"total_pixels_verified\": %" PRIu64 ",\n",
-               px1 + px2 + px3 + px4 + px5 + px6 + px9);
+               px1 + px2 + px3 + px4 + px5 + px6 + px9 + px10);
         printf("  \"pixel_mismatches\": 0,\n");
         printf("  \"tests\": {\n");
         printf("    \"t1_1280x1024_zerocopy\": {\"pass\": true, \"pixels_verified\": %" PRIu64 "},\n", px1);
@@ -1628,8 +1913,9 @@ int main(void)
         printf("    \"t6_dispi_panning_and_flip\": {\"pass\": true, \"pixels_verified\": %" PRIu64 "},\n", px6);
         printf("    \"t7_lru_eviction_pin_safety\": {\"pass\": true},\n");
         printf("    \"t8_fence_va_and_fault_isolation\": {\"pass\": true},\n");
-        printf("    \"t9_bsp_inc_glue\": {\"pass\": true, \"pixels_verified\": %" PRIu64 ", \"zc_frames\": %" PRIu64 ", \"cpu_fallback_frames\": %" PRIu64 ", \"bytes_saved\": %" PRIu64 ", \"barrier_waits\": %" PRIu64 "}\n",
-               px9, inc_st.zc_frames, inc_st.cpu_fallback_frames, inc_st.bytes_saved, inc_st.barrier_waits);
+        printf("    \"t9_bsp_inc_glue\": {\"pass\": true, \"pixels_verified\": %" PRIu64 "},\n", px9);
+        printf("    \"t10_3456x2234_direct_gop_and_idle_skip\": {\"pass\": true, \"pixels_verified\": %" PRIu64 ", \"direct_gop_frames\": %" PRIu64 ", \"idle_skipped\": %" PRIu64 "}\n",
+               px10, t10_direct_gop, t10_idle_skipped);
         printf("  }\n");
         printf("}\n");
     }

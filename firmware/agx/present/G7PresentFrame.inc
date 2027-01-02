@@ -25,9 +25,9 @@
 #include "g7_present.h"
 #endif
 
-#define G7_PRESENT_MAX_SRC_W        2048u
-#define G7_PRESENT_MAX_SRC_PITCH    2048u
-#define G7_PRESENT_MAX_SRC_H        1536u
+#define G7_PRESENT_MAX_SRC_W        4096u
+#define G7_PRESENT_MAX_SRC_PITCH    4096u
+#define G7_PRESENT_MAX_SRC_H        2304u
 #define G7_PRESENT_MAX_DST_PITCH    4096u
 #define G7_PRESENT_MAX_DST_H        2304u
 
@@ -47,6 +47,183 @@
 // Total completed real GPU -> GOP frame copies (visible to console telemetry).
 STATIC UINT32  G7PresentedFrames = 0u;
 STATIC UINT64  G7SubmitNs, G7VerifyNs, G7PanelNs;
+
+// Optional Aura EL2 ProMotion 120 Hz display control (HV_CSM_CTL_OP_DISPLAY_*).
+// Probed lazily once on the BSP via AURORA_CSM_CTL_OP_QUERY BIT7; stays a
+// zero-cost no-op on older Aura builds or non-ProMotion Macs and fails closed
+// to the active GOP framebuffer on any init/present/watchdog error.
+#define G7_CSM_CTL_MAGIC              0x4155524143534D43ULL
+#define G7_CSM_CTL_ACK                0x4155524143534D41ULL
+#define G7_CSM_CTL_OP_QUERY           0ULL
+#define G7_CSM_CTL_OP_DISPLAY_INIT    11ULL
+#define G7_CSM_CTL_OP_DISPLAY_PRESENT 12ULL
+#define G7_CSM_CTL_OP_DISPLAY_STATS   13ULL
+#define G7_CSM_CTL_CAP_PROMOTION_120  (1ULL << 7)
+
+STATIC BOOLEAN  G7PromoChecked        = FALSE;
+STATIC BOOLEAN  G7PromoActive         = FALSE;
+STATIC BOOLEAN  G7PromoFailed         = FALSE;
+STATIC BOOLEAN  G7PromoCoalescedDirty = FALSE;
+STATIC UINT64   G7PromoLastTryNs      = 0ULL;
+STATIC UINT32   G7PromoW              = 0u;
+STATIC UINT32   G7PromoH              = 0u;
+STATIC UINT32   G7PromoHz             = 0u;
+
+STATIC VOID
+G7DisplayPromotionMaybeInit (
+  VOID
+  )
+{
+#if defined(EFI_BOOT_SERVICES_SIGNATURE) && (defined(__aarch64__) || defined(_M_ARM64))
+  ARM_HVC_ARGS  Args;
+  INT64         Rc;
+
+  if (G7PromoChecked || G7PromoFailed || CsmGetVcpuId () != 0u) {
+    return;
+  }
+  G7PromoChecked = TRUE;
+
+  ZeroMem (&Args, sizeof (Args));
+  Args.Arg0 = G7_CSM_CTL_MAGIC;
+  Args.Arg1 = G7_CSM_CTL_OP_QUERY;
+  ArmCallHvc (&Args);
+  if (Args.Arg0 != G7_CSM_CTL_ACK ||
+      (Args.Arg1 & G7_CSM_CTL_CAP_PROMOTION_120) == 0ULL) {
+    return;
+  }
+
+  ZeroMem (&Args, sizeof (Args));
+  Args.Arg0 = G7_CSM_CTL_MAGIC;
+  Args.Arg1 = G7_CSM_CTL_OP_DISPLAY_INIT;
+  ArmCallHvc (&Args);
+  Rc = (INT64)Args.Arg1;
+  if (Args.Arg0 != G7_CSM_CTL_ACK || Rc < 0) {
+    G7PromoFailed = TRUE;
+    DEBUG ((
+      DEBUG_ERROR,
+      "[G7DISP] promotion init failed ack=0x%Lx rc=%Ld diag=0x%Lx (staying on GOP)\r\n",
+      Args.Arg0,
+      Rc,
+      Args.Arg3
+      ));
+    return;
+  }
+
+  G7PromoHz     = (UINT32)((Args.Arg2 >> 32) & 0xFFFFu);
+  G7PromoW      = (UINT32)((Args.Arg2 >> 16) & 0xFFFFu);
+  G7PromoH      = (UINT32)(Args.Arg2 & 0xFFFFu);
+  G7PromoActive = TRUE;
+  DEBUG ((
+    DEBUG_ERROR,
+    "[G7DISP] promotion active mode=%ux%u@%uHz\r\n",
+    G7PromoW,
+    G7PromoH,
+    G7PromoHz
+    ));
+#endif
+}
+
+STATIC VOID
+G7DisplayPromotionPresent (
+  IN UEFI_CSM_HOST_CTX  *Host,
+  IN BOOLEAN            LogStats
+  )
+{
+#if defined(EFI_BOOT_SERVICES_SIGNATURE) && (defined(__aarch64__) || defined(_M_ARM64))
+  ARM_HVC_ARGS  Args;
+  INT64         Rc;
+
+  if (CsmGetVcpuId () != 0u || G7PromoFailed) {
+    return;
+  }
+  if (!G7PromoChecked) {
+    G7DisplayPromotionMaybeInit ();
+  }
+  if (!G7PromoActive) {
+    return;
+  }
+
+  __asm__ volatile ("dsb sy" ::: "memory");
+  ZeroMem (&Args, sizeof (Args));
+  Args.Arg0 = G7_CSM_CTL_MAGIC;
+  Args.Arg1 = G7_CSM_CTL_OP_DISPLAY_PRESENT;
+  Args.Arg2 = 0ULL;
+  ArmCallHvc (&Args);
+  Rc = (INT64)Args.Arg1;
+  if (Args.Arg0 != G7_CSM_CTL_ACK || Rc < 0) {
+    G7PromoFailed         = TRUE;
+    G7PromoActive         = FALSE;
+    G7PromoCoalescedDirty = FALSE;
+    DEBUG ((
+      DEBUG_ERROR,
+      "[G7DISP] promotion present failed ack=0x%Lx rc=%Ld diag=0x%Lx (fallback GOP)\r\n",
+      Args.Arg0,
+      Rc,
+      Args.Arg3
+      ));
+    return;
+  }
+
+  if (Rc > 0) {
+    G7PromoCoalescedDirty = TRUE;
+    G7PromoLastTryNs      = (Host != NULL) ? G7PowerNowNs (Host) : 0ULL;
+  } else {
+    G7PromoCoalescedDirty = FALSE;
+  }
+
+  if (LogStats) {
+    ZeroMem (&Args, sizeof (Args));
+    Args.Arg0 = G7_CSM_CTL_MAGIC;
+    Args.Arg1 = G7_CSM_CTL_OP_DISPLAY_STATS;
+    ArmCallHvc (&Args);
+    if (Args.Arg0 == G7_CSM_CTL_ACK) {
+      UINT64  Swaps  = Args.Arg1;
+      UINT64  Coal   = Args.Arg2 & 0x00FFFFFFFFFFFFFFULL;
+      UINT32  State  = (UINT32)(Args.Arg2 >> 56);
+      UINT32  MaxUs  = (UINT32)(Args.Arg3 & 0xFFFFFFFFULL);
+      UINT32  LastUs = (UINT32)(Args.Arg3 >> 32);
+      DEBUG ((
+        DEBUG_ERROR,
+        "[G7DISP] stat swaps=%Lu coalesced=%Lu state=%u last_us=%u max_us=%u mode=%ux%u@%uHz\r\n",
+        Swaps,
+        Coal,
+        State,
+        LastUs,
+        MaxUs,
+        G7PromoW,
+        G7PromoH,
+        G7PromoHz
+        ));
+      if (State == 3u) {
+        G7PromoFailed         = TRUE;
+        G7PromoActive         = FALSE;
+        G7PromoCoalescedDirty = FALSE;
+      }
+    }
+  }
+#else
+  (VOID)Host;
+  (VOID)LogStats;
+#endif
+}
+
+STATIC VOID
+G7DisplayPromotionFlushCoalesced (
+  IN UEFI_CSM_HOST_CTX  *Host
+  )
+{
+#if defined(EFI_BOOT_SERVICES_SIGNATURE) && (defined(__aarch64__) || defined(_M_ARM64))
+  if (!G7PromoActive || G7PromoFailed || !G7PromoCoalescedDirty || CsmGetVcpuId () != 0u) {
+    return;
+  }
+  if (Host != NULL && (G7PowerNowNs (Host) - G7PromoLastTryNs) < 2000000ULL) {
+    return;
+  }
+  G7DisplayPromotionPresent (Host, FALSE);
+#else
+  (VOID)Host;
+#endif
+}
 
 extern int g7_present_submit (
   const struct g7_present  *params,
@@ -195,7 +372,7 @@ G7PresentFailAbort (
   G7PresentResetForCpuFallback (Host, TRUE);
 }
 
-// Allocate the private 12 MiB snapshot buffer at most once per firmware session.
+// Allocate the private 36 MiB snapshot buffer at most once per firmware session.
 STATIC BOOLEAN
 G7PresentEnsureSnapBuf (
   IN OUT UEFI_CSM_HOST_CTX  *Host
@@ -1124,9 +1301,17 @@ G7PresentFrame (
                    CpuRanBetween);
 #ifdef G7_ZEROCOPY_SCANOUT
   if (Host->Machine != NULL) {
+    INT32  ZcStatus;
     G7ZeroCopySyncMmioEpochs (Host->Machine);
-    if (G7ZeroCopyTryPresentFrame (Host, Host->Machine, Pixels, W, H, Pitch,
-                                   0u, H, ModeChanged)) {
+    ZcStatus = G7ZeroCopyTryPresentFrame (Host, Host->Machine, Pixels, W, H, Pitch,
+                                          0u, H, ModeChanged);
+    if (ZcStatus == G7_ZC_TRY_SKIPPED) {
+      G7PresentState.SkippedFrames++;
+      G7DisplayPromotionFlushCoalesced (Host);
+      return TRUE;
+    }
+    if (ZcStatus == G7_ZC_TRY_PRESENTED) {
+      BOOLEAN  ZcLog = FALSE;
       G7PresentedFrames++;
       G7PresentState.VerifiedFrames++;
       G7PresentState.Valid            = FALSE;
@@ -1148,9 +1333,10 @@ G7PresentFrame (
           (G7PresentedFrames % G7_PRESENT_LOG_INTERVAL) == 0u) {
         CONST CHAR8  *ZcTag = (G7PresentedFrames == 1u) ? "first"
                               : (ModeChanged ? "mode" : "stat");
+        ZcLog = TRUE;
         DEBUG ((
           DEBUG_ERROR,
-          "[G7GPU] %a frames=%u partial=%u skipped=%u verified=%u src=%ux%u(p=%u) zc=1\r\n",
+          "[G7GPU] %a frames=%u partial=%u skipped=%u verified=%u src=%ux%u(p=%u) zc=1 direct_gop=%u\r\n",
           ZcTag,
           G7PresentedFrames,
           G7PresentState.PartialFrames,
@@ -1158,9 +1344,11 @@ G7PresentFrame (
           G7PresentState.VerifiedFrames,
           W,
           H,
-          Pitch
+          Pitch,
+          gG7ZcGopMapReady ? 1u : 0u
           ));
       }
+      G7DisplayPromotionPresent (Host, ZcLog);
       return TRUE;
     }
     if (G7PresentState.Aborted || !G7PresentReady ()) {
@@ -1243,6 +1431,7 @@ G7PresentFrame (
 
     if (BandCount == 0u) {
       G7PresentState.SkippedFrames++;
+      G7DisplayPromotionFlushCoalesced (Host);
       return TRUE;
     }
   }
@@ -1440,5 +1629,6 @@ G7PresentFrame (
       ));
   }
 
+  G7DisplayPromotionPresent (Host, LogTag != NULL);
   return TRUE;
 }
