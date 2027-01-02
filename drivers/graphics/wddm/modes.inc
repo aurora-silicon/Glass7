@@ -42,7 +42,7 @@ static BOOLEAN g7_mode_valid(const ADAPTER *a, UINT w, UINT h, UINT min_primarie
     if (!a || w < 640u || h < 480u || w > 4096u || h > 4096u || (w & 7u) != 0u ||
         min_primaries == 0u)
         return FALSE;
-    UINT64 bytes = (UINT64)w * (UINT64)h * 4ull;
+    UINT64 bytes = (UINT64)g7_primary_stride(w) * (UINT64)h;
     return (bytes != 0ull && bytes * (UINT64)min_primaries <= (UINT64)a->bytes) ? TRUE : FALSE;
 }
 
@@ -133,6 +133,7 @@ static void g7_set_active_mode(ADAPTER *a, UINT w, UINT h, UINT hz) {
     g7_mode_totals(w, h, hz, &tw, &th, &rate, &std);
     a->cur_w = w;
     a->cur_h = h;
+    a->cur_stride = g7_primary_stride(w);
     a->cur_total_w = tw;
     a->cur_total_h = th;
     a->cur_hz = hz;
@@ -152,6 +153,20 @@ static void g7_init_modes(ADAPTER *a) {
         { 1920u, 1080u },
         { 3456u, 2234u },
     };
+#ifdef G7_PANEL
+    static const G7_MODE retina_modes[] = {
+        { 2560u, 1600u },
+        { 2304u, 1440u },
+        { 1920u, 1200u },
+        { 1728u, 1080u },
+        { 1728u, 1117u },
+        { 1920u, 1080u },
+        { 1280u,  800u },
+        { 1280u,  720u },
+        { 1024u,  768u },
+        {  800u,  600u },
+    };
+#endif
 
     a->mode_count = 0u;
     RtlZeroMemory(a->modes, sizeof(a->modes));
@@ -175,55 +190,95 @@ static void g7_init_modes(ADAPTER *a) {
         }
     }
 
+#ifdef G7_PANEL
+    /* Multi-M-series notch-aware Retina mode list when live DCP panel geometry
+     * is reported or BAR0 >= 96 MiB (Apple Silicon 128 MiB LFB). Index 0 is
+     * below-notch native 1:1 (e.g. 3456x2160@120 Hz on 16" MBP, 3024x1890@120 Hz
+     * on 14" MBP, 2880x1800@60 Hz on 15" MBA, 2560x1600@60 Hz on 13" MBA) with
+     * full native and crisp 1.5x/2x Retina scaled modes immediately available.
+     * Small-VRAM QEMU PANEL=1 builds (< 96 MiB, !disp_present) keep 1728x1117. */
+    if (a->panel_w != 0u && a->panel_h != 0u) {
+        UINT full_w = a->panel_w;
+        UINT full_h = a->panel_h;
+        UINT nat_w = full_w;
+        UINT nat_h = (full_h > a->panel_notch_rows + 480u)
+                         ? (full_h - a->panel_notch_rows)
+                         : full_h;
+        /* Index 0: below-notch native 1:1 (falls back to 2x scaled for >4096px iMac). */
+        g7_add_mode(a, nat_w, nat_h, std_primaries);
+        if (nat_h != full_h)
+            g7_add_mode(a, full_w, full_h, std_primaries);
+        /* Crisp panel-derived 1.5x and 2x scaled Retina modes. */
+        UINT s15_w = ((nat_w * 2u) / 3u) & ~7u;
+        UINT s15_h = (nat_h * 2u) / 3u;
+        UINT s2_nat_w = (nat_w / 2u) & ~7u;
+        UINT s2_nat_h = nat_h / 2u;
+        UINT s2_full_w = (full_w / 2u) & ~7u;
+        UINT s2_full_h = full_h / 2u;
+        g7_add_mode(a, s15_w, s15_h, std_primaries);
+        g7_add_mode(a, s2_nat_w, s2_nat_h, panel_primaries);
+        g7_add_mode(a, s2_full_w, s2_full_h, panel_primaries);
+        if (live_valid)
+            g7_add_mode(a, live_w, live_h, live_is_panel ? panel_primaries : std_primaries);
+        for (UINT i = 0u; i < RTL_NUMBER_OF(retina_modes); ++i)
+            g7_add_mode(a, retina_modes[i].w, retina_modes[i].h, std_primaries);
+        for (UINT i = 0u; i < RTL_NUMBER_OF(std_modes); ++i)
+            g7_add_mode(a, std_modes[i].w, std_modes[i].h, std_primaries);
+        a->pref_w = a->mode_count ? a->modes[0].w : 800u;
+        a->pref_h = a->mode_count ? a->modes[0].h : 600u;
+        g7_set_active_mode(a, a->pref_w, a->pref_h, a->max_hz ? a->max_hz : 60u);
+        return;
+    }
+
+    if (a->bytes >= (96u << 20)) {
+        /* 128 MiB BAR0 without explicit BAR2 PANEL_SIZE: infer M-series panel + notch
+         * from live boot mode or default to 16" MBP below-notch 3456x2160. */
+        UINT nat_w = 3456u, nat_h = 2160u;
+        UINT full_w = 3456u, full_h = 2234u;
+        if (a->irq && live_valid && live_is_panel) {
+            if ((live_w == 1512u && live_h == 982u) || (live_w == 3024u && live_h == 1964u)) {
+                nat_w = 3024u; nat_h = 1890u; full_w = 3024u; full_h = 1964u;
+            } else if ((live_w == 1440u && live_h == 932u) || (live_w == 2880u && live_h == 1864u)) {
+                nat_w = 2880u; nat_h = 1800u; full_w = 2880u; full_h = 1864u;
+            } else if ((live_w == 1280u && live_h == 832u) || (live_w == 2560u && live_h == 1664u)) {
+                nat_w = 2560u; nat_h = 1600u; full_w = 2560u; full_h = 1664u;
+            } else if ((live_w == 1728u && live_h == 1117u) || (live_w == 3456u && live_h == 2234u) ||
+                       (live_w == 3456u && live_h == 2160u)) {
+                nat_w = 3456u; nat_h = 2160u; full_w = 3456u; full_h = 2234u;
+            } else if (live_w <= 2048u && live_h <= 1152u &&
+                       g7_mode_valid(a, live_w * 2u, live_h * 2u, std_primaries)) {
+                nat_w = live_w * 2u; nat_h = live_h * 2u; full_w = nat_w; full_h = nat_h;
+            } else {
+                nat_w = live_w; nat_h = live_h; full_w = live_w; full_h = live_h;
+            }
+        }
+        g7_add_mode(a, nat_w, nat_h, std_primaries);
+        if (full_w != nat_w || full_h != nat_h)
+            g7_add_mode(a, full_w, full_h, std_primaries);
+        if (live_valid)
+            g7_add_mode(a, live_w, live_h, live_is_panel ? panel_primaries : std_primaries);
+        for (UINT i = 0u; i < RTL_NUMBER_OF(retina_modes); ++i)
+            g7_add_mode(a, retina_modes[i].w, retina_modes[i].h, std_primaries);
+        for (UINT i = 0u; i < RTL_NUMBER_OF(std_modes); ++i)
+            g7_add_mode(a, std_modes[i].w, std_modes[i].h, std_primaries);
+        a->pref_w = a->mode_count ? a->modes[0].w : 800u;
+        a->pref_h = a->mode_count ? a->modes[0].h : 600u;
+        g7_set_active_mode(a, a->pref_w, a->pref_h, a->max_hz ? a->max_hz : 60u);
+        return;
+    }
+#endif
+
     UINT pref_w = G7_DEFAULT_W;
     UINT pref_h = G7_DEFAULT_H;
 #ifdef G7_PANEL
     UINT pref_primaries = panel_primaries;
-    UINT hi_w = 0u;
-    UINT hi_h = 0u;
-    BOOLEAN native_hi_ok = FALSE;
-    if (a->bytes >= (96u << 20)) {
-        /* Generalize 2x Retina panel upgrade across Apple Silicon Macs:
-         * 16" MBP (1728x1117 -> 3456x2234), 14" MBP (1512x982 -> 3024x1964),
-         * 15" MBA (1440x932 -> 2880x1864), 13" MBA (1280x832 -> 2560x1664). */
-        if (a->irq && live_valid && live_is_panel && live_w <= 2048u && live_h <= 1152u &&
-            g7_mode_valid(a, live_w * 2u, live_h * 2u, std_primaries)) {
-            hi_w = live_w * 2u;
-            hi_h = live_h * 2u;
-            native_hi_ok = TRUE;
-        } else if (g7_mode_valid(a, 3456u, 2234u, std_primaries)) {
-            hi_w = 3456u;
-            hi_h = 2234u;
-            native_hi_ok = TRUE;
-        }
-    }
-    if (native_hi_ok) {
-        pref_w = hi_w;
-        pref_h = hi_h;
-        pref_primaries = std_primaries;
-    }
 #else
     UINT pref_primaries = std_primaries;
 #endif
-    /* On Glass7 hardware, adopt a genuine non-BIOS live panel resolution
-     * (e.g. 1280x832, 1440x932, 1512x982, 1728x1117, 2240x1260, 3456x2234),
-     * while skipping generic BIOS modes (640x480 / 800x600 / 1024x768) in both
-     * G7_PANEL and non-G7_PANEL builds so QEMU & Aurora Metal CSM stay on
-     * 800x600 default. Under G7_PANEL with >= 96 MiB BAR0, upgrade a live 2x
-     * HiDPI boot mode to its 1:1 native panel resolution while keeping the 2x
-     * logical mode immediately available in the mode list. */
     if (a->irq && live_valid && live_is_panel) {
-#ifdef G7_PANEL
-        if (!(native_hi_ok && hi_w == live_w * 2u && hi_h == live_h * 2u)) {
-            pref_w = live_w;
-            pref_h = live_h;
-            pref_primaries = panel_primaries;
-        }
-#else
         pref_w = live_w;
         pref_h = live_h;
         pref_primaries = panel_primaries;
-#endif
     }
 
     if (!g7_mode_valid(a, pref_w, pref_h, pref_primaries)) {
@@ -237,10 +292,6 @@ static void g7_init_modes(ADAPTER *a) {
     if (live_valid)
         g7_add_mode(a, live_w, live_h, live_is_panel ? panel_primaries : std_primaries);
 #ifdef G7_PANEL
-    if (native_hi_ok)
-        g7_add_mode(a, hi_w, hi_h, std_primaries);
-    if (g7_mode_valid(a, 3456u, 2234u, std_primaries))
-        g7_add_mode(a, 3456u, 2234u, std_primaries);
     g7_add_mode(a, 1728u, 1117u, panel_primaries);
 #endif
     for (UINT i = 0u; i < RTL_NUMBER_OF(std_modes); ++i)
@@ -301,7 +352,7 @@ static NTSTATUS G7IsSupportedVidPn(IN_CONST_HANDLE device, INOUT_PDXGKARG_ISSUPP
                 const D3DKMDT_GRAPHICS_RENDERING_FORMAT *f = &sm->Format.Graphics;
                 BOOLEAN ok = (sm->Type == D3DKMDT_RMT_GRAPHICS &&
                               f->PixelFormat == D3DDDIFMT_A8R8G8B8 &&
-                              f->Stride == f->PrimSurfSize.cx * 4u &&
+                              f->Stride == g7_primary_stride(f->PrimSurfSize.cx) &&
                               g7_find_mode(a, f->PrimSurfSize.cx, f->PrimSurfSize.cy) >= 0)
                                  ? TRUE
                                  : FALSE;
@@ -428,7 +479,7 @@ static NTSTATUS source_modes(const ADAPTER *a, const DXGK_VIDPN_INTERFACE *v, D3
         m->Type = D3DKMDT_RMT_GRAPHICS;
         m->Format.Graphics.PrimSurfSize = (D3DKMDT_2DREGION){w, h};
         m->Format.Graphics.VisibleRegionSize = m->Format.Graphics.PrimSurfSize;
-        m->Format.Graphics.Stride = w * 4u;
+        m->Format.Graphics.Stride = g7_primary_stride(w);
         m->Format.Graphics.PixelFormat = D3DDDIFMT_A8R8G8B8;
         m->Format.Graphics.ColorBasis = D3DKMDT_CB_SRGB;
         m->Format.Graphics.PixelValueAccessMode = D3DKMDT_PVAM_DIRECT;
@@ -605,7 +656,7 @@ G7RecommendFunctionalVidPn(IN_CONST_HANDLE ctx,
         sm->Type = D3DKMDT_RMT_GRAPHICS;
         sm->Format.Graphics.PrimSurfSize = (D3DKMDT_2DREGION){pw, ph};
         sm->Format.Graphics.VisibleRegionSize = sm->Format.Graphics.PrimSurfSize;
-        sm->Format.Graphics.Stride = pw * 4u;
+        sm->Format.Graphics.Stride = g7_primary_stride(pw);
         sm->Format.Graphics.PixelFormat = D3DDDIFMT_A8R8G8B8;
         sm->Format.Graphics.ColorBasis = D3DKMDT_CB_SRGB;
         sm->Format.Graphics.PixelValueAccessMode = D3DKMDT_PVAM_DIRECT;
@@ -702,15 +753,21 @@ static void dispi(ADAPTER *a, UINT index, USHORT value) {
 }
 static void scanout(ADAPTER *a) {
     UINT w = a->cur_w ? a->cur_w : (a->pref_w ? a->pref_w : G7_DEFAULT_W);
+    UINT stride = a->cur_stride ? a->cur_stride : g7_primary_stride(w);
+    UINT stride_px = stride / 4u;
     UINT pixels = a->offset / 4u;
-    USHORT y = (USHORT)(pixels / w);
-    USHORT x = (USHORT)(pixels % w);
+    USHORT y = (USHORT)(pixels / stride_px);
+    USHORT x = (USHORT)(pixels % stride_px);
     // Clear X_OFFSET before updating Y_OFFSET so no intermediate (x, y) pair
     // can exceed VRAM bounds, while keeping offset 0 identical to (0, 0).
     dispi(a, 8, 0);
     dispi(a, 9, y);
     if (x)
         dispi(a, 8, x);
+    if (a->disp_present && a->regs) {
+        G7_DISP_WRITE(a, G7_DISP_REG_PRI_PITCH, stride);
+        G7_DISP_WRITE(a, G7_DISP_REG_PRI_OFFSET, a->offset & ~63u);
+    }
 }
 #ifdef G7_LAB_TRIANGLE
 static BOOLEAN g7_aperture_mapped(const ADAPTER *a, UINT64 off, SIZE_T bytes) {
@@ -822,7 +879,7 @@ static void g7_aperture_fill(ADAPTER *a, UINT64 off, SIZE_T bytes, ULONG pattern
 static NTSTATUS g7_scanout_aperture(ADAPTER *a, UINT seg2_off) {
     UINT w = a->cur_w ? a->cur_w : (a->pref_w ? a->pref_w : G7_DEFAULT_W);
     UINT h = a->cur_h ? a->cur_h : (a->pref_h ? a->pref_h : G7_DEFAULT_H);
-    SIZE_T row_bytes = (SIZE_T)w * 4u;
+    SIZE_T row_bytes = (SIZE_T)(a->cur_stride ? a->cur_stride : g7_primary_stride(w));
     SIZE_T frame_bytes = row_bytes * (SIZE_T)h;
     if (!a->fb || frame_bytes > a->bytes)
         return STATUS_INVALID_PARAMETER;
@@ -863,7 +920,7 @@ static NTSTATUS G7CommitVidPn(IN_CONST_HANDLE ctx, IN_CONST_PDXGKARG_COMMITVIDPN
         const D3DKMDT_GRAPHICS_RENDERING_FORMAT *f = &pinned->Format.Graphics;
         if (pinned->Type != D3DKMDT_RMT_GRAPHICS ||
             f->PixelFormat != D3DDDIFMT_A8R8G8B8 ||
-            f->Stride != f->PrimSurfSize.cx * 4u ||
+            f->Stride != g7_primary_stride(f->PrimSurfSize.cx) ||
             g7_find_mode(a, f->PrimSurfSize.cx, f->PrimSurfSize.cy) < 0)
             s = STATUS_INVALID_PARAMETER;
         else {
@@ -899,19 +956,26 @@ static NTSTATUS G7CommitVidPn(IN_CONST_HANDLE ctx, IN_CONST_PDXGKARG_COMMITVIDPN
     a->mode = pinned != NULL && !q->Flags.PathPoweredOff;
     if (a->mode) {
         g7_set_active_mode(a, commit_w, commit_h, commit_hz);
+        UINT commit_stride = g7_primary_stride(commit_w);
         if (a->irq && a->max_hz > 60u) {
             WRITE_REGISTER_ULONG(
                 (volatile ULONG *)((PUCHAR)a->regs + G7_WDDM_REG_REFRESH_HZ), commit_hz);
         }
-        if ((UINT64)a->offset + (UINT64)commit_w * (UINT64)commit_h * 4ull > (UINT64)a->bytes)
+        if ((UINT64)a->offset + (UINT64)commit_stride * (UINT64)commit_h > (UINT64)a->bytes)
             a->offset = 0u;
         dispi(a, 4, 0);
         dispi(a, 1, (USHORT)commit_w);
         dispi(a, 2, (USHORT)commit_h);
         dispi(a, 3, 32);
         dispi(a, 4, 0xc1);
-        dispi(a, 6, (USHORT)commit_w);
+        dispi(a, 6, (USHORT)(commit_stride / 4u));
         scanout(a);
+    }
+    if (a->hw_cursor) {
+        KIRQL old_irql;
+        KeAcquireSpinLock(&a->cur_lock, &old_irql);
+        g7_cur_sync_visibility_locked(a);
+        KeReleaseSpinLock(&a->cur_lock, old_irql);
     }
     return STATUS_SUCCESS;
 }
@@ -954,11 +1018,13 @@ static NTSTATUS G7SetVidPnSourceAddress(IN_CONST_HANDLE ctx,
 #endif
     UINT cw = a->cur_w ? a->cur_w : (a->pref_w ? a->pref_w : G7_DEFAULT_W);
     UINT ch = a->cur_h ? a->cur_h : (a->pref_h ? a->pref_h : G7_DEFAULT_H);
-    UINT frame_bytes = cw * ch * 4u;
+    UINT stride = a->cur_stride ? a->cur_stride : g7_primary_stride(cw);
+    UINT stride_px = stride / 4u;
+    UINT frame_bytes = stride * ch;
     if (q->PrimarySegment != 1 || q->PrimaryAddress.HighPart ||
         (q->PrimaryAddress.LowPart & 3u) || frame_bytes > a->bytes ||
         q->PrimaryAddress.LowPart > a->bytes - frame_bytes ||
-        (q->PrimaryAddress.LowPart / 4u) / cw > 0xFFFFu)
+        (q->PrimaryAddress.LowPart / 4u) / stride_px > 0xFFFFu)
         return STATUS_INVALID_PARAMETER;
     a->offset = q->PrimaryAddress.LowPart;
     if (a->mode && a->regs)
@@ -975,6 +1041,12 @@ static NTSTATUS G7SetVidPnSourceVisibility(IN_CONST_HANDLE ctx,
     if (q->VidPnSourceId != 0 && q->VidPnSourceId != D3DDDI_ID_ALL)
         return STATUS_INVALID_PARAMETER;
     a->visible = q->Visible;
+    if (a->hw_cursor) {
+        KIRQL old_irql;
+        KeAcquireSpinLock(&a->cur_lock, &old_irql);
+        g7_cur_sync_visibility_locked(a);
+        KeReleaseSpinLock(&a->cur_lock, old_irql);
+    }
     return STATUS_SUCCESS;
 }
 static NTSTATUS

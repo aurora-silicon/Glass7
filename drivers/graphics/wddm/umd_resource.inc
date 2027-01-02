@@ -293,12 +293,6 @@ static void umd_accel2d_wait_handle(G7_DEVICE *dev, D3DKMT_HANDLE h_sync) {
     }
 }
 
-static void umd_accel2d_wait_alloc(G7_DEVICE *dev, D3DKMT_HANDLE h_sync) {
-    if (!umd_accel2d_is_lockable_alloc(dev, h_sync))
-        return;
-    umd_accel2d_wait_handle(dev, h_sync);
-}
-
 static void umd_accel2d_prepare_km_handle(G7_DEVICE *dev, D3DKMT_HANDLE hAlloc) {
     if (!dev || !hAlloc)
         return;
@@ -333,12 +327,30 @@ static void umd_accel2d_prepare_subres(G7_DEVICE *dev, G7_RESOURCE *res, UINT su
     }
 }
 
-static void umd_accel2d_wait_idle(G7_DEVICE *dev) {
-    if (!dev || !dev->accel2d_caps || !dev->accel2d_last_dst)
-        return;
-    D3DKMT_HANDLE h_sync = dev->accel2d_last_dst;
-    dev->accel2d_last_dst = 0u;
-    umd_accel2d_wait_alloc(dev, h_sync);
+/* Non-blocking VidSch fence poll for D3DQUERYTYPE_EVENT GetQueryData.
+ * Returns TRUE once h_sync is retired (or destroyed/already locked),
+ * FALSE if the GPU is still drawing to it. */
+static BOOLEAN umd_poll_alloc_retired(G7_DEVICE *dev, D3DKMT_HANDLE h_sync) {
+    if (!dev || !h_sync || !dev->cb.pfnLockCb || !dev->cb.pfnUnlockCb)
+        return TRUE;
+    if (!umd_accel2d_is_lockable_alloc(dev, h_sync))
+        return TRUE;
+    D3DDDICB_LOCK lock_cb;
+    umd_zero(&lock_cb, sizeof(lock_cb));
+    lock_cb.hAllocation = h_sync;
+    lock_cb.Flags.LockEntire = 1u;
+    lock_cb.Flags.ReadOnly = 1u;
+    lock_cb.Flags.DonotWait = 1u;
+    HRESULT hr = dev->cb.pfnLockCb(dev->hRTDevice, &lock_cb);
+    if (hr == D3DDDIERR_WASSTILLDRAWING)
+        return FALSE;
+    if (SUCCEEDED(hr)) {
+        D3DDDICB_UNLOCK unlock_cb;
+        unlock_cb.NumAllocations = 1u;
+        unlock_cb.phAllocations = &h_sync;
+        (void)dev->cb.pfnUnlockCb(dev->hRTDevice, &unlock_cb);
+    }
+    return TRUE;
 }
 
 static HRESULT umd_accel2d_emit_solid_rect(G7_DEVICE *dev,
@@ -1207,7 +1219,7 @@ static HRESULT APIENTRY G7UmdCreateResource(HANDLE hDevice, D3DDDIARG_CREATERESO
         /* Video-memory 2D surface: defer batch KM allocation until loop exit so
          * multi-buffer swapchains (e.g. Vista DWM flip chains) register all
          * subresources under one hKMResource in a single pfnAllocateCb call. */
-        sub->pitch = si->Width * 4u;
+        sub->pitch = pData->Flags.Primary ? ((si->Width * 4u + 63u) & ~63u) : (si->Width * 4u);
         sub->byte_size = sub->pitch * si->Height;
 #ifdef G7_LAB_PS20
         sub->depth = 1u;
@@ -1232,7 +1244,7 @@ static HRESULT APIENTRY G7UmdCreateResource(HANDLE hDevice, D3DDDIARG_CREATERESO
                                                  : G7_KMD_STDALLOC_SHADOW;
             descs[k].width = si->Width;
             descs[k].height = si->Height;
-            descs[k].pitch = si->Width * 4u;
+            descs[k].pitch = res->subs[k].pitch;
             descs[k].usage = 0u;
             descs[k].format = pData->Format;
             descs[k].refresh = pData->RefreshRate;
@@ -1478,6 +1490,14 @@ static HRESULT APIENTRY G7UmdDestroyResource(HANDLE hDevice, HANDLE hResource) {
             dev->r3d.last_dst = 0u;
         if (sub->has_km_alloc && sub->hAllocation == dev->r3d.bound_rt_alloc)
             dev->r3d.bound_rt_alloc = 0u;
+        if (sub->has_km_alloc) {
+            for (G7_QUERY *q = dev->queries; q; q = q->next) {
+                if (q->r3d_sync_alloc == sub->hAllocation)
+                    q->r3d_sync_alloc = 0u;
+                if (q->a2d_sync_alloc == sub->hAllocation)
+                    q->a2d_sync_alloc = 0u;
+            }
+        }
 #endif
         if (sub->has_km_alloc && sub->app_locked) {
             D3DDDICB_UNLOCK unlock_cb;
@@ -1816,6 +1836,11 @@ G7UmdResolveSharedResource(HANDLE hDevice, CONST D3DDDIARG_RESOLVESHAREDRESOURCE
     G7_RESOURCE *res = umd_find_resource(dev, pData->hResource);
     if (!res)
         return D3DDDIERR_INVALIDHANDLE;
+#ifdef G7_LAB_PS20
+    if (dev->pending_blts.rect_count > 0u || dev->accel2d_batch.op_count > 0u ||
+        dev->r3d.op_count > 0u)
+        return umd_flush_gpu(dev);
+#endif
     return S_OK;
 }
 
@@ -3142,9 +3167,11 @@ static HRESULT APIENTRY G7UmdBlt(HANDLE hDevice, CONST D3DDDIARG_BLT *pData) {
             src_sub->has_km_alloc && dst_sub->has_km_alloc &&
             !src_sub->app_locked && !dst_sub->app_locked &&
             !pData->Flags.SrcColorKey) {
+            /* Let DWM multi-window blts coalesce cleanly into 1-2 batches per frame;
+             * only flush immediately on EndPresentToDwm or direct primary writes. */
             BOOLEAN flush_now = present_to_dwm
                                     ? (pData->Flags.EndPresentToDwm ? TRUE : FALSE)
-                                    : ((src->opened_shared || dst->opened_shared) ? TRUE : FALSE);
+                                    : (dst->flags.Primary ? TRUE : FALSE);
             HRESULT hr2d = umd_accel2d_emit_stretch(
                 dev, src, pData->SrcSubResourceIndex,
                 dst, pData->DstSubResourceIndex,

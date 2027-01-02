@@ -89,7 +89,8 @@ typedef struct {
 } G7_RENDER_3D_RELOC;
 _Static_assert(sizeof(G7_RENDER_3D_RELOC) == 24u, "G7_RENDER_3D_RELOC must be 24 bytes");
 
-#define G7_R3D_DEFAULT_STAGE_BYTES (2u * 1024u * 1024u)
+#define G7_R3D_DEFAULT_STAGE_BYTES (32u * 1024u * 1024u)
+#define G7_R3D_INIT_STAGE_BYTES    (2u * 1024u * 1024u)
 #define G7_R3D_TRANSIENT_VB_ID     0xFFFFFFF0u
 #define G7_R3D_TRANSIENT_IB_ID     0xFFFFFFF1u
 #define G7_MAX_PS_CONSTS           224u
@@ -98,6 +99,7 @@ typedef struct {
     UINT32             caps;
     UINT32             version;
     UINT32             stage_cap;
+    UINT32             stage_max;
     UINT32             next_res_id;
     UINT32             batch_flags;
     UINT32             op_count;
@@ -403,17 +405,19 @@ static void umd_r3d_init_device(G7_DEVICE *dev) {
     }
 
     dev->r3d.version = dev->adapter->render3d_version;
-    UINT32 cap_bytes = G7_R3D_DEFAULT_STAGE_BYTES;
+    UINT32 max_bytes = G7_R3D_DEFAULT_STAGE_BYTES;
     if (dev->adapter->render3d_stage_bytes > 0u &&
-        dev->adapter->render3d_stage_bytes < cap_bytes) {
-        cap_bytes = dev->adapter->render3d_stage_bytes & ~4095u;
+        dev->adapter->render3d_stage_bytes < max_bytes) {
+        max_bytes = dev->adapter->render3d_stage_bytes & ~4095u;
     }
-    if (cap_bytes < 65536u) {
+    if (max_bytes < 65536u) {
         dev->r3d.caps = 0u;
         return;
     }
+    UINT32 init_bytes = (max_bytes < G7_R3D_INIT_STAGE_BYTES) ? max_bytes
+                                                              : G7_R3D_INIT_STAGE_BYTES;
 
-    dev->r3d.staging_cpu = (UINT8 *)umd_alloc(cap_bytes);
+    dev->r3d.staging_cpu = (UINT8 *)umd_alloc(init_bytes);
     dev->r3d.ops_buf = (UCHAR *)umd_alloc(G7_RENDER_3D_MAX_OP_BYTES);
     dev->r3d.relocs = (G7_RENDER_3D_RELOC *)umd_alloc(
         G7_RENDER_3D_MAX_RELOCS * sizeof(G7_RENDER_3D_RELOC));
@@ -421,7 +425,8 @@ static void umd_r3d_init_device(G7_DEVICE *dev) {
         umd_r3d_destroy_device(dev);
         return;
     }
-    dev->r3d.stage_cap = cap_bytes;
+    dev->r3d.stage_cap = init_bytes;
+    dev->r3d.stage_max = max_bytes;
 }
 
 static void umd_r3d_destroy_device(G7_DEVICE *dev) {
@@ -454,6 +459,59 @@ static void umd_r3d_destroy_device(G7_DEVICE *dev) {
     }
     dev->r3d.caps = 0u;
     dev->r3d.stage_cap = 0u;
+    dev->r3d.stage_max = 0u;
+}
+
+static BOOLEAN umd_r3d_ensure_staging_cap(G7_DEVICE *dev, UINT32 need_bytes) {
+    if (!dev || need_bytes == 0u)
+        return TRUE;
+    if (need_bytes <= dev->r3d.stage_cap)
+        return TRUE;
+    if (need_bytes > dev->r3d.stage_max)
+        return FALSE;
+
+    if (dev->r3d.op_count > 0u) {
+        if (FAILED(umd_r3d_flush_batch(dev)))
+            return FALSE;
+    }
+    /* Wait for prior upload allocations to retire before deallocating them. */
+    umd_r3d_wait_idle(dev);
+
+    UINT32 new_cap = dev->r3d.stage_cap ? dev->r3d.stage_cap : G7_R3D_INIT_STAGE_BYTES;
+    while (new_cap < need_bytes && new_cap < dev->r3d.stage_max) {
+        if (new_cap > dev->r3d.stage_max / 2u) {
+            new_cap = dev->r3d.stage_max;
+            break;
+        }
+        new_cap <<= 1;
+    }
+    new_cap = (new_cap + 4095u) & ~4095u;
+    if (new_cap > dev->r3d.stage_max)
+        new_cap = dev->r3d.stage_max;
+    if (new_cap < need_bytes)
+        return FALSE;
+
+    UINT8 *new_buf = (UINT8 *)umd_alloc(new_cap);
+    if (!new_buf)
+        return FALSE;
+
+    for (UINT i = 0u; i < 2u; ++i) {
+        if (dev->r3d.upload_alloc[i] && dev->cb.pfnDeallocateCb) {
+            D3DDDICB_DEALLOCATE de;
+            umd_zero(&de, sizeof(de));
+            de.NumAllocations = 1u;
+            de.HandleList = &dev->r3d.upload_alloc[i];
+            (void)dev->cb.pfnDeallocateCb(dev->hRTDevice, &de);
+            dev->r3d.upload_alloc[i] = 0u;
+        }
+    }
+    if (dev->r3d.staging_cpu)
+        umd_free(dev->r3d.staging_cpu);
+    dev->r3d.staging_cpu = new_buf;
+    dev->r3d.stage_cap = new_cap;
+    dev->r3d.staging_used = 0u;
+    dev->r3d.upload_size = 0u;
+    return TRUE;
 }
 
 static BOOLEAN umd_r3d_ensure_upload_allocs(G7_DEVICE *dev) {
@@ -1147,9 +1205,78 @@ static UINT8 umd_r3d_map_addr(UINT a) {
     }
 }
 
+typedef struct {
+    UINT32  mask;
+    UINT32  canon_stride;
+    BOOLEAN needs_repack;
+    UINT32  pos_off, pos_sz, dst_pos_sz;
+    UINT32  norm_off, norm_sz, dst_norm_sz;
+    UINT32  diff_off, diff_sz, dst_diff_sz;
+    UINT32  spec_off, spec_sz, dst_spec_sz;
+    UINT32  tex_off[8], tex_sz[8];
+    UINT32  dst_tex_sz;
+} G7_R3D_VDECL_PLAN;
+
+/* Exact mirror of firmware sm2_decode_vdecl_layout(mask, stride). */
+static void umd_r3d_decode_fw_layout(UINT32 mask, UINT32 stride,
+                                     UINT32 *out_pos, UINT32 *out_norm,
+                                     UINT32 *out_diff, UINT32 *out_spec,
+                                     UINT32 *out_tex, UINT32 *out_total) {
+    BOOLEAN has_rhw  = ((mask & G7_3D_VDECL_RHW) != 0u) ? TRUE : FALSE;
+    BOOLEAN has_pos  = (!has_rhw && (mask & G7_3D_VDECL_POS) != 0u) ? TRUE : FALSE;
+    BOOLEAN has_norm = ((mask & G7_3D_VDECL_NORMAL) != 0u) ? TRUE : FALSE;
+    BOOLEAN has_diff = ((mask & G7_3D_VDECL_DIFFUSE) != 0u) ? TRUE : FALSE;
+    BOOLEAN has_spec = ((mask & G7_3D_VDECL_SPECULAR) != 0u) ? TRUE : FALSE;
+    UINT32 n_tex = 0u;
+    for (UINT32 t = 0u; t < 8u; ++t) {
+        if ((mask & (G7_3D_VDECL_TEX0 << t)) != 0u)
+            n_tex++;
+    }
+
+    UINT32 exp_pos  = has_rhw ? 16u : (has_pos ? 12u : 0u);
+    UINT32 exp_norm = has_norm ? 12u : 0u;
+    UINT32 exp_diff = has_diff ? 4u : 0u;
+    UINT32 exp_spec = has_spec ? 4u : 0u;
+    UINT32 exp_tex  = 8u;
+
+    UINT32 base = exp_pos + exp_norm + exp_diff + exp_spec + n_tex * 8u;
+    if (stride > base) {
+        UINT32 extra = stride - base;
+        if (has_diff && extra == 12u) {
+            exp_diff = 16u;
+        } else if (has_pos && has_diff && extra == 16u) {
+            exp_pos = 16u;
+            exp_diff = 16u;
+        } else if (n_tex > 0u && extra == n_tex * 4u) {
+            exp_tex = 12u;
+        } else if (n_tex > 0u && extra == n_tex * 8u) {
+            exp_tex = 16u;
+        } else if (has_pos && extra == 4u) {
+            exp_pos = 16u;
+        } else if (has_diff && n_tex > 0u && extra == 12u + n_tex * 8u) {
+            exp_diff = 16u;
+            exp_tex = 16u;
+        } else if (has_pos && has_norm && has_diff && extra == 20u) {
+            exp_pos = 16u;
+            exp_norm = 16u;
+            exp_diff = 16u;
+        } else if (has_pos && n_tex > 0u && extra == 4u + n_tex * 8u) {
+            exp_pos = 16u;
+            exp_tex = 16u;
+        }
+    }
+
+    *out_pos   = exp_pos;
+    *out_norm  = exp_norm;
+    *out_diff  = exp_diff;
+    *out_spec  = exp_spec;
+    *out_tex   = n_tex ? exp_tex : 0u;
+    *out_total = exp_pos + exp_norm + exp_diff + exp_spec + n_tex * exp_tex;
+}
+
 static BOOLEAN umd_r3d_build_vdecl_mask(const G7_PIPELINE_STATE *st, const G7_VLAYOUT *vl,
-                                        UINT32 stride, UINT32 *out_mask) {
-    if (!st || !vl || !out_mask || stride < 4u || stride > G7_3D_MAX_VERTEX_STRIDE ||
+                                        UINT32 stride, G7_R3D_VDECL_PLAN *plan) {
+    if (!st || !vl || !plan || stride < 4u || stride > G7_3D_MAX_VERTEX_STRIDE ||
         (stride & 3u) != 0u)
         return FALSE;
     if (!vl->use_vs && (!vl->has_pos || vl->pos_stream != 0u || vl->has_fog))
@@ -1171,12 +1298,9 @@ static BOOLEAN umd_r3d_build_vdecl_mask(const G7_PIPELINE_STATE *st, const G7_VL
     if (count == 0u)
         return FALSE;
 
+    umd_zero(plan, sizeof(*plan));
     UINT32 mask = 0u;
-    UINT32 pos_off = 0u, pos_sz = 0u;
-    UINT32 norm_off = 0u, norm_sz = 0u;
-    UINT32 diff_off = 0u, diff_sz = 0u;
-    UINT32 spec_off = 0u, spec_sz = 0u;
-    UINT32 tex_off[8] = {0}, tex_sz[8] = {0};
+    UINT32 max_tex_sz = 0u;
 
     for (UINT i = 0u; i < count; ++i) {
         const G7_VDECL_ELEM *e = &elems[i];
@@ -1187,58 +1311,61 @@ static BOOLEAN umd_r3d_build_vdecl_mask(const G7_PIPELINE_STATE *st, const G7_VL
             e->offset > stride || elem_sz > stride - e->offset)
             return FALSE;
 
-        /* Strictly accept only canonical float/D3DCOLOR elements supported by
-         * g7_build_vertex_descriptor() (reject SHORT4N/UBYTE4N/UBYTE4/SHORT2N/etc.). */
+        /* Accept canonical float/D3DCOLOR elements including DWM POSITION(FLOAT2/3/4)
+         * + TEX0..TEX7(FLOAT1/2/3/4) + COLOR0(D3DCOLOR/FLOAT4) in any order or stride. */
         if (e->usage == D3DDECLUSAGE_POSITION && e->usage_index == 0u) {
             if ((mask & (G7_3D_VDECL_POS | G7_3D_VDECL_RHW)) != 0u)
                 return FALSE;
-            if (e->type != D3DDECLTYPE_FLOAT3 && e->type != D3DDECLTYPE_FLOAT4)
+            if (e->type != D3DDECLTYPE_FLOAT2 && e->type != D3DDECLTYPE_FLOAT3 &&
+                e->type != D3DDECLTYPE_FLOAT4)
                 return FALSE;
             mask |= G7_3D_VDECL_POS;
-            pos_off = e->offset;
-            pos_sz = elem_sz;
+            plan->pos_off = e->offset;
+            plan->pos_sz = elem_sz;
         } else if (e->usage == D3DDECLUSAGE_POSITIONT && e->usage_index == 0u) {
             if ((mask & (G7_3D_VDECL_POS | G7_3D_VDECL_RHW)) != 0u)
                 return FALSE;
             if (e->type != D3DDECLTYPE_FLOAT4)
                 return FALSE;
             mask |= G7_3D_VDECL_RHW;
-            pos_off = e->offset;
-            pos_sz = elem_sz;
+            plan->pos_off = e->offset;
+            plan->pos_sz = elem_sz;
         } else if (e->usage == D3DDECLUSAGE_NORMAL && e->usage_index == 0u) {
             if ((mask & G7_3D_VDECL_NORMAL) != 0u)
                 return FALSE;
             if (e->type != D3DDECLTYPE_FLOAT3 && e->type != D3DDECLTYPE_FLOAT4)
                 return FALSE;
             mask |= G7_3D_VDECL_NORMAL;
-            norm_off = e->offset;
-            norm_sz = elem_sz;
+            plan->norm_off = e->offset;
+            plan->norm_sz = elem_sz;
         } else if (e->usage == D3DDECLUSAGE_COLOR && e->usage_index == 0u) {
             if ((mask & G7_3D_VDECL_DIFFUSE) != 0u)
                 return FALSE;
             if (e->type != D3DDECLTYPE_D3DCOLOR && e->type != D3DDECLTYPE_FLOAT4)
                 return FALSE;
             mask |= G7_3D_VDECL_DIFFUSE;
-            diff_off = e->offset;
-            diff_sz = elem_sz;
+            plan->diff_off = e->offset;
+            plan->diff_sz = elem_sz;
         } else if (e->usage == D3DDECLUSAGE_COLOR && e->usage_index == 1u) {
             if ((mask & G7_3D_VDECL_SPECULAR) != 0u)
                 return FALSE;
             if (e->type != D3DDECLTYPE_D3DCOLOR)
                 return FALSE;
             mask |= G7_3D_VDECL_SPECULAR;
-            spec_off = e->offset;
-            spec_sz = elem_sz;
+            plan->spec_off = e->offset;
+            plan->spec_sz = elem_sz;
         } else if (e->usage == D3DDECLUSAGE_TEXCOORD && e->usage_index < 8u) {
             UINT32 tbit = G7_3D_VDECL_TEX0 << e->usage_index;
             if ((mask & tbit) != 0u)
                 return FALSE;
-            if (e->type != D3DDECLTYPE_FLOAT2 && e->type != D3DDECLTYPE_FLOAT3 &&
-                e->type != D3DDECLTYPE_FLOAT4)
+            if (e->type != D3DDECLTYPE_FLOAT1 && e->type != D3DDECLTYPE_FLOAT2 &&
+                e->type != D3DDECLTYPE_FLOAT3 && e->type != D3DDECLTYPE_FLOAT4)
                 return FALSE;
             mask |= tbit;
-            tex_off[e->usage_index] = e->offset;
-            tex_sz[e->usage_index] = elem_sz;
+            plan->tex_off[e->usage_index] = e->offset;
+            plan->tex_sz[e->usage_index] = elem_sz;
+            if (elem_sz > max_tex_sz)
+                max_tex_sz = elem_sz;
         } else {
             return FALSE;
         }
@@ -1247,7 +1374,6 @@ static BOOLEAN umd_r3d_build_vdecl_mask(const G7_PIPELINE_STATE *st, const G7_VL
     if ((mask & (G7_3D_VDECL_POS | G7_3D_VDECL_RHW)) == 0u)
         return FALSE;
 
-    /* Verify exact match with g7_build_vertex_descriptor(mask, stride) canonical layout. */
     BOOLEAN has_rhw  = ((mask & G7_3D_VDECL_RHW) != 0u) ? TRUE : FALSE;
     BOOLEAN has_pos  = (!has_rhw && (mask & G7_3D_VDECL_POS) != 0u) ? TRUE : FALSE;
     BOOLEAN has_norm = ((mask & G7_3D_VDECL_NORMAL) != 0u) ? TRUE : FALSE;
@@ -1259,75 +1385,186 @@ static BOOLEAN umd_r3d_build_vdecl_mask(const G7_PIPELINE_STATE *st, const G7_VL
             n_tex++;
     }
 
-    UINT32 exp_pos  = has_rhw ? 16u : (has_pos ? 12u : 0u);
-    UINT32 exp_norm = has_norm ? 12u : 0u;
-    UINT32 exp_diff = has_diff ? 4u : 0u;
-    UINT32 exp_spec = has_spec ? 4u : 0u;
-    UINT32 exp_tex  = 8u;
-
-    UINT32 base = exp_pos + exp_norm + exp_diff + exp_spec + n_tex * exp_tex;
-    if (stride > base) {
-        UINT32 extra = stride - base;
-        if (has_diff && extra == 12u) {
-            exp_diff = 16u;
-        } else if (has_pos && has_diff && extra == 16u) {
-            exp_pos = 16u;
-            exp_diff = 16u;
-        } else if (n_tex > 0u && extra == n_tex * 4u) {
-            exp_tex = 12u;
-        } else if (n_tex > 0u && extra == n_tex * 8u) {
-            exp_tex = 16u;
-        } else if (has_pos && extra == 4u) {
-            exp_pos = 16u;
-        } else if (has_diff && n_tex > 0u && extra == 12u + n_tex * 8u) {
-            exp_diff = 16u;
-            exp_tex = 16u;
-        } else if (has_pos && has_norm && has_diff && extra == 20u) {
-            /* BENCH_CUBE_VERT: FLOAT4 pos + FLOAT4 norm + FLOAT4 color = 48 B */
-            exp_pos = 16u;
-            exp_norm = 16u;
-            exp_diff = 16u;
-        } else if (has_pos && n_tex > 0u && extra == 4u + n_tex * 8u) {
-            /* BENCH_TEX_VERT: FLOAT4 pos + FLOAT4 tex0 = 32 B */
-            exp_pos = 16u;
-            exp_tex = 16u;
+    /* Fast path: check if input already matches firmware's exact canonical layout. */
+    UINT32 fw_pos = 0u, fw_norm = 0u, fw_diff = 0u, fw_spec = 0u, fw_tex = 0u, fw_tot = 0u;
+    umd_r3d_decode_fw_layout(mask, stride, &fw_pos, &fw_norm, &fw_diff, &fw_spec, &fw_tex, &fw_tot);
+    if (fw_tot <= stride) {
+        BOOLEAN exact = TRUE;
+        UINT32 off = 0u;
+        if (has_rhw || has_pos) {
+            if (plan->pos_off != off || plan->pos_sz != fw_pos) exact = FALSE;
+            off += fw_pos;
+        }
+        if (has_norm) {
+            if (plan->norm_off != off || plan->norm_sz != fw_norm) exact = FALSE;
+            off += fw_norm;
+        }
+        if (has_diff) {
+            if (plan->diff_off != off || plan->diff_sz != fw_diff) exact = FALSE;
+            off += fw_diff;
+        }
+        if (has_spec) {
+            if (plan->spec_off != off || plan->spec_sz != fw_spec) exact = FALSE;
+            off += fw_spec;
+        }
+        for (UINT32 t = 0u; t < 8u; ++t) {
+            if ((mask & (G7_3D_VDECL_TEX0 << t)) != 0u) {
+                if (plan->tex_off[t] != off || plan->tex_sz[t] != fw_tex) exact = FALSE;
+                off += fw_tex;
+            }
+        }
+        if (exact) {
+            plan->mask = mask;
+            plan->canon_stride = stride;
+            plan->needs_repack = FALSE;
+            plan->dst_pos_sz = fw_pos;
+            plan->dst_norm_sz = fw_norm;
+            plan->dst_diff_sz = fw_diff;
+            plan->dst_spec_sz = fw_spec;
+            plan->dst_tex_sz = fw_tex;
+            return TRUE;
         }
     }
 
-    UINT32 total = exp_pos + exp_norm + exp_diff + exp_spec + n_tex * exp_tex;
-    if (total > stride)
+    /* Generalized repack path for DWM / arbitrary strides / out-of-order elements /
+     * FLOAT2 position / mixed texcoord widths: find the smallest canonical stride
+     * unambiguously decoded by firmware sm2_decode_vdecl_layout(). */
+    UINT32 need_pos  = has_rhw ? 16u : ((plan->pos_sz == 16u) ? 16u : 12u);
+    UINT32 need_norm = has_norm ? ((plan->norm_sz == 16u) ? 16u : 12u) : 0u;
+    UINT32 need_diff = has_diff ? ((plan->diff_sz == 16u) ? 16u : 4u) : 0u;
+    UINT32 need_spec = has_spec ? 4u : 0u;
+    UINT32 need_tex  = (n_tex > 0u)
+                           ? ((max_tex_sz > 12u) ? 16u : ((max_tex_sz > 8u) ? 12u : 8u))
+                           : 0u;
+
+    UINT32 base = (has_rhw ? 16u : (has_pos ? 12u : 0u)) +
+                  (has_norm ? 12u : 0u) +
+                  (has_diff ? 4u : 0u) +
+                  (has_spec ? 4u : 0u) +
+                  n_tex * 8u;
+    UINT32 cand_extras[10] = {
+        0u,
+        4u,
+        12u,
+        16u,
+        20u,
+        n_tex * 4u,
+        n_tex * 8u,
+        4u + n_tex * 8u,
+        12u + n_tex * 8u,
+        16u + n_tex * 8u
+    };
+
+    UINT32 best_stride = 0xFFFFFFFFu;
+    UINT32 best_pos = 0u, best_norm = 0u, best_diff = 0u, best_spec = 0u, best_tex = 0u;
+    for (UINT32 ci = 0u; ci < 10u; ++ci) {
+        UINT32 cand = base + cand_extras[ci];
+        if (cand > G7_3D_MAX_VERTEX_STRIDE || cand >= best_stride)
+            continue;
+        UINT32 dp = 0u, dn = 0u, dd = 0u, ds = 0u, dt = 0u, dtot = 0u;
+        umd_r3d_decode_fw_layout(mask, cand, &dp, &dn, &dd, &ds, &dt, &dtot);
+        if (dtot != cand)
+            continue;
+        if (dp < need_pos || dn < need_norm || dd < need_diff || ds < need_spec ||
+            (n_tex > 0u && dt < need_tex))
+            continue;
+        best_stride = cand;
+        best_pos = dp;
+        best_norm = dn;
+        best_diff = dd;
+        best_spec = ds;
+        best_tex = dt;
+    }
+
+    if (best_stride == 0xFFFFFFFFu)
         return FALSE;
 
-    UINT32 off = 0u;
-    if (has_rhw || has_pos) {
-        if (pos_off != off || pos_sz != exp_pos)
-            return FALSE;
-        off += exp_pos;
-    }
-    if (has_norm) {
-        if (norm_off != off || norm_sz != exp_norm)
-            return FALSE;
-        off += exp_norm;
-    }
-    if (has_diff) {
-        if (diff_off != off || diff_sz != exp_diff)
-            return FALSE;
-        off += exp_diff;
-    }
-    if (has_spec) {
-        if (spec_off != off || spec_sz != exp_spec)
-            return FALSE;
-        off += exp_spec;
-    }
-    for (UINT32 t = 0u; t < 8u; ++t) {
-        if ((mask & (G7_3D_VDECL_TEX0 << t)) != 0u) {
-            if (tex_off[t] != off || tex_sz[t] != exp_tex)
-                return FALSE;
-            off += exp_tex;
+    plan->mask = mask;
+    plan->canon_stride = best_stride;
+    plan->needs_repack = TRUE;
+    plan->dst_pos_sz = best_pos;
+    plan->dst_norm_sz = best_norm;
+    plan->dst_diff_sz = best_diff;
+    plan->dst_spec_sz = best_spec;
+    plan->dst_tex_sz = best_tex;
+    return TRUE;
+}
+
+static BOOLEAN umd_r3d_stage_repack_vb(G7_DEVICE *dev, const G7_R3D_VDECL_PLAN *plan,
+                                       const UINT8 *src, UINT32 src_stride,
+                                       UINT32 num_verts, UINT32 *out_off) {
+    UINT32 dst_stride = plan->canon_stride;
+    UINT32 total = num_verts * dst_stride;
+    if (total == 0u || !dev->r3d.staging_cpu)
+        return FALSE;
+    UINT32 aligned = (total + 15u) & ~15u;
+    if (aligned > dev->r3d.stage_cap || dev->r3d.staging_used > dev->r3d.stage_cap - aligned)
+        return FALSE;
+
+    UINT32 base_off = dev->r3d.staging_used;
+    UINT8 *dst_base = dev->r3d.staging_cpu + base_off;
+    BOOLEAN has_pos  = ((plan->mask & (G7_3D_VDECL_POS | G7_3D_VDECL_RHW)) != 0u) ? TRUE : FALSE;
+    BOOLEAN has_norm = ((plan->mask & G7_3D_VDECL_NORMAL) != 0u) ? TRUE : FALSE;
+    BOOLEAN has_diff = ((plan->mask & G7_3D_VDECL_DIFFUSE) != 0u) ? TRUE : FALSE;
+    BOOLEAN has_spec = ((plan->mask & G7_3D_VDECL_SPECULAR) != 0u) ? TRUE : FALSE;
+    UINT32 one_f32 = G7_3D_F32_ONE;
+    UINT32 zero_f32 = G7_3D_F32_ZERO;
+
+    for (UINT32 v = 0u; v < num_verts; ++v) {
+        const UINT8 *sv = src + (SIZE_T)v * src_stride;
+        UINT8 *dv = dst_base + (SIZE_T)v * dst_stride;
+        UINT32 off = 0u;
+        if (has_pos) {
+            umd_copy(dv + off, sv + plan->pos_off, plan->pos_sz);
+            if (plan->pos_sz < plan->dst_pos_sz) {
+                for (UINT32 pad = plan->pos_sz; pad < plan->dst_pos_sz; pad += 4u) {
+                    UINT32 fill = (pad == 12u) ? one_f32 : zero_f32;
+                    umd_copy(dv + off + pad, &fill, 4u);
+                }
+            }
+            off += plan->dst_pos_sz;
+        }
+        if (has_norm) {
+            umd_copy(dv + off, sv + plan->norm_off, plan->norm_sz);
+            if (plan->norm_sz < plan->dst_norm_sz)
+                umd_zero(dv + off + plan->norm_sz, plan->dst_norm_sz - plan->norm_sz);
+            off += plan->dst_norm_sz;
+        }
+        if (has_diff) {
+            if (plan->diff_sz == 4u && plan->dst_diff_sz == 16u) {
+                UINT32 c = 0u;
+                umd_copy(&c, sv + plan->diff_off, 4u);
+                FLOAT rgba[4] = {
+                    (FLOAT)((c >> 16u) & 0xFFu) * (1.0f / 255.0f),
+                    (FLOAT)((c >>  8u) & 0xFFu) * (1.0f / 255.0f),
+                    (FLOAT)( c         & 0xFFu) * (1.0f / 255.0f),
+                    (FLOAT)((c >> 24u) & 0xFFu) * (1.0f / 255.0f)
+                };
+                umd_copy(dv + off, rgba, 16u);
+            } else {
+                umd_copy(dv + off, sv + plan->diff_off, plan->diff_sz);
+            }
+            off += plan->dst_diff_sz;
+        }
+        if (has_spec) {
+            umd_copy(dv + off, sv + plan->spec_off, 4u);
+            off += 4u;
+        }
+        for (UINT32 t = 0u; t < 8u; ++t) {
+            if ((plan->mask & (G7_3D_VDECL_TEX0 << t)) != 0u) {
+                UINT32 ssz = plan->tex_sz[t];
+                umd_copy(dv + off, sv + plan->tex_off[t], ssz);
+                if (ssz < plan->dst_tex_sz)
+                    umd_zero(dv + off + ssz, plan->dst_tex_sz - ssz);
+                off += plan->dst_tex_sz;
+            }
         }
     }
 
-    *out_mask = mask;
+    if (aligned > total)
+        umd_zero(dst_base + total, aligned - total);
+    dev->r3d.staging_used = base_off + aligned;
+    *out_off = base_off;
     return TRUE;
 }
 
@@ -1643,11 +1880,13 @@ umd_r3d_try_draw(G7_DEVICE *dev, const G7_VLAYOUT *vl,
         if (has_sm3) { *out_hr = D3DDDIERR_NOTAVAILABLE; return TRUE; }
         goto sw_fallback;
     }
-    UINT32 vdecl_mask = 0u;
-    if (!umd_r3d_build_vdecl_mask(st, vl, ss0->stride, &vdecl_mask)) {
+    G7_R3D_VDECL_PLAN vplan;
+    if (!umd_r3d_build_vdecl_mask(st, vl, ss0->stride, &vplan)) {
         if (has_sm3) { *out_hr = D3DDDIERR_NOTAVAILABLE; return TRUE; }
         goto sw_fallback;
     }
+    UINT32 vdecl_mask = vplan.mask;
+    UINT32 out_vstride = vplan.canon_stride;
 
     /* Validate vertex and index source ranges. */
     const UINT8 *vb_src = NULL;
@@ -1800,7 +2039,7 @@ umd_r3d_try_draw(G7_DEVICE *dev, const G7_VLAYOUT *vl,
             UINT32 mips = tex->mip_levels ? tex->mip_levels : 1u;
             if (!g7_3d_tex_mip_bytes(tk, tfmt, tex->subs[0].width, tex->subs[0].height,
                                      tex->is_cubemap ? 6u : 1u, mips, &tb) ||
-                tb > (UINT64)dev->r3d.stage_cap) {
+                tb > (UINT64)dev->r3d.stage_max) {
                 if (has_sm3) { *out_hr = D3DDDIERR_NOTAVAILABLE; return TRUE; }
                 goto sw_fallback;
             }
@@ -1812,13 +2051,9 @@ umd_r3d_try_draw(G7_DEVICE *dev, const G7_VLAYOUT *vl,
         goto sw_fallback;
     }
 
-    if (!umd_r3d_ensure_upload_allocs(dev)) {
-        if (has_sm3) { *out_hr = D3DDDIERR_NOTAVAILABLE; return TRUE; }
-        goto sw_fallback;
-    }
-
     /* Compute staging bytes required by this draw atomically before emitting any op. */
-    BOOLEAN need_vb_upload = (ss0->is_um || ss0->vb->r3d_res_id == 0u ||
+    UINT32 out_vb_bytes = vplan.needs_repack ? (vb_num_verts * out_vstride) : vb_bytes;
+    BOOLEAN need_vb_upload = (vplan.needs_repack || ss0->is_um || ss0->vb->r3d_res_id == 0u ||
                               ss0->vb->r3d_gpu_ver != ss0->vb->r3d_cpu_ver ||
                               ss0->offset != 0u || base_stream0_bytes != 0)
                                  ? TRUE
@@ -1856,16 +2091,22 @@ umd_r3d_try_draw(G7_DEVICE *dev, const G7_VLAYOUT *vl,
                                  : 1u; /* FFP TFACTOR */
 
     UINT32 total_stage_need = tex_stage_need +
-                              (need_vb_upload ? ((vb_bytes + 15u) & ~15u) : 0u) +
+                              (need_vb_upload ? ((out_vb_bytes + 15u) & ~15u) : 0u) +
                               (need_ib_upload ? ((ib_upload_bytes + 15u) & ~15u) : 0u) +
                               ((vs_bc_bytes + 15u) & ~15u) +
                               ((ps_bc_bytes + 15u) & ~15u) +
                               ((vs_const_cnt * 16u + 15u) & ~15u) +
                               ((ps_const_cnt * 16u + 15u) & ~15u);
 
-    if (total_stage_need > dev->r3d.stage_cap) {
+    if (total_stage_need > dev->r3d.stage_max ||
+        !umd_r3d_ensure_staging_cap(dev, total_stage_need)) {
         if (has_sm3) { *out_hr = D3DDDIERR_NOTAVAILABLE; return TRUE; }
         return FALSE;
+    }
+
+    if (!umd_r3d_ensure_upload_allocs(dev)) {
+        if (has_sm3) { *out_hr = D3DDDIERR_NOTAVAILABLE; return TRUE; }
+        goto sw_fallback;
     }
 
     /* Flush previous batch BEFORE staging dirty textures (umd_map_subres may flush) or
@@ -1939,7 +2180,7 @@ umd_r3d_try_draw(G7_DEVICE *dev, const G7_VLAYOUT *vl,
 
     /* 2. UPLOAD_BUF (VB & optional IB) */
     UINT32 vb_id;
-    if (ss0->is_um || ss0->offset != 0u || base_stream0_bytes != 0) {
+    if (vplan.needs_repack || ss0->is_um || ss0->offset != 0u || base_stream0_bytes != 0) {
         vb_id = G7_R3D_TRANSIENT_VB_ID;
     } else {
         if (ss0->vb->r3d_res_id == 0u)
@@ -1948,24 +2189,30 @@ umd_r3d_try_draw(G7_DEVICE *dev, const G7_VLAYOUT *vl,
     }
     if (need_vb_upload) {
         UINT32 soff = 0u;
-        if (!umd_r3d_stage_append(dev, vb_src, vb_bytes, &soff))
-            return FALSE;
+        if (vplan.needs_repack) {
+            if (!umd_r3d_stage_repack_vb(dev, &vplan, vb_src, ss0->stride, vb_num_verts, &soff))
+                return FALSE;
+        } else {
+            if (!umd_r3d_stage_append(dev, vb_src, vb_bytes, &soff))
+                return FALSE;
+        }
         G7_3D_CMD_UPLOAD_BUF ucmd;
         umd_zero(&ucmd, sizeof(ucmd));
         ucmd.hdr.opcode = G7_3D_OP_UPLOAD_BUF;
         ucmd.hdr.size_bytes = (UINT16)sizeof(ucmd);
-        ucmd.hdr.flags = G7_3D_BUF_FLAG_CPU_DIRTY | (ss0->is_um ? G7_3D_BUF_FLAG_DYNAMIC : 0u);
+        ucmd.hdr.flags = G7_3D_BUF_FLAG_CPU_DIRTY |
+                         ((ss0->is_um || vplan.needs_repack) ? G7_3D_BUF_FLAG_DYNAMIC : 0u);
         ucmd.buf_id = vb_id;
         ucmd.kind = G7_3D_BUF_KIND_VB;
-        ucmd.size_bytes = vb_bytes;
-        ucmd.stride = ss0->stride;
+        ucmd.size_bytes = out_vb_bytes;
+        ucmd.stride = out_vstride;
         ucmd.flags = ucmd.hdr.flags;
         UINT32 op_off = 0u;
         if (!umd_r3d_emit_raw_op(dev, &ucmd, sizeof(ucmd), &op_off) ||
             !umd_r3d_add_reloc(dev, op_off + (UINT32)offsetof(G7_3D_CMD_UPLOAD_BUF, gpa),
-                               h_up, soff, vb_bytes, G7_R3D_RELOC_FLAG_READ))
+                               h_up, soff, out_vb_bytes, G7_R3D_RELOC_FLAG_READ))
             return FALSE;
-        if (!ss0->is_um && ss0->offset == 0u && base_stream0_bytes == 0)
+        if (!vplan.needs_repack && !ss0->is_um && ss0->offset == 0u && base_stream0_bytes == 0)
             ss0->vb->r3d_gpu_ver = ss0->vb->r3d_cpu_ver;
     }
 
@@ -2249,7 +2496,7 @@ umd_r3d_try_draw(G7_DEVICE *dev, const G7_VLAYOUT *vl,
         dcmd.vb_id = vb_id;
         dcmd.ib_id = indexed ? ib_id : 0u;
         dcmd.ib_fmt_u32 = (indexed && idx_stride == 4u) ? 1u : 0u;
-        dcmd.vertex_stride = ss0->stride;
+        dcmd.vertex_stride = out_vstride;
         dcmd.vertex_decl_mask = vdecl_mask;
         dcmd.base_vertex = draw_base_vertex;
         dcmd.start_index = draw_start_index;

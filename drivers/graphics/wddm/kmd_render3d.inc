@@ -285,10 +285,15 @@ static void g7_3d_aperture_copy_from_linear(const ADAPTER *a, UINT32 first_page,
 static UINT32 g7_3d_ring_kick_locked(ADAPTER *a, UINT32 total_bytes) {
     if (!a->render3d || !a->render3d_ring || !a->regs)
         return G7_3D_ERR_STATE;
-    if (total_bytes < sizeof(G7_3D_CMD_HEADER) || total_bytes > a->render3d_ring_bytes)
+    BOOLEAN use_ram = ((a->render3d_caps & G7_3D_CAP_RAM_STATUS) != 0u &&
+                       a->render3d_ring_bytes >= G7_3D_RAM_STATUS_OFF + 16u)
+                          ? TRUE
+                          : FALSE;
+    UINT32 ring_limit = use_ram ? G7_3D_RAM_STATUS_OFF : a->render3d_ring_bytes;
+    if (total_bytes < sizeof(G7_3D_CMD_HEADER) || total_bytes > ring_limit)
         return G7_3D_ERR_BOUNDS;
 
-    ULONG cur_done = G7_3D_READ(a, G7_3D_REG_COMPLETED_SEQ);
+    ULONG cur_done = use_ram ? a->render3d_seq : G7_3D_READ(a, G7_3D_REG_COMPLETED_SEQ);
     UINT32 next_seq = (UINT32)cur_done + 1u;
     if (next_seq == 0u)
         next_seq = 1u;
@@ -301,6 +306,20 @@ static UINT32 g7_3d_ring_kick_locked(ADAPTER *a, UINT32 total_bytes) {
     if (v_err != G7_3D_OK)
         return v_err;
 
+    volatile UINT32 *ram_done_p = use_ram
+        ? (volatile UINT32 *)((PUCHAR)a->render3d_ring + G7_3D_RAM_STATUS_OFF + 0u)
+        : NULL;
+    volatile UINT32 *ram_stat_p = use_ram
+        ? (volatile UINT32 *)((PUCHAR)a->render3d_ring + G7_3D_RAM_STATUS_OFF + 4u)
+        : NULL;
+    volatile UINT32 *ram_err_p = use_ram
+        ? (volatile UINT32 *)((PUCHAR)a->render3d_ring + G7_3D_RAM_STATUS_OFF + 8u)
+        : NULL;
+    if (use_ram) {
+        *ram_stat_p = G7_3D_STATUS_BUSY;
+        *ram_err_p = 0u;
+    }
+
     KeMemoryBarrier();
     G7_3D_WRITE(a, G7_3D_REG_RING_BYTES, total_bytes);
     KeMemoryBarrier();
@@ -309,22 +328,44 @@ static UINT32 g7_3d_ring_kick_locked(ADAPTER *a, UINT32 total_bytes) {
 
     ULONGLONG deadline = KeQueryInterruptTime() + 50000000ULL; /* 5s max */
     for (UINT spin = 0u; spin < 20000000u; ++spin) {
-        ULONG st = G7_3D_READ(a, G7_3D_REG_STATUS);
-        ULONG done = G7_3D_READ(a, G7_3D_REG_COMPLETED_SEQ);
+        ULONG st = use_ram ? (ULONG)(*ram_stat_p) : G7_3D_READ(a, G7_3D_REG_STATUS);
+        if ((st & G7_3D_STATUS_BUSY) != 0u && (st & G7_3D_STATUS_FAULT) == 0u) {
+            if ((spin & 255u) == 255u) {
+                if (KeQueryInterruptTime() >= deadline)
+                    break;
+                KeStallExecutionProcessor(10);
+            }
+            g7_3d_pause();
+            continue;
+        }
+        KeMemoryBarrier();
+        ULONG done = use_ram ? (ULONG)(*ram_done_p) : G7_3D_READ(a, G7_3D_REG_COMPLETED_SEQ);
         if ((st & G7_3D_STATUS_FAULT) != 0u && (st & G7_3D_STATUS_IDLE) != 0u) {
             /* Host soft-reject (e.g. unsupported shader/PSO/vdecl): keep G73D alive. */
-            ULONG err = G7_3D_READ(a, G7_3D_REG_LAST_ERR);
+            if (use_ram)
+                a->render3d_seq = G7_3D_READ(a, G7_3D_REG_COMPLETED_SEQ);
+            ULONG err = use_ram ? G7_3D_READ(a, G7_3D_REG_LAST_ERR)
+                                : G7_3D_READ(a, G7_3D_REG_LAST_ERR);
             return err ? (UINT32)err : G7_3D_ERR_ENCODE;
         }
         if ((st & G7_3D_STATUS_FAULT) != 0u) {
             /* Genuine hard GPU fault (FAULT without IDLE): reset and latch off. */
+            if (use_ram)
+                st = G7_3D_READ(a, G7_3D_REG_STATUS);
             ULONG err = G7_3D_READ(a, G7_3D_REG_LAST_ERR);
-            g7_3d_latch_fault_locked(a);
-            return err ? (UINT32)err : G7_3D_ERR_GPU_FAULT;
+            if ((st & G7_3D_STATUS_FAULT) != 0u && (st & G7_3D_STATUS_IDLE) == 0u) {
+                g7_3d_latch_fault_locked(a);
+                return err ? (UINT32)err : G7_3D_ERR_GPU_FAULT;
+            }
+            if (use_ram)
+                a->render3d_seq = G7_3D_READ(a, G7_3D_REG_COMPLETED_SEQ);
+            return err ? (UINT32)err : G7_3D_ERR_ENCODE;
         }
         if (done == next_seq && (st & G7_3D_STATUS_BUSY) == 0u) {
             a->render3d_seq = next_seq;
-            ULONG err = G7_3D_READ(a, G7_3D_REG_LAST_ERR);
+            ULONG err = use_ram ? (ULONG)(*ram_err_p) : G7_3D_READ(a, G7_3D_REG_LAST_ERR);
+            if (use_ram && err != G7_3D_OK)
+                err = G7_3D_READ(a, G7_3D_REG_LAST_ERR);
             if (err == G7_3D_ERR_GPU_FAULT || err == G7_3D_ERR_GPU_TIMEOUT ||
                 err == G7_3D_ERR_GPU_SUBMIT) {
                 g7_3d_latch_fault_locked(a);
@@ -332,6 +373,14 @@ static UINT32 g7_3d_ring_kick_locked(ADAPTER *a, UINT32 total_bytes) {
             return (UINT32)err;
         }
         if ((st & G7_3D_STATUS_IDLE) != 0u && (st & G7_3D_STATUS_BUSY) == 0u && done != next_seq) {
+            if (use_ram) {
+                ULONG bar_done = G7_3D_READ(a, G7_3D_REG_COMPLETED_SEQ);
+                if (bar_done == next_seq) {
+                    a->render3d_seq = next_seq;
+                    return (UINT32)G7_3D_READ(a, G7_3D_REG_LAST_ERR);
+                }
+                a->render3d_seq = bar_done;
+            }
             ULONG err = G7_3D_READ(a, G7_3D_REG_LAST_ERR);
             if (err == G7_3D_ERR_GPU_FAULT || err == G7_3D_ERR_GPU_TIMEOUT ||
                 err == G7_3D_ERR_GPU_SUBMIT) {
@@ -347,6 +396,8 @@ static UINT32 g7_3d_ring_kick_locked(ADAPTER *a, UINT32 total_bytes) {
         g7_3d_pause();
     }
 
+    if (use_ram)
+        a->render3d_seq = G7_3D_READ(a, G7_3D_REG_COMPLETED_SEQ);
     g7_3d_latch_fault_locked(a);
     return G7_3D_ERR_GPU_TIMEOUT;
 }
@@ -507,7 +558,8 @@ static void g7_3d_start(ADAPTER *a) {
     }
 
     /* Allocate physically contiguous DMA bounce arena for non-contiguous Seg 2 pages. */
-    static const UINT32 stage_sizes[4] = {
+    static const UINT32 stage_sizes[5] = {
+        32u * 1024u * 1024u,
         16u * 1024u * 1024u,
         8u * 1024u * 1024u,
         4u * 1024u * 1024u,
@@ -516,7 +568,7 @@ static void g7_3d_start(ADAPTER *a) {
     PVOID stage = NULL;
     PHYSICAL_ADDRESS stage_pa = {0};
     UINT32 stage_bytes = 0u;
-    for (UINT i = 0u; i < 4u; ++i) {
+    for (UINT i = 0u; i < 5u; ++i) {
         stage = MmAllocateContiguousMemorySpecifyCache(
             stage_sizes[i], low, high, boundary, MmCached);
         if (stage) {

@@ -213,9 +213,11 @@ static NTSTATUS G7RenderKm(IN_CONST_HANDLE ctx, INOUT_PDXGKARG_RENDER q) {
     const RECT *clips = NULL;
     BATCH *batch = q->pDmaBufferPrivateData;
 #ifdef G7_LAB_TRIANGLE
+    ADAPTER *a = ctx;
     batch->flip = FALSE;
     batch->flip_segment = 0;
-    batch->sync_vram_dst = TRUE;
+    batch->sync_vram_dst =
+        (a && (a->accel2d_caps & G7_2D_CAP_ZEROCOPY_SCANOUT) != 0u) ? FALSE : TRUE;
 #endif
     DXGK_RENDERKM_COMMAND *raster = &batch->raster;
     RtlZeroMemory(raster, sizeof(*raster));
@@ -744,9 +746,13 @@ static NTSTATUS G7Present(IN_CONST_HANDLE ctx, INOUT_PDXGKARG_PRESENT p) {
     batch->raster.OpCode = 0;
     batch->count = 0;
 #ifdef G7_LAB_TRIANGLE
-    batch->flip = FALSE;
-    batch->flip_segment = 0;
-    batch->sync_vram_dst = TRUE;
+    {
+        ADAPTER *a = ctx;
+        batch->flip = FALSE;
+        batch->flip_segment = 0;
+        batch->sync_vram_dst =
+            (a && (a->accel2d_caps & G7_2D_CAP_ZEROCOPY_SCANOUT) != 0u) ? FALSE : TRUE;
+    }
 #endif
     UINT i = p->MultipassOffset;
     for (; i < total && batch->count < RTL_NUMBER_OF(batch->rects); i++) {
@@ -991,11 +997,16 @@ static NTSTATUS finish(ADAPTER *a, UINT fence, BOOLEAN preempt) {
 }
 #ifdef G7_LAB_TRIANGLE
 typedef struct {
-    UINT32 first_page;
-    UINT32 byte_off;
-    UINT32 pfn_count;
-    UINT32 pfn_hash;
-    UINT32 pool_bytes;
+    UINT32  first_page;
+    UINT32  byte_off;
+    UINT32  pfn_count;
+    UINT32  pfn_hash;
+    UINT32  pool_bytes;
+    UINT32  total_bytes;
+    UINT64  gdi_hash_lo;
+    UINT64  gdi_hash_hi;
+    BOOLEAN gdi_hash_computed;
+    BOOLEAN gdi_cpu_changed;
 } G7_2D_SURF_PREP;
 
 static BOOLEAN g7_2d_prepare_surf(const ADAPTER *a, const G7_ACCEL2D_PRIV_SURF *s,
@@ -1008,6 +1019,11 @@ static BOOLEAN g7_2d_prepare_surf(const ADAPTER *a, const G7_ACCEL2D_PRIV_SURF *
         return FALSE;
     UINT64 aligned_pool = (bytes + G7_2D_PAGE_SIZE - 1u) & ~((UINT64)G7_2D_PAGE_SIZE - 1u);
     out->pool_bytes = (UINT32)aligned_pool;
+    out->total_bytes = (UINT32)bytes;
+    out->gdi_hash_lo = 0ull;
+    out->gdi_hash_hi = 0ull;
+    out->gdi_hash_computed = FALSE;
+    out->gdi_cpu_changed = FALSE;
     if (s->seg == G7_2D_SEG_VRAM) {
         if ((s->base & 3u) != 0u || bytes > a->bytes || s->base > a->bytes - bytes)
             return FALSE;
@@ -1078,10 +1094,13 @@ static BOOLEAN g7_2d_preregister_surf_locked(ADAPTER *a,
         s->seg != G7_2D_SEG_APERTURE)
         return FALSE;
 
+    UINT32 desc_limit = ((a->accel2d_caps & G7_2D_CAP_RAM_STATUS) != 0u)
+                            ? G7_2D_RAM_STATUS_OFF
+                            : G7_2D_DESC_PAGE_BYTES;
     UINT32 surf_offset = sizeof(G7_2D_BATCH);
     UINT32 pfn_offset = surf_offset + sizeof(G7_2D_SURF_DESC);
     UINT32 total_bytes = pfn_offset + prep->pfn_count * 4u;
-    if (total_bytes > G7_2D_DESC_PAGE_BYTES)
+    if (total_bytes > desc_limit)
         return FALSE;
 
     INT hslot = g7_2d_find_slot_locked(a, s->surf_id);
@@ -1143,7 +1162,7 @@ static BOOLEAN g7_2d_preregister_surf_locked(ADAPTER *a,
     sd.pfn_count = prep->pfn_count;
     sd.pfn_offset = pfn_offset;
     sd.byte_offset = prep->byte_off;
-    if (s->is_gdi)
+    if (s->is_gdi && (is_new_slot || prep->gdi_cpu_changed))
         sd.flags |= G7_2D_SURF_FLAG_CPU_DIRTY;
 
     G7_2D_BATCH bhdr;
@@ -1190,7 +1209,12 @@ static BOOLEAN g7_2d_preregister_surf_locked(ADAPTER *a,
     hs->format = s->format;
     hs->pfn_hash = prep->pfn_hash;
     hs->last_use = ++a->accel2d_lru;
-    if (is_new_slot || s->is_gdi)
+    if (s->is_gdi && prep->gdi_hash_computed) {
+        hs->gdi_hash_lo = prep->gdi_hash_lo;
+        hs->gdi_hash_hi = prep->gdi_hash_hi;
+        hs->gdi_hash_valid = TRUE;
+    }
+    if (is_new_slot || (s->is_gdi && prep->gdi_cpu_changed))
         hs->maybe_gpu_dirty = FALSE;
     return TRUE;
 }
@@ -1217,16 +1241,45 @@ static BOOLEAN g7_2d_exec_ops(ADAPTER *a,
             KeReleaseSpinLock(&a->accel2d_lock, old_irql);
             return FALSE;
         }
+        /* For live Win32k GDI redirection surfaces (ExistingSysMem), hash guest RAM
+         * once per batch with a 128-bit exact QWORD fingerprint so static windows
+         * during 120 Hz DWM drag skip redundant 4+ MiB DMA uploads while any real
+         * GDI repaint (even 1 pixel) is detected immediately. */
+        if (surfs[k].is_gdi && surfs[k].seg == G7_2D_SEG_APERTURE) {
+            g7_2d_hash_pages((uint8_t *const *)a->aperture,
+                             prep[k].first_page, prep[k].byte_off, prep[k].total_bytes,
+                             &prep[k].gdi_hash_lo, &prep[k].gdi_hash_hi);
+            prep[k].gdi_hash_computed = TRUE;
+            INT hslot = g7_2d_find_slot_locked(a, surfs[k].surf_id);
+            if (hslot >= 0 &&
+                g7_2d_slot_matches(&a->accel2d_slots[hslot], &surfs[k], &prep[k]) &&
+                a->accel2d_slots[hslot].gdi_hash_valid &&
+                a->accel2d_slots[hslot].gdi_hash_lo == prep[k].gdi_hash_lo &&
+                a->accel2d_slots[hslot].gdi_hash_hi == prep[k].gdi_hash_hi) {
+                prep[k].gdi_cpu_changed = FALSE;
+            } else {
+                prep[k].gdi_cpu_changed = TRUE;
+            }
+        }
     }
 
     UINT32 op_idx = 0u;
     UINT32 op_off = 0u;
     BOOLEAN all_ok = TRUE;
+    ULONG live_caps = a->accel2d_caps;
+    if ((live_caps & G7_2D_CAP_ZEROCOPY_SCANOUT) != 0u) {
+        live_caps = G7_2D_READ(a, G7_2D_REG_CAPS);
+        a->accel2d_caps = live_caps;
+    }
     BOOLEAN zerocopy_primary =
-        (!force_sync_vram &&
-         (G7_2D_READ(a, G7_2D_REG_CAPS) & G7_2D_CAP_ZEROCOPY_SCANOUT) != 0u)
+        (!force_sync_vram && (live_caps & G7_2D_CAP_ZEROCOPY_SCANOUT) != 0u)
             ? TRUE
             : FALSE;
+    BOOLEAN use_ram_status =
+        ((live_caps & G7_2D_CAP_RAM_STATUS) != 0u && a->accel2d_desc != NULL)
+            ? TRUE
+            : FALSE;
+    UINT32 desc_limit = use_ram_status ? G7_2D_RAM_STATUS_OFF : G7_2D_DESC_PAGE_BYTES;
 
     while (op_idx < op_count) {
         /* Greedily pack the longest prefix of ops fitting in 64 KiB desc page & 64 MiB pool. */
@@ -1280,11 +1333,16 @@ static BOOLEAN g7_2d_exec_ops(ADAPTER *a,
                 if (is_new_in_sub)
                     add_pool += prep[k].pool_bytes;
                 BOOLEAN live_cpu =
-                    (surfs[k].is_gdi ||
+                    ((surfs[k].is_gdi && prep[k].gdi_cpu_changed) ||
                      (surfs[k].seg == G7_2D_SEG_VRAM && !zerocopy_primary))
                         ? TRUE
                         : FALSE;
-                BOOLEAN need_sync_after = (pass == 0u && live_cpu) ? TRUE : FALSE;
+                BOOLEAN need_sync_after =
+                    (pass == 0u &&
+                     (surfs[k].is_gdi ||
+                      (surfs[k].seg == G7_2D_SEG_VRAM && !zerocopy_primary)))
+                        ? TRUE
+                        : FALSE;
                 INT hslot = g7_2d_find_slot_locked(a, surfs[k].surf_id);
                 BOOLEAN matches = (hslot >= 0 &&
                                    g7_2d_slot_matches(&a->accel2d_slots[hslot], &surfs[k], &prep[k]))
@@ -1308,18 +1366,19 @@ static BOOLEAN g7_2d_exec_ops(ADAPTER *a,
                                 (UINT64)cand_desc_cnt * (UINT64)sizeof(G7_2D_SURF_DESC) +
                                 (UINT64)cand_pfns * 4ull;
 
-            if (cand_bytes > G7_2D_DESC_PAGE_BYTES || cand_pool > G7_2D_POOL_BYTES) {
+            if (cand_bytes > desc_limit || cand_pool > G7_2D_POOL_BYTES) {
                 /* Two large Aperture surfaces (up to 8193 PFNs each = 65544 B) can
                  * overflow the 64 KiB desc page when both descriptors are emitted in
                  * one op. Pre-register src via G7_2D_SYNC_REGISTER and retry once. */
                 if (sub_op_cnt == 0u && cand_pool <= G7_2D_POOL_BYTES &&
-                    cand_bytes > G7_2D_DESC_PAGE_BYTES && src_k >= 0 && src_k != dst_k &&
+                    cand_bytes > desc_limit && src_k >= 0 && src_k != dst_k &&
                     surfs[src_k].seg == G7_2D_SEG_APERTURE &&
                     (add_send & (1ull << (UINT32)src_k)) != 0ull &&
                     (prereg_mask & (1ull << (UINT32)src_k)) == 0ull) {
                     if (g7_2d_preregister_surf_locked(a, &surfs[src_k], &prep[src_k],
                                                       surfs[dst_k].surf_id)) {
                         prereg_mask |= (1ull << (UINT32)src_k);
+                        prep[src_k].gdi_cpu_changed = FALSE;
                         continue;
                     }
                 }
@@ -1425,7 +1484,7 @@ static BOOLEAN g7_2d_exec_ops(ADAPTER *a,
         UINT32 surf_offset = op_offset + sub_op_bytes;
         UINT32 pfn_offset = surf_offset + desc_cnt * sizeof(G7_2D_SURF_DESC);
         UINT32 total_bytes = pfn_offset + pfn_cnt_total * 4u;
-        if (total_bytes > G7_2D_DESC_PAGE_BYTES) {
+        if (total_bytes > desc_limit) {
             all_ok = FALSE;
             break;
         }
@@ -1467,10 +1526,12 @@ static BOOLEAN g7_2d_exec_ops(ADAPTER *a,
                 sd.pfn_offset = pfn_offset + pfn_cursor * 4u;
                 sd.byte_offset = prep[k].byte_off;
                 /* Win32k GDI redirection surfaces (ExistingSysMem) are updated directly by CPU
-                 * FillRect/BitBlt without UMD Lock/Unlock: always pull fresh guest RAM and sync
-                 * any GPU write back so GDI + DWM stay coherent. */
+                 * FillRect/BitBlt without UMD Lock/Unlock: upload when the 128-bit content hash
+                 * changed (or surface is newly registered), and always sync GPU writes back. */
                 if (surfs[k].is_gdi) {
-                    sd.flags |= G7_2D_SURF_FLAG_CPU_DIRTY;
+                    if (prep[k].gdi_cpu_changed ||
+                        g7_2d_find_slot_locked(a, surfs[k].surf_id) < 0)
+                        sd.flags |= G7_2D_SURF_FLAG_CPU_DIRTY;
                     if ((dst_mask & (1ull << k)) != 0ull)
                         sd.flags |= G7_2D_SURF_FLAG_SYNC_AFTER;
                 }
@@ -1481,7 +1542,7 @@ static BOOLEAN g7_2d_exec_ops(ADAPTER *a,
             sd_out[sd_i++] = sd;
         }
 
-        ULONG cur_done = G7_2D_READ(a, G7_2D_REG_DONE_SEQ);
+        ULONG cur_done = use_ram_status ? a->accel2d_seq : G7_2D_READ(a, G7_2D_REG_DONE_SEQ);
         UINT32 next_seq = (UINT32)cur_done + 1u;
         if (next_seq == 0u)
             next_seq = 1u;
@@ -1502,6 +1563,20 @@ static BOOLEAN g7_2d_exec_ops(ADAPTER *a,
         bhdr.total_bytes = total_bytes;
         RtlCopyMemory(page, &bhdr, sizeof(bhdr));
 
+        volatile UINT32 *ram_done_p = use_ram_status
+            ? (volatile UINT32 *)(page + G7_2D_RAM_STATUS_OFF + 0u)
+            : NULL;
+        volatile UINT32 *ram_stat_p = use_ram_status
+            ? (volatile UINT32 *)(page + G7_2D_RAM_STATUS_OFF + 4u)
+            : NULL;
+        volatile UINT32 *ram_err_p = use_ram_status
+            ? (volatile UINT32 *)(page + G7_2D_RAM_STATUS_OFF + 8u)
+            : NULL;
+        if (use_ram_status) {
+            *ram_stat_p = G7_2D_STATUS_PENDING;
+            *ram_err_p = 0u;
+        }
+
         KeMemoryBarrier();
         G7_2D_WRITE(a, G7_2D_REG_SUBMIT_SEQ, next_seq);
         KeMemoryBarrier();
@@ -1510,18 +1585,35 @@ static BOOLEAN g7_2d_exec_ops(ADAPTER *a,
         ULONGLONG deadline = KeQueryInterruptTime() + 50000000ULL; /* 5s max */
         for (UINT spin = 0u; spin < 20000000u; ++spin) {
             /* Producer commits (LastErr, DoneSeq) before releasing Status=IDLE;
-             * poll STATUS first so SMP APs never observe stale DONE_SEQ with IDLE. */
-            ULONG st = G7_2D_READ(a, G7_2D_REG_STATUS);
+             * poll RAM status trailer (or BAR2 STATUS on legacy firmware) first
+             * so SMP APs never observe stale DONE_SEQ with IDLE and zero HWMMU
+             * BAR2 traps occur while spinning. */
+            ULONG st = use_ram_status ? (ULONG)(*ram_stat_p) : G7_2D_READ(a, G7_2D_REG_STATUS);
             if (st == G7_2D_STATUS_FAULT || st == G7_2D_STATUS_DISABLED) {
-                g7_2d_latch_fault_locked(a);
-                break;
+                if (use_ram_status)
+                    st = G7_2D_READ(a, G7_2D_REG_STATUS);
+                if (st == G7_2D_STATUS_FAULT || st == G7_2D_STATUS_DISABLED) {
+                    g7_2d_latch_fault_locked(a);
+                    break;
+                }
             }
             if (st != G7_2D_STATUS_PENDING && st != G7_2D_STATUS_BUSY) {
-                ULONG done = G7_2D_READ(a, G7_2D_REG_DONE_SEQ);
+                KeMemoryBarrier();
+                ULONG done = use_ram_status ? (ULONG)(*ram_done_p)
+                                            : G7_2D_READ(a, G7_2D_REG_DONE_SEQ);
                 if (done == next_seq) {
                     retired = TRUE;
                 } else {
-                    ULONG err = G7_2D_READ(a, G7_2D_REG_LAST_ERR);
+                    if (use_ram_status) {
+                        ULONG bar_done = G7_2D_READ(a, G7_2D_REG_DONE_SEQ);
+                        if (bar_done == next_seq) {
+                            retired = TRUE;
+                            break;
+                        }
+                        a->accel2d_seq = bar_done;
+                    }
+                    ULONG err = use_ram_status ? G7_2D_READ(a, G7_2D_REG_LAST_ERR)
+                                               : G7_2D_READ(a, G7_2D_REG_LAST_ERR);
                     if (err == G7_2D_ERR_GPU_FAULT || err == G7_2D_ERR_GPU_TIMEOUT ||
                         err == G7_2D_ERR_GPU_SUBMIT)
                         g7_2d_latch_fault_locked(a);
@@ -1530,6 +1622,8 @@ static BOOLEAN g7_2d_exec_ops(ADAPTER *a,
             }
             if ((spin & 255u) == 255u) {
                 if (KeQueryInterruptTime() >= deadline) {
+                    if (use_ram_status)
+                        a->accel2d_seq = G7_2D_READ(a, G7_2D_REG_DONE_SEQ);
                     g7_2d_latch_fault_locked(a);
                     break;
                 }
@@ -1591,6 +1685,21 @@ static BOOLEAN g7_2d_exec_ops(ADAPTER *a,
                             ? TRUE
                             : FALSE;
                     hs->maybe_gpu_dirty = synced_after ? FALSE : TRUE;
+                    if (surfs[k].is_gdi && surfs[k].seg == G7_2D_SEG_APERTURE) {
+                        /* GPU wrote and synced back to guest RAM: refresh baseline hash. */
+                        g7_2d_hash_pages((uint8_t *const *)a->aperture,
+                                         prep[k].first_page, prep[k].byte_off, prep[k].total_bytes,
+                                         &hs->gdi_hash_lo, &hs->gdi_hash_hi);
+                        hs->gdi_hash_valid = TRUE;
+                        prep[k].gdi_hash_lo = hs->gdi_hash_lo;
+                        prep[k].gdi_hash_hi = hs->gdi_hash_hi;
+                        prep[k].gdi_cpu_changed = FALSE;
+                    }
+                } else if (surfs[k].is_gdi && prep[k].gdi_hash_computed) {
+                    hs->gdi_hash_lo = prep[k].gdi_hash_lo;
+                    hs->gdi_hash_hi = prep[k].gdi_hash_hi;
+                    hs->gdi_hash_valid = TRUE;
+                    prep[k].gdi_cpu_changed = FALSE;
                 }
             }
         }
@@ -1737,10 +1846,12 @@ static NTSTATUS G7SubmitCommand(IN_CONST_HANDLE ctx, IN_CONST_PDXGKARG_SUBMITCOM
             UINT src_base = batch->src_base;
             if (batch->flip_segment == 1) {
                 UINT cw = WIDTH;
-                UINT frame_bytes = cw * HEIGHT * 4u;
+                UINT stride = a->cur_stride ? a->cur_stride : g7_primary_stride(cw);
+                UINT stride_px = stride / 4u;
+                UINT frame_bytes = stride * HEIGHT;
                 if ((src_base & 3u) || !cw || frame_bytes > a->bytes ||
                     src_base > a->bytes - frame_bytes ||
-                    (src_base / 4u) / cw > 0xFFFFu)
+                    (src_base / 4u) / stride_px > 0xFFFFu)
                     return STATUS_INVALID_PARAMETER;
                 a->offset = src_base;
                 if (a->mode && a->regs)

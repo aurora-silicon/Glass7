@@ -198,6 +198,11 @@ struct G7_QUERY_S {
     G7_QUERY       *next;
     D3DDDIQUERYTYPE type;
     BOOLEAN         signaled;
+#ifdef G7_LAB_PS20
+    BOOLEAN         pending;
+    D3DKMT_HANDLE   r3d_sync_alloc;
+    D3DKMT_HANDLE   a2d_sync_alloc;
+#endif
 };
 
 typedef struct {
@@ -381,7 +386,10 @@ static BOOLEAN umd_valid_kmd_surface(const G7_KMD_SURFACE *s) {
         return FALSE;
     if (s->format != D3DDDIFMT_X8R8G8B8 && s->format != D3DDDIFMT_A8R8G8B8)
         return FALSE;
-    if (s->pitch != s->width * 4u)
+    BOOLEAN pitch_ok = (s->pitch == s->width * 4u) ? TRUE : FALSE;
+    if (!pitch_ok && s->type == G7_KMD_STDALLOC_SHAREDPRIMARY)
+        pitch_ok = (s->pitch == ((s->width * 4u + 63u) & ~63u)) ? TRUE : FALSE;
+    if (!pitch_ok)
         return FALSE;
     return ((UINT64)s->height * (UINT64)s->pitch) <= (UINT64)G7_KMD_MAX_SURFACE_BYTES;
 }
