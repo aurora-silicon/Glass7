@@ -92,8 +92,10 @@ static NTSTATUS G7GetScanLine(IN_CONST_HANDLE hAdapter, INOUT_PDXGKARG_GETSCANLI
         pGetScanLine->ScanLine = 0;
         return STATUS_SUCCESS;
     }
+    ADAPTER *a = hAdapter;
+    UINT64 hz = (a->cur_hz >= 60u && a->cur_hz <= 240u) ? (UINT64)a->cur_hz : 60ull;
     UINT64 ticks_per_sec = (UINT64)freq.QuadPart;
-    UINT64 frame_ticks = ticks_per_sec / 60ull;
+    UINT64 frame_ticks = ticks_per_sec / hz;
     if (!frame_ticks)
         frame_ticks = 1ull;
     UINT64 in_frame = (UINT64)now.QuadPart % frame_ticks;

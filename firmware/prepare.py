@@ -620,14 +620,15 @@ def compose(source, out, interpreter=False, *, smp=False, smp_jit=False, cpus=No
     patch(HERE / "ps2-wheel.patch")
     patch(HERE / "vbe.patch")
     patch(HERE / "vbe-bar.patch")
-    if wddm_irq:
-        patch(HERE / "wddm-irq.patch")
-
     def ensure_csm(*names):
         for name in names:
             dst = out / name
             if not dst.exists():
                 shutil.copyfile(source / CSM / name, dst)
+
+    if wddm_irq:
+        ensure_csm("AuroraCsmCore.c")
+        patch(HERE / "wddm-irq.patch")
 
     if highmem:
         ensure_csm("AuroraCsmAcpi.c", "AuroraCsmCore.c", "AuroraCsmHwMmu.c")
@@ -753,7 +754,8 @@ if __name__ == "__main__":
             from agx.present.desktop import compose_desktop
             try:
                 compose_desktop(source, output, *(args.agx_present or args.agx_triangle),
-                                triangle=bool(args.agx_triangle), accel2d=args.accel2d)
+                                triangle=bool(args.agx_triangle), accel2d=args.accel2d,
+                                render3d=args.render3d)
                 if args.live_status:
                     subprocess.run(["git", "apply", HERE / "nvme/mu-agx-live.patch"],
                                    cwd=output / "overlay", check=True)

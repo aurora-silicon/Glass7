@@ -1070,6 +1070,131 @@ static BOOLEAN g7_2d_slot_matches(const G7_2D_HOST_SLOT *slot, const G7_ACCEL2D_
     return TRUE;
 }
 
+static BOOLEAN g7_2d_preregister_surf_locked(ADAPTER *a,
+                                             const G7_ACCEL2D_PRIV_SURF *s,
+                                             const G7_2D_SURF_PREP *prep,
+                                             UINT32 keep_surf_id) {
+    if (!a || !a->accel2d || !a->accel2d_desc || !s || !prep ||
+        s->seg != G7_2D_SEG_APERTURE)
+        return FALSE;
+
+    UINT32 surf_offset = sizeof(G7_2D_BATCH);
+    UINT32 pfn_offset = surf_offset + sizeof(G7_2D_SURF_DESC);
+    UINT32 total_bytes = pfn_offset + prep->pfn_count * 4u;
+    if (total_bytes > G7_2D_DESC_PAGE_BYTES)
+        return FALSE;
+
+    INT hslot = g7_2d_find_slot_locked(a, s->surf_id);
+    if (hslot >= 0 && !g7_2d_slot_matches(&a->accel2d_slots[hslot], s, prep)) {
+        if (a->accel2d_slots[hslot].maybe_gpu_dirty && a->accel2d)
+            (void)g7_2d_sync_op_locked(a, G7_2D_SYNC_TO_CPU, s->surf_id);
+        if (a->accel2d)
+            (void)g7_2d_sync_op_locked(a, G7_2D_SYNC_UNREGISTER, s->surf_id);
+        RtlZeroMemory(&a->accel2d_slots[hslot], sizeof(a->accel2d_slots[hslot]));
+        hslot = -1;
+        if (!a->accel2d)
+            return FALSE;
+    }
+
+    BOOLEAN is_new_slot = FALSE;
+    if (hslot < 0) {
+        is_new_slot = TRUE;
+        for (UINT32 i = 0u; i < G7_2D_MAX_SURFACES; ++i) {
+            if (!a->accel2d_slots[i].in_use) {
+                hslot = (INT)i;
+                break;
+            }
+        }
+        if (hslot < 0) {
+            INT victim = -1;
+            UINT64 best_lru = ~(UINT64)0;
+            for (UINT32 i = 0u; i < G7_2D_MAX_SURFACES; ++i) {
+                if (!a->accel2d_slots[i].in_use ||
+                    a->accel2d_slots[i].surf_id == keep_surf_id)
+                    continue;
+                if (a->accel2d_slots[i].last_use < best_lru) {
+                    best_lru = a->accel2d_slots[i].last_use;
+                    victim = (INT)i;
+                }
+            }
+            if (victim < 0)
+                return FALSE;
+            if (a->accel2d_slots[victim].maybe_gpu_dirty && a->accel2d)
+                (void)g7_2d_sync_op_locked(a, G7_2D_SYNC_TO_CPU,
+                                           a->accel2d_slots[victim].surf_id);
+            if (a->accel2d)
+                (void)g7_2d_sync_op_locked(a, G7_2D_SYNC_UNREGISTER,
+                                           a->accel2d_slots[victim].surf_id);
+            RtlZeroMemory(&a->accel2d_slots[victim], sizeof(a->accel2d_slots[victim]));
+            if (!a->accel2d)
+                return FALSE;
+            hslot = victim;
+        }
+    }
+
+    G7_2D_SURF_DESC sd;
+    RtlZeroMemory(&sd, sizeof(sd));
+    sd.surf_id = s->surf_id;
+    sd.width = s->width;
+    sd.height = s->height;
+    sd.pitch = s->pitch;
+    sd.format = s->format;
+    sd.seg = G7_2D_SEG_APERTURE;
+    sd.pfn_count = prep->pfn_count;
+    sd.pfn_offset = pfn_offset;
+    sd.byte_offset = prep->byte_off;
+    if (s->is_gdi)
+        sd.flags |= G7_2D_SURF_FLAG_CPU_DIRTY;
+
+    G7_2D_BATCH bhdr;
+    RtlZeroMemory(&bhdr, sizeof(bhdr));
+    bhdr.magic = G7_2D_ID;
+    bhdr.abi_version = G7_2D_ABI_VERSION;
+    bhdr.seq = 0u;
+    bhdr.flags = 0u;
+    bhdr.surf_count = 1u;
+    bhdr.surf_offset = surf_offset;
+    bhdr.op_count = 0u;
+    bhdr.op_offset = 0u;
+    bhdr.op_bytes = 0u;
+    bhdr.pfn_table_offset = prep->pfn_count ? pfn_offset : 0u;
+    bhdr.pfn_table_count = prep->pfn_count;
+    bhdr.total_bytes = total_bytes;
+
+    UCHAR *page = (UCHAR *)a->accel2d_desc;
+    RtlCopyMemory(page, &bhdr, sizeof(bhdr));
+    RtlCopyMemory(page + surf_offset, &sd, sizeof(sd));
+    if (prep->pfn_count > 0u) {
+        RtlCopyMemory(page + pfn_offset, a->aperture_pfn + prep->first_page,
+                      (SIZE_T)prep->pfn_count * sizeof(UINT32));
+    }
+    KeMemoryBarrier();
+
+    UINT32 err = g7_2d_sync_op_locked(a, G7_2D_SYNC_REGISTER, 0u);
+    if (err != G7_2D_OK) {
+        if (is_new_slot && a->accel2d)
+            (void)g7_2d_sync_op_locked(a, G7_2D_SYNC_UNREGISTER, s->surf_id);
+        return FALSE;
+    }
+
+    G7_2D_HOST_SLOT *hs = &a->accel2d_slots[hslot];
+    hs->in_use = TRUE;
+    hs->surf_id = s->surf_id;
+    hs->seg = G7_2D_SEG_APERTURE;
+    hs->base = s->base;
+    hs->first_page = prep->first_page;
+    hs->page_count = prep->pfn_count;
+    hs->width = s->width;
+    hs->height = s->height;
+    hs->pitch = s->pitch;
+    hs->format = s->format;
+    hs->pfn_hash = prep->pfn_hash;
+    hs->last_use = ++a->accel2d_lru;
+    if (is_new_slot || s->is_gdi)
+        hs->maybe_gpu_dirty = FALSE;
+    return TRUE;
+}
+
 static BOOLEAN g7_2d_exec_ops(ADAPTER *a,
                               const G7_ACCEL2D_PRIV_SURF *surfs, UINT32 surf_count,
                               const UCHAR *ops, UINT32 op_count, UINT32 op_bytes,
@@ -1114,6 +1239,7 @@ static BOOLEAN g7_2d_exec_ops(ADAPTER *a,
         UINT32 pfn_cnt_total = 0u;
         UINT32 pool_bytes_total = 0u;
         UINT64 send_desc_mask = 0ull;
+        UINT64 prereg_mask = 0ull;
 
         while (op_idx < op_count && sub_op_cnt < G7_2D_MAX_BATCH_OPS) {
             if (op_bytes - op_off < sizeof(G7_2D_OP_HDR)) {
@@ -1164,7 +1290,8 @@ static BOOLEAN g7_2d_exec_ops(ADAPTER *a,
                                    g7_2d_slot_matches(&a->accel2d_slots[hslot], &surfs[k], &prep[k]))
                                       ? TRUE
                                       : FALSE;
-                if ((!matches || live_cpu || need_sync_after) &&
+                BOOLEAN prereg_done = ((prereg_mask & bit) != 0ull) ? TRUE : FALSE;
+                if ((!matches || (live_cpu && !prereg_done) || need_sync_after) &&
                     ((send_desc_mask | add_send) & bit) == 0ull) {
                     add_send |= bit;
                     add_desc++;
@@ -1182,6 +1309,20 @@ static BOOLEAN g7_2d_exec_ops(ADAPTER *a,
                                 (UINT64)cand_pfns * 4ull;
 
             if (cand_bytes > G7_2D_DESC_PAGE_BYTES || cand_pool > G7_2D_POOL_BYTES) {
+                /* Two large Aperture surfaces (up to 8193 PFNs each = 65544 B) can
+                 * overflow the 64 KiB desc page when both descriptors are emitted in
+                 * one op. Pre-register src via G7_2D_SYNC_REGISTER and retry once. */
+                if (sub_op_cnt == 0u && cand_pool <= G7_2D_POOL_BYTES &&
+                    cand_bytes > G7_2D_DESC_PAGE_BYTES && src_k >= 0 && src_k != dst_k &&
+                    surfs[src_k].seg == G7_2D_SEG_APERTURE &&
+                    (add_send & (1ull << (UINT32)src_k)) != 0ull &&
+                    (prereg_mask & (1ull << (UINT32)src_k)) == 0ull) {
+                    if (g7_2d_preregister_surf_locked(a, &surfs[src_k], &prep[src_k],
+                                                      surfs[dst_k].surf_id)) {
+                        prereg_mask |= (1ull << (UINT32)src_k);
+                        continue;
+                    }
+                }
                 if (sub_op_cnt == 0u) {
                     all_ok = FALSE;
                 }
@@ -1589,12 +1730,17 @@ static NTSTATUS G7SubmitCommand(IN_CONST_HANDLE ctx, IN_CONST_PDXGKARG_SUBMITCOM
         if (batch->flip) {
             if (a->render3d && batch->src_surf_id != 0u)
                 (void)g7_3d_sync_read(a, batch->src_surf_id, NULL);
-            if (a->accel2d && batch->src_surf_id != 0u)
+            if (a->accel2d && batch->src_surf_id != 0u &&
+                !(batch->flip_segment == 1 &&
+                  (a->accel2d_caps & G7_2D_CAP_ZEROCOPY_SCANOUT) != 0u))
                 (void)g7_2d_sync_read(a, batch->src_surf_id);
             UINT src_base = batch->src_base;
             if (batch->flip_segment == 1) {
-                if ((src_base & 3u) || WIDTH * HEIGHT * 4u > a->bytes ||
-                    src_base > a->bytes - WIDTH * HEIGHT * 4u)
+                UINT cw = WIDTH;
+                UINT frame_bytes = cw * HEIGHT * 4u;
+                if ((src_base & 3u) || !cw || frame_bytes > a->bytes ||
+                    src_base > a->bytes - frame_bytes ||
+                    (src_base / 4u) / cw > 0xFFFFu)
                     return STATUS_INVALID_PARAMETER;
                 a->offset = src_base;
                 if (a->mode && a->regs)

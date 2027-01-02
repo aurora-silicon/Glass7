@@ -6447,11 +6447,11 @@ umd_accel2d_try_draw(G7_DEVICE *dev, const G7_VLAYOUT *vl,
         return FALSE;
     if (prim_count == 0u || prim_count > 256u)
         return FALSE;
-    if (!dev->rt0 || dev->rt0_sub != 0u || !dev->rt0->has_km_alloc ||
+    if (!dev->rt0 || dev->rt0_sub >= dev->rt0->surf_count || !dev->rt0->has_km_alloc ||
         dev->rt0->is_cubemap || dev->rt0->is_volume ||
         !umd_is_color32_format(dev->rt0->format))
         return FALSE;
-    G7_SUBRES *rt_sub = &dev->rt0->subs[0];
+    G7_SUBRES *rt_sub = &dev->rt0->subs[dev->rt0_sub];
     if (!rt_sub->has_km_alloc || rt_sub->app_locked)
         return FALSE;
 

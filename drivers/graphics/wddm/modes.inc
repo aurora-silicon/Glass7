@@ -66,45 +66,76 @@ static void g7_add_mode(ADAPTER *a, UINT w, UINT h, UINT min_primaries) {
     a->mode_count++;
 }
 
-static void g7_mode_totals(UINT w, UINT h, UINT *out_tw, UINT *out_th,
+static BOOLEAN g7_hz_valid(const ADAPTER *a, UINT hz) {
+    if (hz == 60u)
+        return TRUE;
+    return (a && a->max_hz > 60u && hz == a->max_hz) ? TRUE : FALSE;
+}
+
+static UINT g7_signal_hz(const D3DKMDT_VIDEO_SIGNAL_INFO *sig, UINT fallback_hz) {
+    if (!sig)
+        return fallback_hz;
+    UINT num = sig->VSyncFreq.Numerator;
+    UINT den = sig->VSyncFreq.Denominator;
+    if (num == 0u || den == 0u ||
+        num == D3DKMDT_FREQUENCY_NOTSPECIFIED ||
+        den == D3DKMDT_FREQUENCY_NOTSPECIFIED)
+        return fallback_hz;
+    UINT64 hz = ((UINT64)num + (UINT64)(den / 2u)) / (UINT64)den;
+    return (hz > 0xFFFFFFFFull) ? 0u : (UINT)hz;
+}
+
+static void g7_mode_totals(UINT w, UINT h, UINT hz, UINT *out_tw, UINT *out_th,
                            UINT *out_rate, D3DKMDT_VIDEO_SIGNAL_STANDARD *out_std) {
-    if (w == 800u && h == 600u) {
+    if (hz < 60u || hz > 240u)
+        hz = 60u;
+    if (w == 800u && h == 600u && hz == 60u) {
         *out_tw = 1056u;
         *out_th = 628u;
         *out_rate = 40000000u;
         *out_std = D3DKMDT_VSS_VESA_DMT;
         return;
     }
-    /* CVT reduced-blanking virtual timing (160 px H-blank, 33 lines V-blank @ 60 Hz). */
+    /* CVT reduced-blanking virtual timing (160 px H-blank, 33 lines V-blank @ hz). */
     UINT tw = w + 160u;
     UINT th = h + 33u;
     *out_tw = tw;
     *out_th = th;
-    *out_rate = tw * th * 60u;
+    *out_rate = tw * th * hz;
     *out_std = D3DKMDT_VSS_OTHER;
 }
 
-static void g7_timing(D3DKMDT_VIDEO_SIGNAL_INFO *signal, UINT w, UINT h) {
+static void g7_timing(D3DKMDT_VIDEO_SIGNAL_INFO *signal, UINT w, UINT h, UINT hz) {
+    if (hz < 60u || hz > 240u)
+        hz = 60u;
     UINT tw = 0u, th = 0u, rate = 0u;
     D3DKMDT_VIDEO_SIGNAL_STANDARD std = D3DKMDT_VSS_OTHER;
-    g7_mode_totals(w, h, &tw, &th, &rate, &std);
+    g7_mode_totals(w, h, hz, &tw, &th, &rate, &std);
     signal->VideoStandard = std;
     signal->TotalSize = (D3DKMDT_2DREGION){tw, th};
     signal->ActiveSize = (D3DKMDT_2DREGION){w, h};
-    signal->VSyncFreq = (D3DDDI_RATIONAL){rate, tw * th};
-    signal->HSyncFreq = (D3DDDI_RATIONAL){rate, tw};
+    if (std == D3DKMDT_VSS_VESA_DMT) {
+        signal->VSyncFreq = (D3DDDI_RATIONAL){rate, tw * th};
+        signal->HSyncFreq = (D3DDDI_RATIONAL){rate, tw};
+    } else {
+        signal->VSyncFreq = (D3DDDI_RATIONAL){hz, 1u};
+        signal->HSyncFreq = (D3DDDI_RATIONAL){th * hz, 1u};
+    }
     signal->PixelRate = rate;
     signal->ScanLineOrdering = D3DDDI_VSSLO_PROGRESSIVE;
 }
 
-static void g7_set_active_mode(ADAPTER *a, UINT w, UINT h) {
+static void g7_set_active_mode(ADAPTER *a, UINT w, UINT h, UINT hz) {
+    if (!g7_hz_valid(a, hz))
+        hz = a->max_hz ? a->max_hz : 60u;
     UINT tw = 0u, th = 0u, rate = 0u;
     D3DKMDT_VIDEO_SIGNAL_STANDARD std = D3DKMDT_VSS_OTHER;
-    g7_mode_totals(w, h, &tw, &th, &rate, &std);
+    g7_mode_totals(w, h, hz, &tw, &th, &rate, &std);
     a->cur_w = w;
     a->cur_h = h;
     a->cur_total_w = tw;
     a->cur_total_h = th;
+    a->cur_hz = hz;
     g_g7_active_w = w;
     g_g7_active_h = h;
     g_g7_active_total_h = th;
@@ -117,7 +148,9 @@ static void g7_init_modes(ADAPTER *a) {
         { 1280u,  720u },
         { 1280u,  800u },
         { 1280u, 1024u },
+        { 1728u, 1117u },
         { 1920u, 1080u },
+        { 3456u, 2234u },
     };
 
     a->mode_count = 0u;
@@ -146,17 +179,51 @@ static void g7_init_modes(ADAPTER *a) {
     UINT pref_h = G7_DEFAULT_H;
 #ifdef G7_PANEL
     UINT pref_primaries = panel_primaries;
+    UINT hi_w = 0u;
+    UINT hi_h = 0u;
+    BOOLEAN native_hi_ok = FALSE;
+    if (a->bytes >= (96u << 20)) {
+        /* Generalize 2x Retina panel upgrade across Apple Silicon Macs:
+         * 16" MBP (1728x1117 -> 3456x2234), 14" MBP (1512x982 -> 3024x1964),
+         * 15" MBA (1440x932 -> 2880x1864), 13" MBA (1280x832 -> 2560x1664). */
+        if (a->irq && live_valid && live_is_panel && live_w <= 2048u && live_h <= 1152u &&
+            g7_mode_valid(a, live_w * 2u, live_h * 2u, std_primaries)) {
+            hi_w = live_w * 2u;
+            hi_h = live_h * 2u;
+            native_hi_ok = TRUE;
+        } else if (g7_mode_valid(a, 3456u, 2234u, std_primaries)) {
+            hi_w = 3456u;
+            hi_h = 2234u;
+            native_hi_ok = TRUE;
+        }
+    }
+    if (native_hi_ok) {
+        pref_w = hi_w;
+        pref_h = hi_h;
+        pref_primaries = std_primaries;
+    }
 #else
     UINT pref_primaries = std_primaries;
 #endif
     /* On Glass7 hardware, adopt a genuine non-BIOS live panel resolution
-     * (e.g. 1280x832, 1440x932, 1512x982, 1728x1117, 2240x1260), while skipping
-     * generic BIOS modes (640x480 / 800x600 / 1024x768) in both G7_PANEL and
-     * non-G7_PANEL builds so QEMU & Aurora Metal CSM stay on 800x600 default. */
+     * (e.g. 1280x832, 1440x932, 1512x982, 1728x1117, 2240x1260, 3456x2234),
+     * while skipping generic BIOS modes (640x480 / 800x600 / 1024x768) in both
+     * G7_PANEL and non-G7_PANEL builds so QEMU & Aurora Metal CSM stay on
+     * 800x600 default. Under G7_PANEL with >= 96 MiB BAR0, upgrade a live 2x
+     * HiDPI boot mode to its 1:1 native panel resolution while keeping the 2x
+     * logical mode immediately available in the mode list. */
     if (a->irq && live_valid && live_is_panel) {
+#ifdef G7_PANEL
+        if (!(native_hi_ok && hi_w == live_w * 2u && hi_h == live_h * 2u)) {
+            pref_w = live_w;
+            pref_h = live_h;
+            pref_primaries = panel_primaries;
+        }
+#else
         pref_w = live_w;
         pref_h = live_h;
         pref_primaries = panel_primaries;
+#endif
     }
 
     if (!g7_mode_valid(a, pref_w, pref_h, pref_primaries)) {
@@ -170,6 +237,10 @@ static void g7_init_modes(ADAPTER *a) {
     if (live_valid)
         g7_add_mode(a, live_w, live_h, live_is_panel ? panel_primaries : std_primaries);
 #ifdef G7_PANEL
+    if (native_hi_ok)
+        g7_add_mode(a, hi_w, hi_h, std_primaries);
+    if (g7_mode_valid(a, 3456u, 2234u, std_primaries))
+        g7_add_mode(a, 3456u, 2234u, std_primaries);
     g7_add_mode(a, 1728u, 1117u, panel_primaries);
 #endif
     for (UINT i = 0u; i < RTL_NUMBER_OF(std_modes); ++i)
@@ -177,7 +248,7 @@ static void g7_init_modes(ADAPTER *a) {
 
     a->pref_w = a->mode_count ? a->modes[0].w : 800u;
     a->pref_h = a->mode_count ? a->modes[0].h : 600u;
-    g7_set_active_mode(a, a->pref_w, a->pref_h);
+    g7_set_active_mode(a, a->pref_w, a->pref_h, a->max_hz ? a->max_hz : 60u);
 }
 
 static NTSTATUS G7QueryVidPnHWCapability(IN_CONST_HANDLE a,
@@ -254,7 +325,8 @@ static NTSTATUS G7IsSupportedVidPn(IN_CONST_HANDLE device, INOUT_PDXGKARG_ISSUPP
             if (NT_SUCCESS(tmi->pfnAcquirePinnedModeInfo(tset, &tm)) && tm) {
                 tw = tm->VideoSignalInfo.ActiveSize.cx;
                 th = tm->VideoSignalInfo.ActiveSize.cy;
-                BOOLEAN ok = (g7_find_mode(a, tw, th) >= 0) ? TRUE : FALSE;
+                UINT thz = g7_signal_hz(&tm->VideoSignalInfo, a->max_hz ? a->max_hz : 60u);
+                BOOLEAN ok = (g7_find_mode(a, tw, th) >= 0 && g7_hz_valid(a, thz)) ? TRUE : FALSE;
                 has_tgt = TRUE;
                 tmi->pfnReleaseModeInfo(tset, tm);
                 if (!ok) {
@@ -277,23 +349,32 @@ static NTSTATUS G7RecommendMonitorModes(IN_CONST_HANDLE ctx,
     ADAPTER *a = ctx;
     const DXGK_MONITORSOURCEMODESET_INTERFACE *i = q->pMonitorSourceModeSetInterface;
     D3DKMDT_HMONITORSOURCEMODESET set = q->hMonitorSourceModeSet;
+    UINT rates[2];
+    UINT rate_cnt = 0u;
+    UINT max_hz = a->max_hz ? a->max_hz : 60u;
+    rates[rate_cnt++] = max_hz;
+    if (max_hz > 60u)
+        rates[rate_cnt++] = 60u;
     trace("Monitor", q->VideoPresentTargetId);
     for (UINT idx = 0u; idx < a->mode_count; ++idx) {
-        D3DKMDT_MONITOR_SOURCE_MODE *m;
-        NTSTATUS s = i->pfnCreateNewModeInfo(set, &m);
-        if (!NT_SUCCESS(s))
-            return s;
-        g7_timing(&m->VideoSignalInfo, a->modes[idx].w, a->modes[idx].h);
-        m->ColorBasis = D3DKMDT_CB_SRGB;
-        m->ColorCoeffDynamicRanges = (D3DKMDT_COLOR_COEFF_DYNAMIC_RANGES){8, 8, 8, 0};
-        m->Origin = D3DKMDT_MCO_DRIVER;
-        m->Preference = (idx == 0u) ? D3DKMDT_MP_PREFERRED : D3DKMDT_MP_NOTPREFERRED;
-        s = i->pfnAddMode(set, m);
-        if (!NT_SUCCESS(s)) {
-            i->pfnReleaseModeInfo(set, m);
-            if (s != STATUS_GRAPHICS_MODE_ALREADY_IN_MODESET) {
-                trace("MonitorMode", s);
+        for (UINT r = 0u; r < rate_cnt; ++r) {
+            D3DKMDT_MONITOR_SOURCE_MODE *m;
+            NTSTATUS s = i->pfnCreateNewModeInfo(set, &m);
+            if (!NT_SUCCESS(s))
                 return s;
+            g7_timing(&m->VideoSignalInfo, a->modes[idx].w, a->modes[idx].h, rates[r]);
+            m->ColorBasis = D3DKMDT_CB_SRGB;
+            m->ColorCoeffDynamicRanges = (D3DKMDT_COLOR_COEFF_DYNAMIC_RANGES){8, 8, 8, 0};
+            m->Origin = D3DKMDT_MCO_DRIVER;
+            m->Preference =
+                (idx == 0u && r == 0u) ? D3DKMDT_MP_PREFERRED : D3DKMDT_MP_NOTPREFERRED;
+            s = i->pfnAddMode(set, m);
+            if (!NT_SUCCESS(s)) {
+                i->pfnReleaseModeInfo(set, m);
+                if (s != STATUS_GRAPHICS_MODE_ALREADY_IN_MODESET) {
+                    trace("MonitorMode", s);
+                    return s;
+                }
             }
         }
     }
@@ -397,6 +478,13 @@ static NTSTATUS target_modes(const ADAPTER *a, const DXGK_VIDPN_INTERFACE *v, D3
         }
     }
 
+    UINT rates[2];
+    UINT rate_cnt = 0u;
+    UINT max_hz = a->max_hz ? a->max_hz : 60u;
+    rates[rate_cnt++] = max_hz;
+    if (max_hz > 60u)
+        rates[rate_cnt++] = 60u;
+
     s = v->pfnCreateNewTargetModeSet(pn, 0, &set, &i);
     if (!NT_SUCCESS(s))
         return s;
@@ -405,19 +493,24 @@ static NTSTATUS target_modes(const ADAPTER *a, const DXGK_VIDPN_INTERFACE *v, D3
         UINT h = a->modes[idx].h;
         if (has_source_pin && (w != pin_w || h != pin_h))
             continue;
-        D3DKMDT_VIDPN_TARGET_MODE *m;
-        s = i->pfnCreateNewModeInfo(set, &m);
+        for (UINT r = 0u; r < rate_cnt; ++r) {
+            D3DKMDT_VIDPN_TARGET_MODE *m;
+            s = i->pfnCreateNewModeInfo(set, &m);
+            if (!NT_SUCCESS(s))
+                break;
+            g7_timing(&m->VideoSignalInfo, w, h, rates[r]);
+            m->Preference = ((has_source_pin || idx == 0u) && r == 0u) ? D3DKMDT_MP_PREFERRED
+                                                                       : D3DKMDT_MP_NOTPREFERRED;
+            s = i->pfnAddMode(set, m);
+            if (!NT_SUCCESS(s)) {
+                i->pfnReleaseModeInfo(set, m);
+                if (s != STATUS_GRAPHICS_MODE_ALREADY_IN_MODESET)
+                    break;
+                s = STATUS_SUCCESS;
+            }
+        }
         if (!NT_SUCCESS(s))
             break;
-        g7_timing(&m->VideoSignalInfo, w, h);
-        m->Preference = (idx == 0u) ? D3DKMDT_MP_PREFERRED : D3DKMDT_MP_NOTPREFERRED;
-        s = i->pfnAddMode(set, m);
-        if (!NT_SUCCESS(s)) {
-            i->pfnReleaseModeInfo(set, m);
-            if (s != STATUS_GRAPHICS_MODE_ALREADY_IN_MODESET)
-                break;
-            s = STATUS_SUCCESS;
-        }
     }
     if (NT_SUCCESS(s))
         s = v->pfnAssignTargetModeSet(pn, 0, set);
@@ -534,7 +627,7 @@ G7RecommendFunctionalVidPn(IN_CONST_HANDLE ctx,
     s = ti->pfnCreateNewModeInfo(tset, &tm);
     if (NT_SUCCESS(s)) {
         D3DKMDT_VIDEO_PRESENT_TARGET_MODE_ID tid = tm->Id;
-        g7_timing(&tm->VideoSignalInfo, pw, ph);
+        g7_timing(&tm->VideoSignalInfo, pw, ph, a->max_hz ? a->max_hz : 60u);
         tm->Preference = D3DKMDT_MP_PREFERRED;
         s = ti->pfnAddMode(tset, tm);
         if (!NT_SUCCESS(s))
@@ -758,6 +851,7 @@ static NTSTATUS G7CommitVidPn(IN_CONST_HANDLE ctx, IN_CONST_PDXGKARG_COMMITVIDPN
     const D3DKMDT_VIDPN_SOURCE_MODE *pinned = NULL;
     D3DKMDT_HVIDPN pn = q->hFunctionalVidPn;
     UINT commit_w = 0u, commit_h = 0u;
+    UINT commit_hz = a->max_hz ? a->max_hz : 60u;
     NTSTATUS s = a->k.DxgkCbQueryVidPnInterface(pn, DXGK_VIDPN_INTERFACE_VERSION_V1, &v);
     if (!NT_SUCCESS(s))
         return s;
@@ -782,9 +876,33 @@ static NTSTATUS G7CommitVidPn(IN_CONST_HANDLE ctx, IN_CONST_PDXGKARG_COMMITVIDPN
     trace("CommitPinned", s);
     if (!NT_SUCCESS(s))
         return s;
+    if (pinned) {
+        const DXGK_VIDPNTARGETMODESET_INTERFACE *tmi;
+        D3DKMDT_HVIDPNTARGETMODESET tset;
+        if (NT_SUCCESS(v->pfnAcquireTargetModeSet(pn, 0, &tset, &tmi))) {
+            const D3DKMDT_VIDPN_TARGET_MODE *tm = NULL;
+            if (NT_SUCCESS(tmi->pfnAcquirePinnedModeInfo(tset, &tm)) && tm) {
+                UINT tw = tm->VideoSignalInfo.ActiveSize.cx;
+                UINT th = tm->VideoSignalInfo.ActiveSize.cy;
+                UINT thz = g7_signal_hz(&tm->VideoSignalInfo, commit_hz);
+                if (tw != commit_w || th != commit_h || !g7_hz_valid(a, thz))
+                    s = STATUS_INVALID_PARAMETER;
+                else
+                    commit_hz = thz;
+                tmi->pfnReleaseModeInfo(tset, tm);
+            }
+            v->pfnReleaseTargetModeSet(pn, tset);
+        }
+        if (!NT_SUCCESS(s))
+            return s;
+    }
     a->mode = pinned != NULL && !q->Flags.PathPoweredOff;
     if (a->mode) {
-        g7_set_active_mode(a, commit_w, commit_h);
+        g7_set_active_mode(a, commit_w, commit_h, commit_hz);
+        if (a->irq && a->max_hz > 60u) {
+            WRITE_REGISTER_ULONG(
+                (volatile ULONG *)((PUCHAR)a->regs + G7_WDDM_REG_REFRESH_HZ), commit_hz);
+        }
         if ((UINT64)a->offset + (UINT64)commit_w * (UINT64)commit_h * 4ull > (UINT64)a->bytes)
             a->offset = 0u;
         dispi(a, 4, 0);
@@ -809,15 +927,18 @@ static NTSTATUS G7SetVidPnSourceAddress(IN_CONST_HANDLE ctx,
 #ifdef G7_LAB_TRIANGLE
     /* FlipOnVSyncMmIo=1 allows dxgkrnl to invoke SetVidPnSourceAddress at DIRQL,
      * where acquiring accel2d_lock/render3d_lock inside sync_read() would deadlock.
-     * Segment 1 primaries flush via SYNC_AFTER (or zero-copy scanout), and
-     * Segment 2 flips flush at DISPATCH_LEVEL in G7SubmitCommand. */
+     * Segment 1 primaries flush via SYNC_AFTER (or zero-copy scanout without
+     * redundant SYNC_TO_CPU readback), and Segment 2 flips flush at DISPATCH_LEVEL
+     * before g7_scanout_aperture() copies from guest CPU RAM. */
     if (KeGetCurrentIrql() <= DISPATCH_LEVEL) {
         const UINT32 *hdr_p = (const UINT32 *)q->hAllocation;
         /* G7_ALLOC starts with 32-byte SURFACE followed by magic + surf_id. */
         if (hdr_p[8] == 0x41323747u) {
             if (a->render3d)
                 (void)g7_3d_sync_read(a, hdr_p[9], NULL);
-            if (a->accel2d)
+            if (a->accel2d &&
+                !(q->PrimarySegment == 1 &&
+                  (a->accel2d_caps & G7_2D_CAP_ZEROCOPY_SCANOUT) != 0u))
                 (void)g7_2d_sync_read(a, hdr_p[9]);
         }
     }
@@ -836,7 +957,8 @@ static NTSTATUS G7SetVidPnSourceAddress(IN_CONST_HANDLE ctx,
     UINT frame_bytes = cw * ch * 4u;
     if (q->PrimarySegment != 1 || q->PrimaryAddress.HighPart ||
         (q->PrimaryAddress.LowPart & 3u) || frame_bytes > a->bytes ||
-        q->PrimaryAddress.LowPart > a->bytes - frame_bytes)
+        q->PrimaryAddress.LowPart > a->bytes - frame_bytes ||
+        (q->PrimaryAddress.LowPart / 4u) / cw > 0xFFFFu)
         return STATUS_INVALID_PARAMETER;
     a->offset = q->PrimaryAddress.LowPart;
     if (a->mode && a->regs)

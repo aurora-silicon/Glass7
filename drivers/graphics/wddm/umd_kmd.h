@@ -26,8 +26,8 @@
 #define G7_KMD_STDALLOC_GDI           4u
 
 #define G7_KMD_MAX_DIM                4096u
-#define G7_KMD_MAX_TEX_DIM            2048u
-#define G7_KMD_MAX_SURFACE_BYTES      (16u * 1024u * 1024u)
+#define G7_KMD_MAX_TEX_DIM            4096u
+#define G7_KMD_MAX_SURFACE_BYTES      (64u * 1024u * 1024u)
 
 typedef struct {
     UINT            type;
@@ -87,8 +87,8 @@ _Static_assert(sizeof(FORMATOP) == 20u, "Win7 x64 FORMATOP size");
 
 /* Limits for bounded UMD objects. */
 #ifdef G7_LAB_PS20
-/* 6 cubemap faces x up to 12 mip levels (2048x2048 down to 1x1) = 72 subresources. */
-#define G7_MAX_SUBRESOURCES   72u
+/* 6 cubemap faces x up to 13 mip levels (4096x4096 down to 1x1) = 78 subresources. */
+#define G7_MAX_SUBRESOURCES   78u
 #define G7_MAX_VOLUME_EXTENT  256u
 #define G7_MAX_VOLUME_BYTES   (96u * 1024u * 1024u)
 /* Win7 validates at least eight vertex streams for vs_2_0. Size all

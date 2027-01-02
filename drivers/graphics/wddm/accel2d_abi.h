@@ -128,8 +128,8 @@ G7_2D_STATIC_ASSERT(G7_2D_REG_END < 0x640u, "accel2d must not overlap Triangle V
 #define G7_2D_SCRATCH_BYTES    (16u * 1024u * 1024u)
 #define G7_2D_MAX_DIM          4096u
 #define G7_2D_MAX_PITCH        16384u            /* bytes (4096 pixels * 4 B) */
-#define G7_2D_MAX_SURF_BYTES   (16u * 1024u * 1024u)
-#define G7_2D_MAX_SURF_PFNS    4097u             /* 16 MiB + 1 page for unaligned start */
+#define G7_2D_MAX_SURF_BYTES   (32u * 1024u * 1024u)
+#define G7_2D_MAX_SURF_PFNS    8193u             /* 32 MiB + 1 page for unaligned start */
 #define G7_2D_MAX_SURFACES     64u
 #define G7_2D_MAX_BATCH_OPS    256u
 #define G7_2D_MAX_DISPATCHES   512u              /* 256 ops * 2 (with src==dst staging) */

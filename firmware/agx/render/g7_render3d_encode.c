@@ -39,6 +39,18 @@ _Static_assert(G7_3D_DATA_DRAWS_BASE_OFF +
 _Static_assert(G7_3D_DRAW_PS_CONST_OFF + (uint64_t)G7_3D_MAX_CONST_VEC4 * 16u <=
                G7_3D_DRAW_DATA_STRIDE, "VS/PS constants fit per-draw slot");
 _Static_assert((G7_3D_DATA_PBE_OFF & 31u) == 0u &&
+               (G7_3D_DATA_RT_TEX_OFF & 31u) == 0u &&
+               G7_3D_DATA_RT_TEX_OFF == 0x00080u &&
+               G7_3D_DATA_RT_SMP_OFF == 0x000A0u &&
+               (G7_3D_DATA_RT_SMP_OFF & 7u) == 0u &&
+               G7_3D_DATA_BG_LOAD_PTRS_OFF == 0x000B0u &&
+               (G7_3D_DATA_BG_LOAD_PTRS_OFF & 7u) == 0u &&
+               G7_3D_DATA_PASS_UNIF_OFF == 0x000C0u &&
+               G7_3D_DATA_PBE_OFF + 32u <= G7_3D_DATA_RT_TEX_OFF &&
+               G7_3D_DATA_RT_TEX_OFF + 32u <= G7_3D_DATA_RT_SMP_OFF &&
+               G7_3D_DATA_RT_SMP_OFF + 8u <= G7_3D_DATA_BG_LOAD_PTRS_OFF &&
+               G7_3D_DATA_BG_LOAD_PTRS_OFF + 16u <= G7_3D_DATA_PASS_UNIF_OFF &&
+               G7_3D_DATA_PASS_UNIF_OFF + 64u <= G7_3D_DATA_VIT_OFF &&
                (G7_3D_DATA_VIT_OFF & 63u) == 0u &&
                (G7_3D_DRAW_TEX_TABLE_OFF & 63u) == 0u &&
                (G7_3D_DRAW_SMP_TABLE_OFF & 63u) == 0u &&
@@ -47,6 +59,18 @@ _Static_assert((G7_3D_DATA_PBE_OFF & 31u) == 0u &&
                "all descriptor/VIT/IOTO offsets must satisfy hardware alignment");
 _Static_assert((G7_3D_ZLS_ALLOWED_MASK & UINT64_C(1)) == 0u,
                "ZLS_CONTROL bit 0 is forbidden on G15C");
+
+static const g7_agx_render3d_hal_t g7_default_g15c_hal = {
+    .chip_id              = UINT32_C(0x6031),
+    .desc_gen             = 9u,
+    .isa_rev              = G7_AGX_ISA_AGX3B,
+    .zls_pixel_bits       = 15u,
+    .tex_tiled_layout_val = 2u,
+    .container_lead_size  = G7_3D_AGX3_CONTAINER_LEAD_SIZE,
+    .vdm_barrier_word     = G7_3D_VDM_BARRIER_G15C,
+    .needs_uat_clean      = 1u,
+    .pad                  = {0u, 0u, 0u},
+};
 
 /* ---- Little-endian serialization helpers -------------------------------- */
 
@@ -632,6 +656,7 @@ int g7_render3d_pack_texture_gen9(const struct g7_render3d_tex_desc_params *p,
     uint32_t dim, layout, channels;
     uint32_t swz_r, swz_g, swz_b, swz_a;
     uint32_t bpp = 4u;
+    uint32_t has_levels, extended = 0u;
     uint64_t w0 = 0u, w1 = 0u, w2 = 0u, w3 = 0u;
 
     if (p == NULL || out == NULL)
@@ -650,9 +675,11 @@ int g7_render3d_pack_texture_gen9(const struct g7_render3d_tex_desc_params *p,
 
     switch (p->kind) {
     case G7_3D_TEX_KIND_2D:
-        if (p->depth_or_faces != 1u)
+        if (p->depth_or_faces == 0u ||
+            (!p->linear && p->depth_or_faces != 1u) ||
+            (p->linear && p->depth_or_faces > 0x800u))
             return 0;
-        dim = 2u; /* Texture dimension: 2D */
+        dim = (p->depth_or_faces > 1u) ? 3u : 2u; /* 2D Array or 2D */
         break;
     case G7_3D_TEX_KIND_CUBE:
         if (p->depth_or_faces != 6u || p->width != p->height)
@@ -671,7 +698,11 @@ int g7_render3d_pack_texture_gen9(const struct g7_render3d_tex_desc_params *p,
     switch (p->fmt) {
     case G7_3D_TEX_FMT_BGRA8:
         channels = 0x28u; /* R8G8B8A8 */
-        swz_r = 2u; swz_g = 1u; swz_b = 0u; swz_a = 3u;
+        if (p->is_rgba_order) {
+            swz_r = 0u; swz_g = 1u; swz_b = 2u; swz_a = 3u;
+        } else {
+            swz_r = 2u; swz_g = 1u; swz_b = 0u; swz_a = 3u;
+        }
         bpp = 4u;
         break;
     case G7_3D_TEX_FMT_XRGB8:
@@ -708,7 +739,9 @@ int g7_render3d_pack_texture_gen9(const struct g7_render3d_tex_desc_params *p,
         return 0;
     }
 
-    /* BC1-3, multi-mip, Cube, and 3D Volume textures use Twiddled layout (1). */
+    /* Single-mip uncompressed 2D textures may use Layout = 0 (AGX_LAYOUT_LINEAR).
+     * All BC1-3, multi-mip, Cube, 3D Volume, and tiled 2D textures use
+     * Layout = 2 (AGX_LAYOUT_GPU) on Gen9+ (M3-M6) or Layout = 1 on M1/M2 via HAL. */
     if (p->linear) {
         if (bpp == 0u || p->kind != G7_3D_TEX_KIND_2D || p->mip_levels != 1u)
             return 0;
@@ -717,12 +750,22 @@ int g7_render3d_pack_texture_gen9(const struct g7_render3d_tex_desc_params *p,
             return 0;
         if (((p->linear_stride_B - 16u) >> 4) > 0xffffu)
             return 0;
-        layout = 0u; /* Linear */
+        if (p->depth_or_faces > 1u) {
+            if (p->linear_layer_stride_B < 128u ||
+                (p->linear_layer_stride_B & 127u) != 0u ||
+                ((p->linear_layer_stride_B - 128u) >> 7) > UINT64_C(0x7ffffff))
+                return 0;
+        }
+        layout = 0u; /* AGX_LAYOUT_LINEAR */
     } else {
-        layout = 1u; /* Twiddled */
+        layout = (p->tiled_layout_val != 0u) ? (uint32_t)p->tiled_layout_val : 2u;
+        if (layout != 1u && layout != 2u)
+            return 0;
     }
 
-    /* Word 0 (bits 0..63) per cmdbuf.xml Texture Gen9 */
+    has_levels = (p->mip_levels > 1u) ? 1u : 0u;
+
+    /* Word 0 (bits 0..63) per Mesa cmdbuf.xml Texture Gen9 */
     w0 |= (uint64_t)dim;
     w0 |= (uint64_t)layout << 4;
     w0 |= (uint64_t)channels << 6;
@@ -734,7 +777,7 @@ int g7_render3d_pack_texture_gen9(const struct g7_render3d_tex_desc_params *p,
     w0 |= (uint64_t)(p->width - 1u) << 28;
     w0 |= (uint64_t)(p->height - 1u) << 42;
     /* Samples [57:56] = 0 (1x) */
-    if (p->mip_levels > 1u)
+    if (has_levels)
         w0 |= UINT64_C(1) << 58; /* Has levels */
     /* Compressed [59] = 0 (no lossless accel buffer; BCn uses Channels 0x74..0x76) */
 
@@ -745,20 +788,42 @@ int g7_render3d_pack_texture_gen9(const struct g7_render3d_tex_desc_params *p,
     if (layout == 0u) {
         uint64_t stride_field = (uint64_t)((p->linear_stride_B - 16u) >> 4);
         w1 |= (stride_field & 0xffffu) << 46; /* bits 110..125 */
+        if (p->depth_or_faces > 1u && p->linear_layer_stride_B >= 128u) {
+            extended = 1u;
+            w1 |= UINT64_C(1) << 63; /* bit 127: Extended */
+        }
     } else {
-        uint64_t depth_minus_1 = (uint64_t)(p->depth_or_faces - 1u);
-        w1 |= (depth_minus_1 & 0xffffu) << 46; /* bits 110..125 */
-        if (p->kind == G7_3D_TEX_KIND_CUBE)
+        /* Per Mesa hk_image_view.c & test-hk-native-descriptor.c:
+         * Cube Depth counts cubes (faces / 6 = 1 -> encoded 0);
+         * 2D/3D Depth counts slices (depth_or_faces - 1). */
+        uint32_t depth_val = (p->kind == G7_3D_TEX_KIND_CUBE)
+                                 ? (p->depth_or_faces / 6u)
+                                 : p->depth_or_faces;
+        uint32_t plain_2d;
+        uint32_t pal;
+
+        w1 |= ((uint64_t)(depth_val - 1u) & 0xffffu) << 46; /* bits 110..125 */
+        extended = has_levels;
+        /* Per Mesa agx_native_descriptor.c: word1[62] MUST be clear for plain
+         * single-layer, single-level 2D AGX_LAYOUT_GPU textures. */
+        plain_2d = (p->kind == G7_3D_TEX_KIND_2D && layout == 2u &&
+                    depth_val == 1u && !extended) ? 1u : 0u;
+        pal = plain_2d ? 0u : (p->page_aligned_layers ? 1u : 0u);
+        if (pal)
             w1 |= UINT64_C(1) << 62; /* bit 126: Page-aligned layers */
-        if (p->mip_levels > 1u || p->kind != G7_3D_TEX_KIND_2D)
+        if (extended)
             w1 |= UINT64_C(1) << 63; /* bit 127: Extended */
     }
 
-    /* Word 2 (bits 128..191): First level [47:44]=0, Last level [51:48]=mips-1 */
-    w2 |= (uint64_t)((p->mip_levels - 1u) & 0xfu) << 48; /* bit 176..179 */
+    /* Word 2 (bits 128..191): linear array stride (if linear+extended) + First/Last level */
+    if (layout == 0u && extended) {
+        w2 |= (uint64_t)(p->depth_or_faces - 1u) & UINT64_C(0x7ff); /* bits 128..138 */
+        w2 |= (((p->linear_layer_stride_B - 128u) >> 7) & UINT64_C(0x7ffffff)) << 11; /* bits 139..165 */
+    }
+    w2 |= (uint64_t)((p->mip_levels - 1u) & 0xfu) << 48; /* bits 176..179: Last level */
 
-    /* Word 3 (bits 192..255): software word [63:32] holds level-0 extent */
-    w3 |= ((uint64_t)(p->width & 0xffffu) | ((uint64_t)(p->height & 0xffffu) << 16)) << 32;
+    /* Word 3 (bits 192..255): hardware-reserved / zero per Mesa AGX_TEXTURE_GEN9_pack. */
+    w3 = 0u;
 
     st_le64(out + 0u,  w0);
     st_le64(out + 8u,  w1);
@@ -781,7 +846,7 @@ int g7_render3d_pack_sampler_hal200(const G7_3D_SAMPLER_STATE *s,
                                     uint32_t mip_levels,
                                     uint8_t out[8])
 {
-    uint32_t aniso_log2, max_lod, border;
+    uint32_t aniso_log2, max_lod, mip_filter, border;
     uint64_t w = 0u;
 
     if (s == NULL || out == NULL)
@@ -796,25 +861,38 @@ int g7_render3d_pack_sampler_hal200(const G7_3D_SAMPLER_STATE *s,
     if (aniso_log2 == 0xffu)
         return 0;
 
-    if (mip_levels <= 1u || s->mip_filter == G7_3D_MIP_NONE) {
+    /* Per Mesa hk_sampler.c + agx_native_descriptor.c (AGX_CHIP_G15C = GEN4):
+     * - For single-level textures (mip_levels <= 1), hardware clamps to level 0
+     *   via the texture descriptor (has_levels=0, last_level=0). Packing
+     *   max_lod=0 + AGX_MIP_FILTER_NONE suppresses minification & anisotropic
+     *   footprint taps on G15C; keep max_lod=14.0 (0x380) and promote MIP_NONE
+     *   to MIP_POINT so linear and anisotropic sampling execute authentically.
+     * - For multi-level textures (mip_levels > 1): D3DTEXF_NONE clamps to mip 0
+     *   (max_lod=0, MIP_NONE); POINT/LINEAR clamp max_lod to (mip_levels - 1). */
+    if (mip_levels <= 1u) {
+        max_lod = 0x380u; /* 14.0 in 4.6 fixed-point (VK_LOD_CLAMP_NONE) */
+        mip_filter = (s->mip_filter == G7_3D_MIP_NONE) ? G7_3D_MIP_POINT : (uint32_t)s->mip_filter;
+    } else if (s->mip_filter == G7_3D_MIP_NONE) {
         max_lod = 0u;
+        mip_filter = G7_3D_MIP_NONE;
     } else {
         uint32_t ml = (mip_levels - 1u) << 6; /* 4.6 fixed-point LOD */
-        max_lod = ml > 0x3ffu ? 0x3ffu : ml;
+        max_lod = ml > 0x380u ? 0x380u : ml;
+        mip_filter = (uint32_t)s->mip_filter;
     }
     border = (s->border_argb != 0u) ? 3u : 0u; /* 3=Custom, 0=Transparent black */
 
-    /* Exact cmdbuf.xml Sampler HAL200 bit layout */
+    /* Exact cmdbuf.xml Sampler (G15C AGX_SAMPLER_GENERATION_GEN4) bit layout */
     w |= (uint64_t)0u;                            /* [9:0]   Minimum LOD = 0.0 */
     w |= (uint64_t)(max_lod & 0x3ffu) << 10;      /* [19:10] Maximum LOD */
     w |= (uint64_t)(aniso_log2 & 7u) << 20;       /* [22:20] Maximum anisotropy */
     w |= (uint64_t)(s->mag_filter & 3u) << 23;    /* [24:23] Magnify */
     w |= (uint64_t)(s->min_filter & 3u) << 25;    /* [26:25] Minify */
-    w |= (uint64_t)(s->mip_filter & 3u) << 27;    /* [28:27] Mip filter */
+    w |= (uint64_t)(mip_filter & 3u) << 27;       /* [28:27] Mip filter */
     w |= (uint64_t)(s->addr_u & 7u) << 29;        /* [31:29] Wrap S */
     w |= (uint64_t)(s->addr_v & 7u) << 32;        /* [34:32] Wrap T */
     w |= (uint64_t)(s->addr_w & 7u) << 35;        /* [37:35] Wrap R */
-    w |= (uint64_t)(border & 3u) << 61;           /* [62:61] Border colour */
+    w |= (uint64_t)(border & 3u) << 55;           /* [56:55] Border colour (GEN4) */
 
     st_le64(out, w);
     return 1;
@@ -873,6 +951,13 @@ static int validate_agx3b_container(const uint8_t *code, uint32_t bytes)
     return found_stop;
 }
 
+static int ioto_reloc_active(uint8_t has_flag, uint32_t off)
+{
+    if (off == G7_3D_IOTO_RELOC_NONE)
+        return 0;
+    return (has_flag != 0u || off != 0u) ? 1 : 0;
+}
+
 static int shader_meta_valid(const struct g7_render3d_shader_meta *m)
 {
     if (m == NULL)
@@ -893,11 +978,15 @@ static int shader_meta_valid(const struct g7_render3d_shader_meta *m)
         m->bg_ioto_bytes == 0u || m->bg_ioto_bytes > G7_3D_IOTO_SLOT_BYTES ||
         m->eot_ioto_bytes == 0u || m->eot_ioto_bytes > G7_3D_IOTO_SLOT_BYTES)
         return 0;
-    if (m->vs_ioto_reloc_off != 0u &&
-        (m->vs_ioto_reloc_off + 16u > m->vs_ioto_bytes || (m->vs_ioto_reloc_half & 1u) != 0u))
+    if (ioto_reloc_active(m->vs_ioto_has_reloc, m->vs_ioto_reloc_off) &&
+        (m->vs_ioto_reloc_off > m->vs_ioto_bytes ||
+         m->vs_ioto_bytes - m->vs_ioto_reloc_off < 16u ||
+         (m->vs_ioto_reloc_half & 1u) != 0u))
         return 0;
-    if (m->fs_ioto_reloc_off != 0u &&
-        (m->fs_ioto_reloc_off + 16u > m->fs_ioto_bytes || (m->fs_ioto_reloc_half & 1u) != 0u))
+    if (ioto_reloc_active(m->fs_ioto_has_reloc, m->fs_ioto_reloc_off) &&
+        (m->fs_ioto_reloc_off > m->fs_ioto_bytes ||
+         m->fs_ioto_bytes - m->fs_ioto_reloc_off < 16u ||
+         (m->fs_ioto_reloc_half & 1u) != 0u))
         return 0;
     if (m->tile_sample_size_B == 0u || (m->tile_sample_size_B & 7u) != 0u ||
         !((m->tile_width_px == 32u && m->tile_height_px == 32u) ||
@@ -963,7 +1052,8 @@ static int prim_type_to_agx(uint32_t prim_type, uint8_t *agx_prim_out)
     }
 }
 
-static uint32_t pack_blend_summary(const G7_3D_CMD_SET_STATE *st)
+static uint32_t pack_blend_summary(const G7_3D_CMD_SET_STATE *st,
+                                   uint32_t rt_fmt, uint32_t rt_flags)
 {
     return ((uint32_t)(st->blend_enable & 1u) << 0) |
            ((uint32_t)(st->blend_src & 0xfu) << 1) |
@@ -972,12 +1062,16 @@ static uint32_t pack_blend_summary(const G7_3D_CMD_SET_STATE *st)
            ((uint32_t)(st->color_write_mask & 0xfu) << 12) |
            ((uint32_t)(st->alpha_test_enable & 1u) << 16) |
            ((uint32_t)(st->alpha_test_func & 7u) << 17) |
-           ((uint32_t)(st->alpha_test_ref & 0xffu) << 20);
+           ((uint32_t)(st->alpha_test_ref & 0xffu) << 20) |
+           ((rt_fmt == G7_3D_RT_FMT_XRGB8 ? 1u : 0u) << 28) |
+           (((rt_flags & G7_3D_RT_FLAG_SRGB) != 0u ? 1u : 0u) << 29);
 }
 
-static uint32_t encode_draw_data_slot(const struct g7_render3d_draw_desc *draw,
+static uint32_t encode_draw_data_slot(const struct g7_render3d_pass_desc *pass,
+                                      const struct g7_render3d_draw_desc *draw,
                                       uint32_t draw_idx,
                                       const struct g7_render3d_va_map *va,
+                                      const g7_agx_render3d_hal_t *hal,
                                       uint8_t *data_cpu,
                                       uint32_t *bound_tex_out)
 {
@@ -1002,16 +1096,19 @@ static uint32_t encode_draw_data_slot(const struct g7_render3d_draw_desc *draw,
 
         memset(&tp, 0, sizeof(tp));
         if (smp->tex_id != 0u && bt->gpu_va != 0u) {
-            tp.gpu_va          = bt->gpu_va;
-            tp.kind            = bt->kind;
-            tp.fmt             = bt->fmt;
-            tp.width           = bt->width;
-            tp.height          = bt->height;
-            tp.depth_or_faces  = bt->depth_or_faces;
-            tp.mip_levels      = bt->mip_levels;
-            tp.linear_stride_B = bt->linear_stride_B;
-            tp.linear          = bt->linear;
-            tp.srgb            = smp->srgb;
+            tp.gpu_va              = bt->gpu_va;
+            tp.kind                = bt->kind;
+            tp.fmt                 = bt->fmt;
+            tp.width               = bt->width;
+            tp.height              = bt->height;
+            tp.depth_or_faces      = bt->depth_or_faces;
+            tp.mip_levels          = bt->mip_levels;
+            tp.linear_stride_B     = bt->linear_stride_B;
+            tp.linear              = bt->linear;
+            tp.srgb                = smp->srgb;
+            tp.page_aligned_layers = bt->page_aligned_layers;
+            tp.tiled_layout_val    = bt->tiled_layout_val ? bt->tiled_layout_val
+                                                          : hal->tex_tiled_layout_val;
             tex_mask |= (UINT32_C(1) << s);
             bound_cnt++;
         } else if (smp->tex_id != 0u && bt->gpu_va == 0u) {
@@ -1020,8 +1117,10 @@ static uint32_t encode_draw_data_slot(const struct g7_render3d_draw_desc *draw,
 
         if (!g7_render3d_pack_texture_gen9(&tp, tex_tbl + s * 32u))
             return G7_3D_ERR_ENCODE;
+        /* Per Mesa agx_native_descriptor.c (AGX_SAMPLER_GENERATION_GEN4_HAL200),
+         * AGX3 sampler heap elements are 32 B apart (8-B descriptor + 24 B zero). */
         if (!g7_render3d_pack_sampler_hal200(smp, tp.gpu_va ? tp.mip_levels : 1u,
-                                             smp_tbl + s * 8u))
+                                             smp_tbl + s * 32u))
             return G7_3D_ERR_ENCODE;
 
         g7_3d_argb8888_to_rgba_f32_bits(smp->border_argb, border_rgba);
@@ -1060,7 +1159,8 @@ static uint32_t encode_draw_data_slot(const struct g7_render3d_draw_desc *draw,
     st_le64(slot_cpu + G7_3D_DRAW_UNIF_HDR_OFF + 0x28u, slot_va + G7_3D_DRAW_PS_CONST_OFF);
     st_le32(slot_cpu + G7_3D_DRAW_UNIF_HDR_OFF + 0x30u, draw->vertex_stride);
     st_le32(slot_cpu + G7_3D_DRAW_UNIF_HDR_OFF + 0x34u, draw->vertex_decl_mask);
-    st_le32(slot_cpu + G7_3D_DRAW_UNIF_HDR_OFF + 0x38u, pack_blend_summary(&draw->state));
+    st_le32(slot_cpu + G7_3D_DRAW_UNIF_HDR_OFF + 0x38u,
+            pack_blend_summary(&draw->state, pass->color_fmt, pass->rt_flags));
     st_le32(slot_cpu + G7_3D_DRAW_UNIF_HDR_OFF + 0x3cu, draw->state.blend_factor_argb);
 
     /* Resource-pair header (64 B, Mesa-compatible tex/smp pointer pair at +0/+8) */
@@ -1203,10 +1303,13 @@ static uint32_t encode_draw_ppp_state(const struct g7_render3d_pass_desc *pass,
     st_le32(bg + 0x28u, 0u); /* 1 viewport => count - 1 == 0 */
     st_le32(bg + 0x2cu, m->uvs_size);
 
-    /* Slot 3 (+0x30): PRIMARY_FACE record (28 B): Depth + Stencil state */
+    /* Slot 3 (+0x30): PRIMARY_FACE record (28 B): Depth + Stencil state.
+     * Per Mesa agx_hal200_draw_state.c:210-226, filled triangles NEVER set
+     * bit 26 (primitive_tri_merge_disable) even for sampled FS, and stencil
+     * testing MUST set both bits 18 and 19 (0x000c0000). */
     primary_fc = UINT32_C(0x00040200) |
                  (st->scissor_enable ? UINT32_C(0x00010000) : 0u) |
-                 (m->fs_disable_tri_merging ? (UINT32_C(1) << 26) : 0u);
+                 (st->stencil_enable ? UINT32_C(0x000c0000) : 0u);
 
     z_func = st->depth_enable ? (uint32_t)st->depth_func : G7_3D_CMP_ALWAYS;
     z_disable_write = (st->depth_enable && st->depth_write) ? 0u : 1u;
@@ -1243,12 +1346,18 @@ static uint32_t encode_draw_ppp_state(const struct g7_render3d_pass_desc *pass,
     else if (st->alpha_test_enable)
         pass_type = G7_3D_PASS_PUNCH_THROUGH;
 
+    /* Per Mesa agx_ppp_hal200_graphics_core.h:228-255 (linked_native_mask =
+     * 0xe2600000), strip legacy linker bit 26 (disable_tri_merging) on filled
+     * triangles. Per Mesa agx_linker.c:890, when color_write_mask == 0u,
+     * set tag_write_disable (bit 21) AND force pass_type = OPAQUE (0). */
     secondary_fc = UINT32_C(0x00000200) |
                    ((pass_type & 3u) << 29) |
-                   (st->color_write_mask == 0u ? (UINT32_C(1) << 21) : 0u) |
-                   (m->fs_disable_tri_merging ? (UINT32_C(1) << 26) : 0u);
-    /* Mask strictly to HAL200 validator canonical bits 0x64200200. */
-    secondary_fc &= UINT32_C(0x64200200);
+                   (m->fs_fragment_control & UINT32_C(0x60200200));
+    if (st->color_write_mask == 0u) {
+        secondary_fc = (secondary_fc & ~UINT32_C(0xe0000000)) | (UINT32_C(1) << 21);
+    }
+    /* Mask strictly to HAL200 validator canonical bits 0x60200200 (bit 26 clear). */
+    secondary_fc &= UINT32_C(0x60200200);
 
     depth_mode = m->fs_early_tests ? 3u : m->fs_depth_layout;
     sec_face = (UINT32_C(0x07e00000) & ~UINT32_C(0x00c00000)) |
@@ -1334,7 +1443,10 @@ uint32_t g7_render3d_encode_pass(const struct g7_render3d_pass_desc *pass,
     struct g7_render3d_va_map va;
     struct g7_render3d_tile_geometry geo;
     struct g7_render3d_zls_packet zls_pkt;
+    const g7_agx_render3d_hal_t *hal;
     uint8_t pbe_desc[32];
+    uint8_t rt_tex_desc[32];
+    uint8_t rt_smp_desc[8];
     uint32_t clear_rgba[4];
     uint8_t *vdm = (uint8_t *)vdm_cpu;
     uint8_t *data = (uint8_t *)data_cpu;
@@ -1346,6 +1458,8 @@ uint32_t g7_render3d_encode_pass(const struct g7_render3d_pass_desc *pass,
 
     if (pass == NULL || vdm == NULL || data == NULL || cmd_out == NULL)
         return G7_3D_ERR_ARGUMENT;
+
+    hal = (pass->hal != NULL) ? pass->hal : &g7_default_g15c_hal;
 
     if (va_map != NULL)
         va = *va_map;
@@ -1375,16 +1489,50 @@ uint32_t g7_render3d_encode_pass(const struct g7_render3d_pass_desc *pass,
         return G7_3D_ERR_DIMENSIONS;
 
     if (pass->color_fmt != G7_3D_RT_FMT_NONE) {
+        struct g7_render3d_tex_desc_params rt_tp;
+        G7_3D_SAMPLER_STATE rt_smp;
         if (!g7_render3d_pack_pbe_gen9(pass->width, pass->height,
                                        pass->color_stride_B, pass->color_fmt,
                                        pass->color_va, pbe_desc))
             return G7_3D_ERR_PITCH;
+        /* Pack matching Gen9 linear Texture descriptor at +0x80 and HAL200 point-clamp
+         * Sampler descriptor at +0xA0 for BG_LOAD tile reload (pointer pair at +0xB0/+0xB8). */
+        memset(&rt_tp, 0, sizeof(rt_tp));
+        rt_tp.gpu_va          = pass->color_va;
+        rt_tp.kind            = G7_3D_TEX_KIND_2D;
+        rt_tp.fmt             = (pass->color_fmt == G7_3D_RT_FMT_XRGB8)
+                                    ? G7_3D_TEX_FMT_XRGB8
+                                    : G7_3D_TEX_FMT_BGRA8;
+        rt_tp.width           = pass->width;
+        rt_tp.height          = pass->height;
+        rt_tp.depth_or_faces  = 1u;
+        rt_tp.mip_levels      = 1u;
+        rt_tp.linear_stride_B = pass->color_stride_B;
+        rt_tp.linear          = 1u;
+        rt_tp.srgb            = 0u;
+        rt_tp.is_rgba_order   = (pass->color_fmt == G7_3D_RT_FMT_RGBA8) ? 1u : 0u;
+        if (!g7_render3d_pack_texture_gen9(&rt_tp, rt_tex_desc))
+            return G7_3D_ERR_ENCODE;
+        memset(&rt_smp, 0, sizeof(rt_smp));
+        rt_smp.addr_u     = G7_3D_ADDR_CLAMP;
+        rt_smp.addr_v     = G7_3D_ADDR_CLAMP;
+        rt_smp.addr_w     = G7_3D_ADDR_CLAMP;
+        rt_smp.min_filter = G7_3D_FILTER_POINT;
+        rt_smp.mag_filter = G7_3D_FILTER_POINT;
+        rt_smp.mip_filter = G7_3D_MIP_NONE;
+        rt_smp.max_aniso  = 1u;
+        if (!g7_render3d_pack_sampler_hal200(&rt_smp, 1u, rt_smp_desc))
+            return G7_3D_ERR_ENCODE;
     } else {
         memset(pbe_desc, 0, sizeof(pbe_desc));
+        memset(rt_tex_desc, 0, sizeof(rt_tex_desc));
+        memset(rt_smp_desc, 0, sizeof(rt_smp_desc));
     }
 
     if (!g7_render3d_pack_zls(pass->width, pass->height, &pass->zls, &zls_pkt))
         return G7_3D_ERR_STATE_INVALID;
+    if (zls_pkt.isp_zls_pixels != 0u && hal->zls_pixel_bits == 16u)
+        zls_pkt.isp_zls_pixels = (pass->width - 1u) | ((pass->height - 1u) << 16);
 
     if (pass->bg_ioto_va < va.usc_helper_va ||
         pass->bg_ioto_va >= va.usc_helper_va + (UINT64_C(1) << 32) ||
@@ -1442,11 +1590,16 @@ uint32_t g7_render3d_encode_pass(const struct g7_render3d_pass_desc *pass,
             return G7_3D_ERR_STATE_INVALID;
     }
 
-    /* Populate pass-level clear color, PBE descriptor & metadata in DATA arena */
+    /* Populate pass-level clear color (+0x00), PBE (+0x40), BG_LOAD RT Texture (+0x80),
+     * BG_LOAD RT Sampler (+0xA0), BG_LOAD pointer pair (+0xB0/+0xB8), and pass metadata (+0xC0). */
     g7_3d_argb8888_to_rgba_f32_bits(pass->clear_color_argb, clear_rgba);
     for (i = 0u; i < 4u; ++i)
         st_le32(data + G7_3D_DATA_CLEAR_COLOR_OFF + 4u * i, clear_rgba[i]);
     memcpy(data + G7_3D_DATA_PBE_OFF, pbe_desc, sizeof(pbe_desc));
+    memcpy(data + G7_3D_DATA_RT_TEX_OFF, rt_tex_desc, sizeof(rt_tex_desc));
+    memcpy(data + G7_3D_DATA_RT_SMP_OFF, rt_smp_desc, sizeof(rt_smp_desc));
+    st_le64(data + G7_3D_DATA_BG_LOAD_PTRS_OFF + 0u, va.data_va + G7_3D_DATA_RT_TEX_OFF);
+    st_le64(data + G7_3D_DATA_BG_LOAD_PTRS_OFF + 8u, va.data_va + G7_3D_DATA_RT_SMP_OFF);
     st_le32(data + G7_3D_DATA_PASS_UNIF_OFF + 0u,  pass->width);
     st_le32(data + G7_3D_DATA_PASS_UNIF_OFF + 4u,  pass->height);
     st_le32(data + G7_3D_DATA_PASS_UNIF_OFF + 8u,  pass->color_stride_B);
@@ -1454,6 +1607,8 @@ uint32_t g7_render3d_encode_pass(const struct g7_render3d_pass_desc *pass,
     st_le64(data + G7_3D_DATA_PASS_UNIF_OFF + 16u, pass->color_va);
     st_le64(data + G7_3D_DATA_PASS_UNIF_OFF + 24u, zls_pkt.depth_base);
     st_le64(data + G7_3D_DATA_PASS_UNIF_OFF + 32u, zls_pkt.stencil_base);
+    st_le32(data + G7_3D_DATA_PASS_UNIF_OFF + 40u, pass->rt_load_enable);
+    st_le32(data + G7_3D_DATA_PASS_UNIF_OFF + 44u, pass->rt_flags);
 
     /* Init PPP record (12 B) at VDM offset 0 */
     st_le32(vdm + G7_3D_VDM_INIT_PPP_OFF + 0u, G7_3D_PPP_W_CLAMP_CULL2_GEN6);
@@ -1474,7 +1629,7 @@ uint32_t g7_render3d_encode_pass(const struct g7_render3d_pass_desc *pass,
 
     /* Emit VDM control stream */
     stream = vdm + G7_3D_VDM_STREAM_OFF;
-    st_le32(stream + vdm_pos, G7_3D_VDM_BARRIER_G15C);
+    st_le32(stream + vdm_pos, hal->vdm_barrier_word);
     vdm_pos += 4u;
 
     {
@@ -1497,7 +1652,7 @@ uint32_t g7_render3d_encode_pass(const struct g7_render3d_pass_desc *pass,
         uint32_t vdm_state[7];
         uint32_t w;
 
-        err = encode_draw_data_slot(d, i, &va, data, &draw_tex_cnt);
+        err = encode_draw_data_slot(pass, d, i, &va, hal, data, &draw_tex_cnt);
         if (err != G7_3D_OK)
             return err;
         total_bound_tex += draw_tex_cnt;
@@ -1516,7 +1671,7 @@ uint32_t g7_render3d_encode_pass(const struct g7_render3d_pass_desc *pass,
             return G7_3D_ERR_OVERFLOW;
 
         if (i > 0u) {
-            st_le32(stream + vdm_pos, G7_3D_VDM_BARRIER_G15C);
+            st_le32(stream + vdm_pos, hal->vdm_barrier_word);
             vdm_pos += 4u;
         }
 

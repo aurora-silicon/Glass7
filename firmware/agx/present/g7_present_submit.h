@@ -7,8 +7,9 @@
  * compute dispatch backend for Glass7 desktop presentation.
  *
  * Uses public AuroraSilicon/drivers/AppleAgxWddm/core G15C APIs directly by
- * reference and private retained DMA buffers only (never maps physical GOP).
- * Leaves GPU power lifecycle strictly to the parent platform.
+ * reference, private retained DMA buffers, and optional guarded RW mapping of
+ * the native UEFI GOP scanout buffer at G7P_GOP_DST_VA for direct-to-panel
+ * zero-copy presentation. Leaves GPU power lifecycle strictly to the parent.
  */
 
 #include <stddef.h>
@@ -23,11 +24,14 @@ extern "C" {
 #endif
 
 #define G7P_SUBMIT_PAGE_SIZE          UINT64_C(0x4000)
-#define G7P_SUBMIT_MAX_SRC_WIDTH      UINT32_C(2048)
-#define G7P_SUBMIT_MAX_SRC_HEIGHT     UINT32_C(1536)
-#define G7P_SUBMIT_MAX_SRC_PITCH      UINT32_C(2048)
+#define G7P_SUBMIT_MAX_SRC_WIDTH      UINT32_C(4096)
+#define G7P_SUBMIT_MAX_SRC_HEIGHT     UINT32_C(2304)
+#define G7P_SUBMIT_MAX_SRC_PITCH      UINT32_C(4096)
 #define G7P_SUBMIT_MAX_DST_PITCH      UINT32_C(4096)
 #define G7P_SUBMIT_MAX_DST_HEIGHT     UINT32_C(2304)
+
+/* Optional guarded RW GPU VA for direct GPU -> live UEFI GOP scanout. */
+#define G7P_GOP_DST_VA                UINT64_C(0x4600000000)
 
 /* Private allocator role, never transmitted to AGX or the guest. */
 #define G7P_MEM_READBACK UINT32_C(0x47375242)
@@ -128,15 +132,27 @@ int g7_present_submit(const struct g7_present *params,
                       const uint32_t *source,
                       uint32_t **result);
 
+/* Map the native UEFI GOP linear framebuffer physical span [phys_base, +bytes)
+ * once as GPU-RW at G7P_GOP_DST_VA (0x46_0000_0000) inside VM_present's 42/42
+ * user UAT. Rejects misaligned, out-of-range, or overlapping physical spans
+ * without faulting the session so callers may fall back to G7P_DST_VA.
+ * Idempotent when called again with the exact same (phys_base, bytes). */
+int g7_present_submit_map_gop(uint64_t phys_base, uint64_t bytes);
+
 /* Extended 64-byte uniform compute presentation submitter supporting optional
- * zero-copy source GPU VA inside VM_present's 42/42 UAT (e.g., accel2d's 64 MiB
- * surface pool).
+ * zero-copy source GPU VA inside VM_present's 42/42 UAT (e.g., accel2d's
+ * 128 MiB surface pool) and optional direct-to-GOP destination G7P_GOP_DST_VA.
  *   - When src_gpu_va == 0 (or src_gpu_va == G7P_SRC_VA with source != NULL):
  *     stages touched rows from source into G7P_SRC_VA (0x50_0000_0000), keeping
  *     100% backward compatibility with the 40-byte struct g7_present prefix.
  *   - When src_gpu_va != 0 and source == NULL: verifies every touched 16 KiB
  *     page of src_gpu_va is mapped inside VM_present's UAT (disjoint from
- *     params/CDM/dst/USC/zero-page) and dispatches directly with zero CPU copy. */
+ *     params/CDM/dst/gop_dst/USC/zero-page) and dispatches directly with zero
+ *     CPU copy.
+ *   - When dst_gpu_va == G7P_GOP_DST_VA (after g7_present_submit_map_gop):
+ *     writes 30-bit pixels directly into the live GOP framebuffer, skips CPU
+ *     readback cache invalidation (acquire_rows), and sets *result to the
+ *     mapped GOP CPU pointer. */
 int g7_present_submit_zc(const struct g7_present *params,
                          uint64_t src_gpu_va,
                          uint64_t dst_gpu_va,

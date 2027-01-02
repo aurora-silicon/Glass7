@@ -21,10 +21,11 @@ _Static_assert(sizeof(DXGK_DRIVERCAPS) == 528,
 // GPU offsets in this interval are backed by VidMm-locked guest pages, never
 // by guest physical addresses supplied by a command stream. Increasing
 // the mapping limit allocates a larger pointer table, not dedicated VRAM.
-// BAR0 is still 16 MiB. VidMm supplies pages as needed.
+// BAR0 is 16-256 MiB (strictly below APERTURE_BASE). VidMm supplies pages as needed.
 #define APERTURE_BASE 0x10000000u
-#define APERTURE_BYTES (128u * 1024 * 1024)
+#define APERTURE_BYTES (256u * 1024 * 1024)
 #define APERTURE_PAGES (APERTURE_BYTES / PAGE_SIZE)
+#define G7_WDDM_REG_REFRESH_HZ 0x5FCu
 
 #ifdef G7_LAB_TRIANGLE
 #define G7_DMA_PRIV_BYTES 32768u
@@ -68,6 +69,7 @@ typedef struct {
     UINT pref_w, pref_h;
     UINT cur_w, cur_h;
     UINT cur_total_w, cur_total_h;
+    UINT max_hz, cur_hz;
     UINT mode_count;
     G7_MODE modes[G7_MAX_MODES];
     BOOLEAN mode, visible, irq, has_pci_irq;
@@ -374,7 +376,7 @@ static NTSTATUS G7StartDevice(IN_CONST_PVOID ctx, IN_PDXGK_START_INFO start,
                 continue;
             trace("bar", d->u.Memory.Start.LowPart);
             trace("size", d->u.Memory.Length);
-            if (d->u.Memory.Length == (16 << 20)) {
+            if (d->u.Memory.Length >= (16u << 20) && d->u.Memory.Length <= (256u << 20)) {
                 a->base = d->u.Memory.Start;
                 a->bytes = d->u.Memory.Length;
             }
@@ -403,11 +405,20 @@ static NTSTATUS G7StartDevice(IN_CONST_PVOID ctx, IN_PDXGK_START_INFO start,
     }
     volatile ULONG *io = (volatile ULONG *)((PUCHAR)a->regs + 0x600);
     a->irq = READ_REGISTER_ULONG(io) == 0x47375731u;
+    a->max_hz = 60u;
+    a->cur_hz = 60u;
     if (a->irq) {
         WRITE_REGISTER_ULONG(io + 1, 3);
         WRITE_REGISTER_ULONG(io + 2, 1);
+        ULONG hz = READ_REGISTER_ULONG(
+            (volatile ULONG *)((PUCHAR)a->regs + G7_WDDM_REG_REFRESH_HZ));
+        if (hz >= 60u && hz <= 240u) {
+            a->max_hz = (UINT)hz;
+            a->cur_hz = (UINT)hz;
+        }
     }
     trace("doorbell", a->irq);
+    trace("max_hz", a->max_hz);
     g7_init_modes(a);
     trace("pref_w", a->pref_w);
     trace("pref_h", a->pref_h);
@@ -492,11 +503,17 @@ static NTSTATUS G7StopDevice(IN_CONST_PVOID ctx) {
     }
 #endif
     if (a->irq && a->regs) {
+        if (a->max_hz > 60u) {
+            WRITE_REGISTER_ULONG(
+                (volatile ULONG *)((PUCHAR)a->regs + G7_WDDM_REG_REFRESH_HZ), a->max_hz);
+        }
         volatile ULONG *io = (volatile ULONG *)((PUCHAR)a->regs + 0x600);
         WRITE_REGISTER_ULONG(io + 2, 0);
         WRITE_REGISTER_ULONG(io + 1, 3);
     }
     a->irq = FALSE;
+    a->max_hz = 60u;
+    a->cur_hz = 60u;
 #ifdef G7_LAB_TRIANGLE
     a->vsync_addr = 0;
     a->has_gamma = FALSE;
@@ -570,7 +587,10 @@ static NTSTATUS G7QueryAdapterInfo(IN_CONST_HANDLE ctx, IN_CONST_PDXGKARG_QUERYA
         /* Zero the full caller-provided buffer so Vista (336 B), Win7 (528 B), and
          * Win8/8.1 (WDDM 1.2/1.3 >528 B) never see uninitialized trailing capability bits. */
         RtlZeroMemory(q->pOutputData, q->OutputDataSize);
-        caps->HighestAcceptableAddress.QuadPart = 0xffffffff;
+        /* Match UINT32 aperture_pfn wire ceiling (max valid PFN 0xFFFFFFFE < sentinel
+         * 0xFFFFFFFFu; 16 TiB - 4 KiB) so VidMm maps >=4 GiB HighMem Segment 2 Aperture
+         * pages directly instead of allocating disconnected <4 GiB bounce buffers. */
+        caps->HighestAcceptableAddress.QuadPart = 0x00000FFFFFFFEFFFLL;
         caps->MaxAllocationListSlotId = 255;
         caps->GpuEngineTopology.NbAsymetricProcessingNodes = 1;
         caps->SchedulingCaps.MultiEngineAware = 1;

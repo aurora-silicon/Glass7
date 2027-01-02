@@ -57,12 +57,24 @@
 #define G7_ZC_LOG_INTERVAL  120u
 #endif
 
-/* Backend hooks implemented in Wave 2 g7_agx_platform.c / g7_present_submit.c /
+/* Tri-state return from G7ZeroCopyTryPresentFrame():
+ *   G7_ZC_TRY_FALLBACK  (0): ineligible/error -> run G7PresentFrame CPU path.
+ *   G7_ZC_TRY_PRESENTED (1): frame presented via zero-copy (direct GOP or copy).
+ *   G7_ZC_TRY_SKIPPED   (2): idle frame unchanged -> 0 GPU submit, 0 panel copy. */
+#define G7_ZC_TRY_FALLBACK   0
+#define G7_ZC_TRY_PRESENTED  1
+#define G7_ZC_TRY_SKIPPED    2
+
+/* Backend hooks implemented in g7_agx_platform.c / g7_present_submit.c /
  * g7_2d_submit.c (or provided by offline E2E harnesses). */
 extern int g7_agx_present_submit_zc (
   const struct g7_zc_present_uniform  *Uniform,
   const uint32_t                      *CpuSource,
   uint32_t                            **ResultOut
+  );
+extern int g7_agx_present_map_gop (
+  uint64_t  PhysBase,
+  uint64_t  Bytes
   );
 extern int g7_agx_2d_pin_slot (
   uint32_t  SurfId,
@@ -75,11 +87,189 @@ extern int g7_agx_2d_wait_fence (
 extern int g7_agx_2d_is_healthy (
   void
   );
+extern int g7_agx_2d_get_dirty_rows (
+  uint32_t  SurfId,
+  uint32_t  *MinYOut,
+  uint32_t  *MaxYOut,
+  uint32_t  Consume
+  );
 
 /* Static .bss zero-copy coordinator state (zero stack footprint). */
 static struct g7_zc_state  gG7ZcState;
 static uint32_t            gG7ZcSpotCursor;
 static uint8_t             gG7ZcReported;
+static uint64_t            gG7ZcGopMappedBase;
+static uint64_t            gG7ZcGopMappedBytes;
+static uint8_t             gG7ZcGopMapAttempted;
+static uint8_t             gG7ZcGopMapReady;
+static uint8_t             gG7ZcLastValid;
+static uint32_t            gG7ZcLastSurfId;
+static uint64_t            gG7ZcLastFenceSeq;
+static uint64_t            gG7ZcLastGenEpoch;
+static uint32_t            gG7ZcLastDispiX;
+static uint32_t            gG7ZcLastDispiY;
+static uint32_t            gG7ZcLastW;
+static uint32_t            gG7ZcLastH;
+static uint32_t            gG7ZcLastPitchPx;
+static uint64_t            gG7ZcIdleSkipped;
+static uint64_t            gG7ZcDirectGopFrames;
+
+static void
+G7ZeroCopyResetIdleTracker (
+  void
+  )
+{
+  gG7ZcLastValid = 0u;
+}
+
+static int
+G7ZeroCopyRangesOverlap (
+  uint64_t  ABase,
+  uint64_t  ABytes,
+  uint64_t  BBase,
+  uint64_t  BBytes
+  )
+{
+  if (ABytes == 0u || BBytes == 0u) {
+    return 0;
+  }
+  if (ABase > UINT64_MAX - ABytes || BBase > UINT64_MAX - BBytes) {
+    return 1;
+  }
+  return (ABase < BBase + BBytes) && (BBase < ABase + ABytes);
+}
+
+static int
+G7ZeroCopyTryMapGop (
+  UEFI_CSM_HOST_CTX  *Host,
+  CSM_MACHINE        *M,
+  const uint32_t     *CpuPixels,
+  uint64_t           CpuBytes
+  )
+{
+  uint64_t  PhysBase;
+  uint64_t  RawBytes;
+  uint64_t  AlignedBytes;
+
+  if (!Host || !Host->FbBase || Host->FbStride == 0u || Host->GopH == 0u) {
+    return 0;
+  }
+  PhysBase     = (uint64_t)(uintptr_t)Host->FbBase;
+  RawBytes     = (uint64_t)Host->FbStride * (uint64_t)Host->GopH * UINT64_C (4);
+  AlignedBytes = (RawBytes + (G7_ZC_PAGE_SIZE - UINT64_C (1))) &
+                 ~(G7_ZC_PAGE_SIZE - UINT64_C (1));
+
+  if (gG7ZcGopMapReady) {
+    return (PhysBase == gG7ZcGopMappedBase &&
+            AlignedBytes > 0u &&
+            AlignedBytes <= gG7ZcGopMappedBytes) ? 1 : 0;
+  }
+  if (gG7ZcGopMapAttempted) {
+    return 0;
+  }
+  gG7ZcGopMapAttempted = 1u;
+
+  if (PhysBase == 0u || AlignedBytes == 0u ||
+      AlignedBytes > G7_ZC_PRESENT_DST_SZ ||
+      (PhysBase & (G7_ZC_PAGE_SIZE - UINT64_C (1))) != 0u) {
+    return 0;
+  }
+  if (CpuPixels != NULL && CpuBytes != 0u &&
+      G7ZeroCopyRangesOverlap (PhysBase, AlignedBytes,
+                               (uint64_t)(uintptr_t)CpuPixels, CpuBytes)) {
+    return 0;
+  }
+#ifdef EFI_BOOT_SERVICES_SIGNATURE
+  /* Apple Silicon Retina panels (e.g. 3456x2234 = 0x1D73C00, 3024x1964) have
+   * exact FrameBufferSize = Stride * Height * 4 that is not a multiple of
+   * 16 KiB, whereas /vram itself is 16 KiB page-backed by iBoot/Aura and the
+   * GPU shader writes strictly within [0, RawBytes). Compare RawBytes against
+   * FrameBufferSize, while g7_agx_overlap() still verifies full 16 KiB-aligned
+   * AlignedBytes disjointness against UEFI RAM and AGX carveouts. */
+  if (Host->Gop == NULL || Host->Gop->Mode == NULL ||
+      RawBytes > (uint64_t)Host->Gop->Mode->FrameBufferSize) {
+    return 0;
+  }
+  if (M != NULL) {
+    if (M->Vram != NULL &&
+        G7ZeroCopyRangesOverlap (PhysBase, AlignedBytes,
+                                 (uint64_t)(uintptr_t)M->Vram, CSM_GPA_LFB_SIZE)) {
+      return 0;
+    }
+    if (M->Ram != NULL && M->RamSize != 0u &&
+        G7ZeroCopyRangesOverlap (PhysBase, AlignedBytes,
+                                 (uint64_t)(uintptr_t)M->Ram, M->RamSize)) {
+      return 0;
+    }
+  }
+#else
+  (void)M;
+#endif
+
+  {
+    int MapRc = g7_agx_present_map_gop (PhysBase, AlignedBytes);
+    if (MapRc != 0) {
+#ifdef EFI_BOOT_SERVICES_SIGNATURE
+      DEBUG ((DEBUG_ERROR,
+              "[G7GPU] direct_gop map failed rc=%d fb=0x%Lx bytes=0x%Lx\r\n",
+              MapRc,
+              (UINT64)PhysBase,
+              (UINT64)AlignedBytes));
+#endif
+      return 0;
+    }
+  }
+  gG7ZcGopMappedBase  = PhysBase;
+  gG7ZcGopMappedBytes = AlignedBytes;
+  gG7ZcGopMapReady    = 1u;
+  return 1;
+}
+
+/* Clear ONLY letterbox border margins around [dst_x, dst_x + dst_width) x
+ * [dst_y, dst_y + dst_height) after a direct-to-GOP NeedClear frame. On
+ * full-panel modes (e.g., 3456x2234 or 1728x1117 -> 3456x2234), clears 0 B. */
+static void
+G7ZeroCopyClearMargins (
+  UEFI_CSM_HOST_CTX        *Host,
+  const struct g7_present  *P
+  )
+{
+  uint32_t  Stride      = Host->FbStride;
+  uint32_t  RightStart  = P->dst_x + P->dst_width;
+  uint32_t  RightCount  = (Stride > RightStart) ? (Stride - RightStart) : 0u;
+  uint32_t  BottomStart = P->dst_y + P->dst_height;
+  uint8_t   Cleared     = 0u;
+
+  if (P->dst_y > 0u) {
+    CsmZeroMem (Host->FbBase, (size_t)P->dst_y * (size_t)Stride * sizeof (uint32_t));
+    Cleared = 1u;
+  }
+  if (P->dst_x > 0u || RightCount > 0u) {
+    uint32_t  Y;
+    for (Y = 0u; Y < P->dst_height; ++Y) {
+      uint32_t  *Row = Host->FbBase + (size_t)(P->dst_y + Y) * (size_t)Stride;
+      if (P->dst_x > 0u) {
+        CsmZeroMem (Row, (size_t)P->dst_x * sizeof (uint32_t));
+      }
+      if (RightCount > 0u) {
+        CsmZeroMem (Row + RightStart, (size_t)RightCount * sizeof (uint32_t));
+      }
+    }
+    Cleared = 1u;
+  }
+  if (BottomStart < Host->GopH) {
+    CsmZeroMem (Host->FbBase + (size_t)BottomStart * (size_t)Stride,
+                (size_t)(Host->GopH - BottomStart) * (size_t)Stride * sizeof (uint32_t));
+    Cleared = 1u;
+  }
+  if (Cleared != 0u) {
+#if defined(__aarch64__) || defined(_M_ARM64)
+    __asm__ volatile ("dsb sy" ::: "memory");
+#else
+    __atomic_thread_fence (__ATOMIC_SEQ_CST);
+#endif
+  }
+}
 
 /* Single-cache-line ARM64 non-snooping invalidation for O(1) spot verification
  * of sampled pool pixels (avoids full-frame readback of the 7.7 MiB primary). */
@@ -171,8 +361,15 @@ G7ZeroCopyInit (
   if (g7_zc_init (&gG7ZcState, 1u) != G7_ZC_OK) {
     return CSM_FALSE;
   }
-  gG7ZcSpotCursor = 0u;
-  gG7ZcReported   = 0u;
+  gG7ZcSpotCursor      = 0u;
+  gG7ZcReported        = 0u;
+  gG7ZcGopMappedBase   = 0u;
+  gG7ZcGopMappedBytes  = 0u;
+  gG7ZcGopMapAttempted = 0u;
+  gG7ZcGopMapReady     = 0u;
+  gG7ZcIdleSkipped     = 0u;
+  gG7ZcDirectGopFrames = 0u;
+  G7ZeroCopyResetIdleTracker ();
 
   CsmDevLock (M);
   if (__atomic_load_n (&M->Vga.G7Accel2d.Status, __ATOMIC_ACQUIRE) == G7_2D_STATUS_IDLE) {
@@ -196,6 +393,7 @@ G7ZeroCopyOnGuestBar0Write (
   if (!gG7ZcState.initialized) {
     return;
   }
+  G7ZeroCopyResetIdleTracker ();
   (void)g7_zc_primary_mark_cpu_dirty (&gG7ZcState, Gpa, Bytes);
 }
 
@@ -212,6 +410,7 @@ G7ZeroCopyOnVbeModeOrPanChange (
   if (!gG7ZcState.initialized) {
     return;
   }
+  G7ZeroCopyResetIdleTracker ();
   (void)g7_zc_primary_mark_cpu_dirty (&gG7ZcState, 0u, 0u);
 }
 
@@ -263,12 +462,16 @@ G7ZeroCopyOnAccel2dSyncOp (
     return;
   }
   if (SyncOp == G7_2D_SYNC_FROM_CPU) {
+    G7ZeroCopyResetIdleTracker ();
     if (SyncArg != 0u) {
       (void)g7_zc_primary_mark_surf_cpu_dirty (&gG7ZcState, SyncArg);
     } else {
       (void)g7_zc_primary_mark_cpu_dirty (&gG7ZcState, 0u, 0u);
     }
   } else if (SyncOp == G7_2D_SYNC_UNREGISTER) {
+    if (SyncArg == gG7ZcLastSurfId) {
+      G7ZeroCopyResetIdleTracker ();
+    }
     (void)g7_zc_primary_evict_notify (&gG7ZcState, SyncArg);
   }
 }
@@ -293,19 +496,26 @@ G7ZeroCopyOnSlotEvicted (
   if (!gG7ZcState.initialized) {
     return G7_ZC_OK;
   }
+  if (SurfId == gG7ZcLastSurfId) {
+    G7ZeroCopyResetIdleTracker ();
+  }
   return g7_zc_primary_evict_notify (&gG7ZcState, SurfId);
 }
 
 /* Called from G7PresentFrame() BEFORE CPU BAR0 snapshotting (G7PresentSnapshotRow).
  *
- * Returns CSM_TRUE if the frame was converted directly from accel2d's
- * GPU-resident primary slot (zero BAR0 readback, zero CPU re-upload), spot-
- * verified, and copied to physical GOP scanout.
- *
- * Returns CSM_FALSE to fall back seamlessly to G7PresentFrame()'s existing
- * CPU BAR0 snapshot path (e.g., guest CPU wrote BAR0, DISPI pan mismatch,
- * mode/stride change, non-32bpp, primary evicted, or accel2d inactive). */
-static CSM_BOOL
+ * Returns:
+ *   G7_ZC_TRY_SKIPPED   (2): identical primary slot & fence with !NeedClear ->
+ *                            0 GPU submit, 0 panel copy (caller increments
+ *                            SkippedFrames without incrementing PresentedFrames).
+ *   G7_ZC_TRY_PRESENTED (1): frame converted directly from accel2d's
+ *                            GPU-resident primary slot (directly into Host->FbBase
+ *                            when G7_ZC_PRESENT_GOP_DST_VA is mapped, or copied
+ *                            from G7_ZC_PRESENT_DST_VA fallback) and spot-verified.
+ *                            Caller increments Host->PresentCount once.
+ *   G7_ZC_TRY_FALLBACK  (0): fall back seamlessly to G7PresentFrame()'s CPU BAR0
+ *                            snapshot path. */
+static int
 G7ZeroCopyTryPresentFrame (
   UEFI_CSM_HOST_CTX  *Host,
   CSM_MACHINE        *M,
@@ -322,34 +532,41 @@ G7ZeroCopyTryPresentFrame (
   struct g7_zc_present_outcome  Out;
   struct g7_zc_resolved_source  Probe;
   uint32_t                      BadX = 0u, BadY = 0u, Want = 0u, Got = 0u;
+  uint32_t                      DirtyFirst = FirstRow;
+  uint32_t                      DirtyEnd   = EndRow;
+  int                           UseDirectGop;
+  int                           SamePrimaryView;
   int                           Rc;
 
   if (!Host || !M || CsmGetVcpuId () != 0u ||
       !gG7ZcState.initialized || !gG7ZcState.enabled || gG7ZcState.faulted) {
-    return CSM_FALSE;
+    G7ZeroCopyResetIdleTracker ();
+    return G7_ZC_TRY_FALLBACK;
   }
   if (!G7PresentReady () || !Host->FbBase || !Host->FbIs30Bit || !Host->FullHeightScale) {
-    return CSM_FALSE;
+    G7ZeroCopyResetIdleTracker ();
+    return G7_ZC_TRY_FALLBACK;
   }
   if (W == 0u || H == 0u || PitchPx < W ||
       W > G7_ZC_MAX_SRC_WIDTH || H > G7_ZC_MAX_SRC_HEIGHT ||
       PitchPx > G7_ZC_MAX_SRC_PITCH_PX) {
-    return CSM_FALSE;
+    G7ZeroCopyResetIdleTracker ();
+    return G7_ZC_TRY_FALLBACK;
   }
 
   /* Populate scanout query directly from live VBE/DISPI registers. */
   CsmZeroMem (&Req, sizeof (Req));
-  Req.query.primary_gpa       = CSM_GPA_LFB_BASE;
-  Req.query.width             = W;
-  Req.query.height            = H;
-  Req.query.pitch_bytes       = PitchPx * 4u;
-  Req.query.format            = G7_ZC_FMT_ANY_32BPP_BGRX;
-  Req.query.bpp               = M->Vga.Bpp;
-  Req.query.vbe_enabled       = M->Vga.VbeEnabled ? 1u : 0u;
-  Req.query.virt_width        = (M->Vga.BgaRegs[6] >= W) ? (uint32_t)M->Vga.BgaRegs[6] : PitchPx;
-  Req.query.dispi_x_offset    = (uint32_t)M->Vga.BgaRegs[8];
-  Req.query.dispi_y_offset    = (uint32_t)M->Vga.BgaRegs[9];
-  Req.query.explicit_byte_off = 0u;
+  Req.query.primary_gpa        = CSM_GPA_LFB_BASE;
+  Req.query.width              = W;
+  Req.query.height             = H;
+  Req.query.pitch_bytes        = PitchPx * 4u;
+  Req.query.format             = G7_ZC_FMT_ANY_32BPP_BGRX;
+  Req.query.bpp                = M->Vga.Bpp;
+  Req.query.vbe_enabled        = M->Vga.VbeEnabled ? 1u : 0u;
+  Req.query.virt_width         = (M->Vga.BgaRegs[6] >= W) ? (uint32_t)M->Vga.BgaRegs[6] : PitchPx;
+  Req.query.dispi_x_offset     = (uint32_t)M->Vga.BgaRegs[8];
+  Req.query.dispi_y_offset     = (uint32_t)M->Vga.BgaRegs[9];
+  Req.query.explicit_byte_off  = 0u;
   Req.query.expected_gen_epoch = 0u;
 
   /* Fast side-effect-free eligibility probe: if ineligible (CPU dirty, mode
@@ -361,31 +578,69 @@ G7ZeroCopyTryPresentFrame (
       gG7ZcState.stats.reason_counts[Probe.reason]++;
     }
     gG7ZcState.stats.cpu_fallback_frames++;
-    return CSM_FALSE;
+    G7ZeroCopyResetIdleTracker ();
+    return G7_ZC_TRY_FALLBACK;
   }
+
+  SamePrimaryView = (!NeedClear &&
+                     gG7ZcLastValid != 0u &&
+                     Probe.surf_id == gG7ZcLastSurfId &&
+                     Req.query.dispi_x_offset == gG7ZcLastDispiX &&
+                     Req.query.dispi_y_offset == gG7ZcLastDispiY &&
+                     W == gG7ZcLastW &&
+                     H == gG7ZcLastH &&
+                     PitchPx == gG7ZcLastPitchPx);
+
+  /* Idle-frame skip: exact same primary slot, fence, generation, pan, and
+   * geometry with !NeedClear -> 0 GPU submit, 0 panel copy. */
+  if (SamePrimaryView &&
+      Probe.gpu_fence_seq == gG7ZcLastFenceSeq &&
+      Probe.gpu_gen_epoch == gG7ZcLastGenEpoch) {
+    gG7ZcIdleSkipped++;
+    return G7_ZC_TRY_SKIPPED;
+  }
+
+  /* Forward Accel2D accumulated vertical dirty rows [MinY, MaxY) on in-place
+   * updates to the same primary surface (peek without consuming until submit
+   * succeeds so errors never drop dirty rows). */
+  if (SamePrimaryView && FirstRow == 0u && EndRow == H) {
+    uint32_t  AccMinY = 0u;
+    uint32_t  AccMaxY = 0u;
+    if (g7_agx_2d_get_dirty_rows (Probe.surf_id, &AccMinY, &AccMaxY, 0u) == 0 &&
+        AccMinY < AccMaxY && AccMaxY <= H) {
+      DirtyFirst = AccMinY;
+      DirtyEnd   = AccMaxY;
+    }
+  }
+
+  UseDirectGop = G7ZeroCopyTryMapGop (Host, M, CpuPixels,
+                                      (uint64_t)H * (uint64_t)PitchPx * UINT64_C (4));
 
   Req.panel_w         = Host->GopW;
   Req.panel_h         = Host->GopH;
   Req.panel_stride_px = Host->FbStride;
   Req.dst_bytes       = (size_t)Host->GopH * (size_t)Host->FbStride * sizeof (uint32_t);
-  Req.dirty_first_row = FirstRow;
-  Req.dirty_end_row   = EndRow;
+  Req.dirty_first_row = DirtyFirst;
+  Req.dirty_end_row   = DirtyEnd;
   Req.cpu_source      = CpuPixels;
   Req.cpu_pitch_px    = PitchPx;
   Req.cpu_src_bytes   = (size_t)H * (size_t)PitchPx * sizeof (uint32_t);
+  Req.dst_gpu_va      = UseDirectGop ? G7_ZC_PRESENT_GOP_DST_VA : G7_ZC_PRESENT_DST_VA;
 
   Rc = g7_zc_present_submit_frame (&gG7ZcState, &gG7ZcOps, &Req, &Out);
   if (Rc == G7_ZC_ERR_SUBMIT) {
+    G7ZeroCopyResetIdleTracker ();
     g7_zc_mark_faulted (&gG7ZcState);
     G7PresentAbort ();
-    return CSM_FALSE;
+    return G7_ZC_TRY_FALLBACK;
   }
   if (Rc != G7_ZC_OK || Out.used_zerocopy == 0u || Out.result_pixels == NULL) {
-    return CSM_FALSE;
+    G7ZeroCopyResetIdleTracker ();
+    return G7_ZC_TRY_FALLBACK;
   }
 
   /* Targeted O(1) spot verification against pool_cpu_ptr (<= 6 cache lines
-   * invalidated via dc ivac — never reads back the full 7.7 MiB primary). */
+   * invalidated via dc ivac — never reads back the full primary). */
   if (Out.pool_cpu_ptr != NULL) {
     int  Vrc = g7_zc_verify_spot_pixels (&Out.uniform.base,
                                          (const uint32_t *)Out.pool_cpu_ptr,
@@ -395,20 +650,41 @@ G7ZeroCopyTryPresentFrame (
                                          NULL,
                                          &BadX, &BadY, &Want, &Got);
     if (Vrc != G7_ZC_OK) {
+      G7ZeroCopyResetIdleTracker ();
       g7_zc_mark_faulted (&gG7ZcState);
       G7PresentAbort ();
-      return CSM_FALSE;
+      return G7_ZC_TRY_FALLBACK;
     }
   }
 
-  G7PresentCopyToGop (Host, &Out.uniform.base, Out.result_pixels,
-                      NeedClear, 0u, Out.uniform.base.dst_width);
+  if (Out.used_direct_gop != 0u) {
+    /* GPU already wrote 30-bit pixels directly into Host->FbBase (panel_us=0). */
+    if (NeedClear) {
+      G7ZeroCopyClearMargins (Host, &Out.uniform.base);
+    }
+    gG7ZcDirectGopFrames++;
+  } else {
+    G7PresentCopyToGop (Host, &Out.uniform.base, Out.result_pixels,
+                        NeedClear, 0u, Out.uniform.base.dst_width);
+  }
+
+  /* Clear accumulated Accel2D dirty rows only after proven retirement + verify. */
+  (void)g7_agx_2d_get_dirty_rows (Probe.surf_id, NULL, NULL, 1u);
+
+  gG7ZcLastValid    = 1u;
+  gG7ZcLastSurfId   = Probe.surf_id;
+  gG7ZcLastFenceSeq = Probe.gpu_fence_seq;
+  gG7ZcLastGenEpoch = Probe.gpu_gen_epoch;
+  gG7ZcLastDispiX   = Req.query.dispi_x_offset;
+  gG7ZcLastDispiY   = Req.query.dispi_y_offset;
+  gG7ZcLastW        = W;
+  gG7ZcLastH        = H;
+  gG7ZcLastPitchPx  = PitchPx;
 
   Host->LastPresentW   = W;
   Host->LastPresentH   = H;
   Host->LastFrameValid = CSM_FALSE;
-  Host->PresentCount++;
-  return CSM_TRUE;
+  return G7_ZC_TRY_PRESENTED;
 }
 
 /* Terminal fault/teardown hook invoked from G7PresentAbort(). */
@@ -420,6 +696,8 @@ G7ZeroCopyAbort (
   if (CsmGetVcpuId () != 0u) {
     return;
   }
+  G7ZeroCopyResetIdleTracker ();
+  gG7ZcGopMapReady = 0u;
   if (M != NULL) {
     CsmDevLock (M);
     M->Vga.G7Accel2d.Caps &= ~G7_2D_CAP_ZEROCOPY_SCANOUT;

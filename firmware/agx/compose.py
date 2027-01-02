@@ -534,6 +534,7 @@ def run_efi_closed_link_probe(
     mode: str,
     *,
     accel2d: bool = False,
+    render3d: bool = False,
 ) -> dict:
     probe_obj = work_dir / "g7_agx_efi_link_probe.obj"
     efi_path = work_dir / "g7_agx_link_probe.efi"
@@ -550,6 +551,8 @@ def run_efi_closed_link_probe(
         *TARGET_CFLAGS,
         f"-DG7_AGX_MODE={mode_id}",
         *(("-DG7_ACCEL2D=1",) if accel2d else ()),
+        *(("-mgeneral-regs-only", "-DG7_RENDER3D=1", "-I", str(HERE / "render"),
+           "-I", str(GLASS7_ROOT / "drivers/graphics/wddm")) if render3d else ()),
         "-I", str(HERE / "include/freestanding"),
         "-I", str(HERE / "include"),
         "-I", str(core_dir),
@@ -660,6 +663,24 @@ def run_efi_closed_link_probe(
             "g7_2d_sync",
             "g7_2d_close",
         ])
+    if render3d:
+        required.extend([
+            "g7_agx_3d_open",
+            "g7_agx_3d_submit_batch",
+            "g7_agx_3d_reset_soft",
+            "g7_agx_3d_is_faulted",
+            "g7_agx_3d_close",
+            "g7_render3d_open",
+            "g7_render3d_submit_batch",
+            "g7_render3d_reset",
+            "g7_render3d_close",
+            "g7_3d_ail_compute_layout",
+            "g7_3d_shader_cache_init",
+            "g7_3d_shader_cache_get_or_compile",
+            "g7_3d_agx_compile_sm2",
+            "g7_agx3b_begin",
+            "g7_agx3b_finish",
+        ])
     missing = [
         sym for sym in required
         if not re.search(rf"(?<![A-Za-z0-9_]){re.escape(sym)}(?![A-Za-z0-9_])", map_text)
@@ -747,9 +768,11 @@ def build_agx_library(
     def compile_one(src: Path, extra_flags: tuple[str, ...] = ()) -> Path:
         obj = obj_dir / (src.stem + ".obj")
         dep = dep_dir / (src.stem + ".d")
+        r3d_no_fp = ("-mgeneral-regs-only",) if render3d else ()
         cmd = [
             tools["clang"],
             *TARGET_CFLAGS,
+            *r3d_no_fp,
             *extra_flags,
             *(arg for p in base_inc for arg in ("-I", str(p))),
             "-MMD",
@@ -795,8 +818,26 @@ def build_agx_library(
     if zerocopy:
         compile_one(HERE / "present/g7_zerocopy_present.c")
     if render3d:
-        compile_one(HERE / "render/g7_render3d_encode.c")
-        compile_one(HERE / "render/g7_render3d_submit.c")
+        required_r3d = (
+            "render/g7_render3d_shaders.h",
+            "render/g7_3d_ail.c",
+            "render/g7_3d_agx3b_emit.c",
+            "render/g7_3d_agx_shader.c",
+            "render/g7_render3d_encode.c",
+            "render/g7_render3d_submit.c",
+        )
+        for rel in required_r3d:
+            if not (HERE / rel).is_file():
+                fail(f"missing required render3d file: {HERE / rel}")
+        r3d_cflags = (
+            "-DG7_3D_HAS_SHADER_BUNDLE=1",
+            "-DG7_3D_HAS_RUNTIME_SHADER=1",
+        )
+        compile_one(HERE / "render/g7_3d_ail.c")
+        compile_one(HERE / "render/g7_3d_agx3b_emit.c")
+        compile_one(HERE / "render/g7_3d_agx_shader.c")
+        compile_one(HERE / "render/g7_render3d_encode.c", r3d_cflags)
+        compile_one(HERE / "render/g7_render3d_submit.c", r3d_cflags)
 
     # Desktop composition has its own RAM-only admission and cannot be
     # selected through the single-CPU pre-guest self-test interface.
@@ -811,7 +852,8 @@ def build_agx_library(
         ("-march=armv8.5-a", f"-DG7_AGX_MODE={mode_id}",
          *(("-DG7_PINNED_SM2=1",) if sm2_pin else ()),
          *(("-DG7_ACCEL2D=1",) if accel2d else ()),
-         *(("-DG7_ZEROCOPY_SCANOUT=1",) if zerocopy else ())),
+         *(("-DG7_ZEROCOPY_SCANOUT=1",) if zerocopy else ()),
+         *(("-DG7_RENDER3D=1", "-DG7_3D_HAS_SHADER_BUNDLE=1", "-DG7_3D_HAS_RUNTIME_SHADER=1") if render3d else ())),
     )
 
     for rel in LIBC_SOURCES:
@@ -824,7 +866,8 @@ def build_agx_library(
     os.chmod(lib_path, 0o600)
 
     efi_probe = run_efi_closed_link_probe(
-        tools, lib_path, core_dir, work_dir, mode, accel2d=accel2d,
+        tools, lib_path, core_dir, work_dir, mode,
+        accel2d=accel2d, render3d=render3d,
     )
 
     lib_meta = {
@@ -841,7 +884,7 @@ def build_agx_library(
 
 
 def patch_inf(inf_src: Path, inf_dst: Path, *, accel2d: bool = False,
-              zerocopy: bool = False) -> None:
+              zerocopy: bool = False, render3d: bool = False) -> None:
     text = inf_src.read_text(encoding="utf-8")
     if "G7Agx.lib" in text:
         fail("AuroraCsm.inf already links G7Agx.lib")
@@ -850,6 +893,8 @@ def patch_inf(inf_src: Path, inf_dst: Path, *, accel2d: bool = False,
         extra_cc += " -DG7_ACCEL2D"
     if zerocopy:
         extra_cc += " -DG7_ZEROCOPY_SCANOUT"
+    if render3d:
+        extra_cc += " -DG7_RENDER3D"
     text = replace_exact(
         text,
         "  CLANGPDB:*_*_AARCH64_CC_FLAGS = -O3 -Wno-unused-function -Wno-unused-variable",

@@ -30,19 +30,20 @@ extern "C" {
 #endif
 
 /* Private allocator roles for ops->allocate (never exposed to guest or AGX). */
-#define G7_2D_MEM_POOL      UINT32_C(0x47373250) /* "G72P": 64 MiB cached GPU surface pool */
-#define G7_2D_MEM_SCRATCH   UINT32_C(0x47373253) /* "G72S": 16 MiB GPU scratch slot */
+#define G7_2D_MEM_POOL      UINT32_C(0x47373250) /* "G72P": 128 MiB cached GPU surface pool */
+#define G7_2D_MEM_SCRATCH   UINT32_C(0x47373253) /* "G72S":  32 MiB GPU scratch slot */
 
 /* Fixed GPU VA spans inside VM_present's 42/42 user UAT (strictly disjoint from
- * g7_present's 0x40..0x60 / 0x100_0000_0000 / 0x100_0010_0000 and KMD holes). */
+ * g7_present's 0x40..0x60 / 0x100_0000_0000 / 0x100_0010_0000, Render3D at
+ * 0x44_0000_0000, G7P_GOP_DST_VA at 0x46_0000_0000, and KMD holes). */
 #define G7_2D_DESC_VA       UINT64_C(0x4200000000) /* 256 KiB (512 * 512B), GPU-RO */
 #define G7_2D_DESC_SIZE     UINT64_C(0x00040000)
 #define G7_2D_CDM_VA        UINT64_C(0x4200100000) /*  64 KiB multi-op HAL200 CDM, GPU-RO */
 #define G7_2D_CDM_SIZE      UINT64_C(0x00010000)
-#define G7_2D_SCRATCH_VA    UINT64_C(0x4202000000) /*  16 MiB staging slot, GPU-RW */
-#define G7_2D_SCRATCH_SIZE  UINT64_C(0x01000000)
-#define G7_2D_POOL_VA       UINT64_C(0x4204000000) /*  64 MiB surface pool, GPU-RW */
-#define G7_2D_POOL_SIZE     UINT64_C(0x04000000)
+#define G7_2D_SCRATCH_VA    UINT64_C(0x4201000000) /*  32 MiB staging slot, GPU-RW */
+#define G7_2D_SCRATCH_SIZE  UINT64_C(0x02000000)
+#define G7_2D_POOL_VA       UINT64_C(0x4204000000) /* 128 MiB surface pool, GPU-RW */
+#define G7_2D_POOL_SIZE     UINT64_C(0x08000000)
 #define G7_2D_USC_CODE_VA   UINT64_C(0x10000200000) /*  64 KiB AGX3B shader containers, GPU-RO */
 #define G7_2D_USC_CODE_SIZE UINT64_C(0x00010000)
 #define G7_2D_IOTO_VA       UINT64_C(0x10000300000) /* 128 KiB (512 * 256B IOTO), GPU-RO */
@@ -185,6 +186,15 @@ uint64_t g7_2d_last_fence_seq(void);
 uint32_t g7_2d_get_last_vram_dsts(uint32_t *surf_ids_out,
                                   uint32_t max_out,
                                   uint64_t *fence_seq_out);
+
+/* Query (and optionally clear when consume != 0) the accumulated vertical
+ * dirty source row span [min_y, max_y) written by retired GPU batches to
+ * resident surface surf_id. Returns 0 when a valid non-empty dirty span is
+ * available, or -1 if the surface is unknown/non-resident/empty. */
+int g7_2d_get_dirty_rows(uint32_t surf_id,
+                         uint32_t *min_y_out,
+                         uint32_t *max_y_out,
+                         uint32_t consume);
 
 #ifdef G7P_HOST_TEST_RESET
 /* Host-only offline test harness helper; never compiled into UEFI builds. */

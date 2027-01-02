@@ -46,23 +46,24 @@ extern "C" {
 #define G7_ZC_ZERO_PAGE_VA             UINT64_C(0x100000000)   /* Unmapped guard VA */
 #define G7_ZC_PRESENT_PARAMS_VA        UINT64_C(0x4000000000)  /* 16 KiB uniform page */
 #define G7_ZC_PRESENT_CDM_VA           UINT64_C(0x4000100000)  /* 16 KiB CDM page */
-#define G7_ZC_PRESENT_SRC_FALLBACK_VA  UINT64_C(0x5000000000)  /* 12 MiB CPU staging VA */
-#define G7_ZC_PRESENT_SRC_FALLBACK_SZ  UINT64_C(0x00c00000)
+#define G7_ZC_PRESENT_GOP_DST_VA       UINT64_C(0x4600000000)  /* <= 36 MiB direct GOP VA */
+#define G7_ZC_PRESENT_SRC_FALLBACK_VA  UINT64_C(0x5000000000)  /* 36 MiB CPU staging VA */
+#define G7_ZC_PRESENT_SRC_FALLBACK_SZ  UINT64_C(0x02400000)
 #define G7_ZC_PRESENT_DST_VA           UINT64_C(0x6000000000)  /* 36 MiB 30-bit dst VA */
 #define G7_ZC_PRESENT_DST_SZ           (UINT64_C(4) * 4096u * 2304u)
-#define G7_ZC_POOL_VA_BASE             UINT64_C(0x4204000000)  /* accel2d 64 MiB pool */
-#define G7_ZC_POOL_VA_SIZE             UINT64_C(0x04000000)
-#define G7_ZC_POOL_PAGES               UINT32_C(4096)
+#define G7_ZC_POOL_VA_BASE             UINT64_C(0x4204000000)  /* accel2d 128 MiB pool */
+#define G7_ZC_POOL_VA_SIZE             UINT64_C(0x08000000)
+#define G7_ZC_POOL_PAGES               UINT32_C(8192)
 #define G7_ZC_CDM_BARRIER_STRONG_WIDE  UINT32_C(0x600215fe)
 
 /* Surface / scanout geometry caps matching g7_present_submit & accel2d_abi. */
 #define G7_ZC_MAX_PRIMARY_SLOTS        4u
-#define G7_ZC_MAX_SRC_WIDTH            UINT32_C(2048)
-#define G7_ZC_MAX_SRC_HEIGHT           UINT32_C(1536)
-#define G7_ZC_MAX_SRC_PITCH_PX         UINT32_C(2048)
+#define G7_ZC_MAX_SRC_WIDTH            UINT32_C(4096)
+#define G7_ZC_MAX_SRC_HEIGHT           UINT32_C(2304)
+#define G7_ZC_MAX_SRC_PITCH_PX         UINT32_C(4096)
 #define G7_ZC_MAX_DST_PITCH_PX         UINT32_C(4096)
 #define G7_ZC_MAX_DST_HEIGHT           UINT32_C(2304)
-#define G7_ZC_MAX_SURF_BYTES           UINT64_C(0x01000000)
+#define G7_ZC_MAX_SURF_BYTES           UINT64_C(0x02000000)
 
 /* Supported 32-bpp primary pixel formats (matching G7_2D_FMT_* in accel2d_abi.h).
  * G7_ZC_FMT_ANY_32BPP_BGRX is query-only (for VBE 32-bpp scanout, which accepts
@@ -76,6 +77,7 @@ extern "C" {
 #define G7_ZC_UNIFORM_FLAG_PRE_BARRIER  (UINT32_C(1) << 1)
 #define G7_ZC_UNIFORM_FLAG_PADDED_PITCH (UINT32_C(1) << 2)
 #define G7_ZC_UNIFORM_FLAG_CLAMPED_BAND (UINT32_C(1) << 3)
+#define G7_ZC_UNIFORM_FLAG_DIRECT_GOP   (UINT32_C(1) << 4)
 
 enum g7_zc_result {
     G7_ZC_OK              =  0,
@@ -249,10 +251,12 @@ struct g7_zc_present_request {
     const uint32_t *cpu_source;      /* Guest/snapshot CPU source for fallback */
     uint32_t        cpu_pitch_px;    /* Pitch in pixels of cpu_source (0 => pitch/4) */
     size_t          cpu_src_bytes;   /* Valid byte length of cpu_source */
+    uint64_t        dst_gpu_va;      /* 0 or G7_ZC_PRESENT_DST_VA, or G7_ZC_PRESENT_GOP_DST_VA */
 };
 
 struct g7_zc_present_outcome {
     uint32_t used_zerocopy;          /* 1 = zero-copy GPU path, 0 = CPU fallback */
+    uint32_t used_direct_gop;        /* 1 = wrote directly to G7_ZC_PRESENT_GOP_DST_VA */
     uint32_t reason;                 /* enum g7_zc_source_reason */
     uint32_t bound_surf_id;
     uint32_t clamped_first_row;
@@ -267,6 +271,7 @@ struct g7_zc_present_outcome {
 
 struct g7_zc_stats {
     uint64_t zc_frames;
+    uint64_t direct_gop_frames;
     uint64_t cpu_fallback_frames;
     uint64_t bytes_saved;
     uint64_t readback_bytes_saved;

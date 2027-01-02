@@ -27,7 +27,7 @@ static BOOLEAN valid_surface(const SURFACE *s) {
 #ifdef G7_LAB_TRIANGLE
     if (s->type == G7_KMD_STDALLOC_3D_APERTURE) {
         if (!s->width || !s->height || !s->pitch ||
-            !s->usage || s->usage > 16u * 1024 * 1024)
+            !s->usage || s->usage > 64u * 1024 * 1024)
             return FALSE;
         return TRUE;
     }
@@ -37,7 +37,7 @@ static BOOLEAN valid_surface(const SURFACE *s) {
         return FALSE;
     if (s->format != D3DDDIFMT_X8R8G8B8 && s->format != D3DDDIFMT_A8R8G8B8)
         return FALSE;
-    return s->pitch == s->width * 4 && (UINT64)s->height * s->pitch <= 16u * 1024 * 1024;
+    return s->pitch == s->width * 4 && (UINT64)s->height * s->pitch <= 64u * 1024 * 1024;
 }
 static NTSTATUS
 G7GetStandardAllocationDriverData(IN_CONST_HANDLE ctx,

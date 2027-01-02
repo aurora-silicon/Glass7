@@ -34,6 +34,26 @@ enum g7_agx_qualification {
     G7_AGX_QUAL_QUALIFIED = 1
 };
 
+enum g7_agx_isa_rev {
+    G7_AGX_ISA_AGX2  = 0, /* M1/M2 (G13/G14) */
+    G7_AGX_ISA_AGX3B = 1, /* M3/M4 (G15/G16/G17P) */
+    G7_AGX_ISA_AGX3C = 2, /* M5 (G17G/S/C/D) */
+    G7_AGX_ISA_AGX3D = 3  /* M6 (G18G) */
+};
+
+/* Per-SoC read-only Render3D Hardware Abstraction Layer descriptor covering M1-M6. */
+typedef struct g7_agx_render3d_hal {
+    uint32_t chip_id;
+    uint8_t  desc_gen;             /* 7 (M1), 8 (M2), 9 (M3/M4), 10 (M5/M6) */
+    uint8_t  isa_rev;              /* enum g7_agx_isa_rev */
+    uint8_t  zls_pixel_bits;       /* 15 (M1-M4) or 16 (M5-M6) */
+    uint8_t  tex_tiled_layout_val; /* 1 (AGX_LAYOUT_TWIDDLED on M1/M2) or 2 (AGX_LAYOUT_GPU on M3-M6) */
+    uint32_t container_lead_size;  /* 0 (AGX2) or 0x340 (AGX3B/3C/3D) */
+    uint32_t vdm_barrier_word;     /* 0x21000960 (G15S/G15C/G16G) or 0x21000968 (others) */
+    uint8_t  needs_uat_clean;      /* 1 = dc cvac required, 0 = coherent UAT (M5 base/M6) */
+    uint8_t  pad[3];
+} g7_agx_render3d_hal_t;
+
 struct g7_agx_soc_desc {
     const char *slug;
     const char *soc_name;
@@ -73,6 +93,10 @@ const struct g7_agx_soc_desc *g7_agx_soc_lookup(uint32_t chip_id, uint32_t board
 /* Introspection helpers for host verification and diagnostics. */
 size_t g7_agx_soc_count(void);
 const struct g7_agx_soc_desc *g7_agx_soc_at(size_t index);
+
+/* Look up read-only Render3D v2 HAL parameters for an M1-M6 chip_id.
+ * Returns NULL fail-closed on unknown chip_id. */
+const g7_agx_render3d_hal_t *g7_agx_soc_render3d_hal(uint32_t chip_id);
 
 /* Generic multi-SoC resource admission check.
  * Dynamically validates identity, SGX/ASC/ASC1 MMIO bounds, 16-KiB alignment,

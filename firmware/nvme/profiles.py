@@ -7,13 +7,14 @@ OPTIONS = {
     "--trial-timing": "measure elapsed cooling, display and I/O time",
     "--trial-console": "use the dedicated USB COM1 console and RAM-only guest writes",
     "--fine-timer": "experimental 1 ms EFI timer tick during Windows",
-    "--adaptive-cooling": "use a 1 ms minimum wait on verified cool samples",
+    "--adaptive-cooling": "remove the cooling wait floor on verified cool samples (< 75 C)",
     "--live-control": "connect the paired maintenance client to the installed Windows COM1 port",
     "--live-status": "publish transmit-only USB counters on the installed desktop",
     "--worker-wake": "reserve idle CPU grants for a mid-window wakeup",
     "--ide-only": "present the Windows disk only on its PIIX IDE controller",
     "--fast-display": "experimental NEON updates for native display output",
     "--accel2d": "experimental BAR2 +0x610..+0x63C GPU 2D/Quad/Blur8 compute offload",
+    "--render3d": "experimental BAR2 +0x640..+0x67C Native AGX Render3D v2 ('G73D') offload",
 }
 
 FEATURE_OPTIONS = {
@@ -82,6 +83,15 @@ def validate_options(parser, args):
                 not (args.trial_console or args.live_status)):
             parser.error(
                 "--accel2d requires --agx-present --adaptive-cooling --wddm-irq "
+                "with either --trial-console or --live-status and excludes "
+                "--fast-display"
+            )
+    if args.render3d:
+        if (not args.wddm_irq or not args.agx_present or args.fast_display or
+                not args.adaptive_cooling or
+                not (args.trial_console or args.live_status)):
+            parser.error(
+                "--render3d requires --agx-present --adaptive-cooling --wddm-irq "
                 "with either --trial-console or --live-status and excludes "
                 "--fast-display"
             )

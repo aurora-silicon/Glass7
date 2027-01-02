@@ -202,9 +202,43 @@ def triangle_evidence(lines, log, physical, require_queue=False, require_sm2=Fal
                 verified_draws=len(events), draws=results, **sm2, **({"queue": queue} if queue else {}))
 
 
+def render3d_evidence(lines, log):
+    """Verify native G15C Render3D v2 firmware setup, submission counters, and teardown."""
+    ready = re.search(rb"\[G7AGX\] render3d-ready ([0-9A-F]+) ([0-9A-F]+) ([0-9A-F]+)\r?\n", log)
+    require(ready and int(ready[3], 16) == 0, "missing clean [G7AGX] render3d-ready")
+    stats = re.findall(
+        rb"\[G73D\] batches=(\d+) draws=(\d+) faults=(\d+) err=(\d+) gpu_us=(\d+)\r?\n", log
+    )
+    require(stats, "missing [G73D] summary record")
+    require(all(int(f) == 0 and int(e) == 0 for _, _, f, e, _ in stats),
+            "render3d reported non-zero faults or errors")
+    batches, draws, faults, err, gpu_us = (int(x) for x in stats[-1])
+    require(batches > 0 and draws > 0 and faults == 0 and err == 0,
+            f"render3d counters failed: batches={batches} draws={draws} faults={faults} err={err}")
+    require(b"[G7AGX] power-off 0 0 0" in log, "missing clean [G7AGX] power-off 0 0 0")
+    info = dict(
+        renderer="g15c-render3d-v2",
+        caps=f"0x{int(ready[1], 16):X}",
+        version=f"0x{int(ready[2], 16):X}",
+        batches=batches,
+        draws=draws,
+        faults=faults,
+        err=err,
+        gpu_us=gpu_us,
+    )
+    bench_end = [row for row in lines if row.startswith("G73DBENCH end ")]
+    if bench_end:
+        info["g73dbench_ok"] = ("ok=1" in bench_end[-1].split() and "rc=0" in bench_end[-1].split())
+    ogl_res = [row for row in lines if row.startswith("[G7OGL] result=")]
+    if ogl_res:
+        info["g7ogl_pass"] = (ogl_res[-1] == "[G7OGL] result=PASS")
+    return info
+
+
 def check(guest, bench=None, board=None, previous=None, *, native=False, require_queue=False,
-          combined=False, require_sm2=False):
-    require_queue = require_queue or require_sm2
+          combined=False, require_sm2=False, require_render3d=False):
+    if not require_render3d:
+        require_queue = require_queue or require_sm2
     native = native or require_queue or combined
     raw = guest.read_bytes()
     lines = [line.strip() for line in raw.decode("ascii").splitlines()]
@@ -215,6 +249,8 @@ def check(guest, bench=None, board=None, previous=None, *, native=False, require
 
     width, height = number("disp_w"), number("disp_h")
     require((width, height) in ((800, 600), (1728, 1117)), "unexpected mode")
+    vram_mb = number("vram_mb")
+    require(vram_mb in (16, 32, 64, 128, 256), f"unexpected vram_mb={vram_mb}")
     mode = f"{width}x{height}".encode()
     points, code = number("READBACK_POINTS_PASSED"), number("READBACK_EXIT")
     require(points <= 5, "invalid readback count")
@@ -225,7 +261,7 @@ def check(guest, bench=None, board=None, previous=None, *, native=False, require
         "GLASS7_RUN_BEGIN", "G7W11 begin", "os_maj=6", "os_min=1", "os_bld=7601",
         "rdp=0", "safe=0", "disp_ok=1", f"disp_w={width}", f"disp_h={height}", "disp_bpp=32",
         "open_ok=1", "ver_nt=0x00000000", "wddm_11=1", "pci_bdf=0x00000200",
-        "vram_mb=16", "wddm_done=1", "G7W11 shell=1", f"LIVE_W={width}", f"LIVE_H={height}",
+        f"vram_mb={vram_mb}", "wddm_done=1", "G7W11 shell=1", f"LIVE_W={width}", f"LIVE_H={height}",
         "LIVE_BPP=32", f"READBACK_POINTS_PASSED={points}", "READBACK_POINTS_TOTAL=5",
         f"READBACK_EXIT={code}", outcome, "wddm_detected=1", "probe_complete=1",
         "G7W11 end kmt_exit=0", "GLASS7_RUN_END RC=0",
@@ -250,7 +286,8 @@ def check(guest, bench=None, board=None, previous=None, *, native=False, require
     glass = [x for x in lines if x.startswith("G7GLASS ")]
     require(len(glass) == 1 and re.search(r" verified=[01]$", glass[0]), "missing glass probe")
     result = dict(schema="glass7.wddm11.v1", backend="guest-only", os_build=7601,
-                  wddm_version=1105, mode=[width, height, 32], shell=True, readback_points=points,
+                  wddm_version=1105, mode=[width, height, 32], vram_mb=vram_mb,
+                  shell=True, readback_points=points,
                   readback_exit=code, passed=drawing,
                   d3d9_hal=flag("d3d9_hal_ok"), d3d9ex=flag("d3d9ex_ok"),
                   glass_verified=glass[0].endswith("verified=1"),
@@ -316,7 +353,9 @@ def check(guest, bench=None, board=None, previous=None, *, native=False, require
                     all(value in rows[0].split() for value in expected))
 
         details["streamed"] = (
-            streamed("kmt", "umd9=g7umd.dll", "wddm=1105") and
+            streamed("kmt", "umd9=g7umd.dll", "wddm=1105", f"vram_mb={vram_mb}") and
+            (not any(line.startswith("D3DCHECK dxgi ") for line in lines) or
+             streamed("dxgi", f"vram_mb={vram_mb}")) and
             streamed("d3d9_dll", "origin=system") and
             streamed("d3d9_drv", "drv=g7umd.dll") and
             streamed("d3d9ex_id", "luid_nz=1", "luid_match=1") and
@@ -430,18 +469,25 @@ def check(guest, bench=None, board=None, previous=None, *, native=False, require
             from verify_trial_receipt import verify_receipt
             report = verify_receipt(board, previous, profile="combined", require_d3d_pair=True)
             result["combined"] = report["combined"]
-        if not native or combined:
+        if require_render3d:
+            result["render3d"] = render3d_evidence(lines, data)
+        if not native or combined or require_render3d:
             frames = re.findall(rb"\[G7GPU\] \w+ frames=(\d+) .*?verified=(\d+) src=" + mode + rb"\(", data)
             require(frames and int(frames[-1][1]) > 0, "no checked presentation in the guest mode")
             result.update(frames=int(frames[-1][0]), verified=int(frames[-1][1]))
     if combined:
         require(board, "combined mode requires a physical RAM receipt")
+    if require_render3d:
+        require(board, "render3d mode requires a physical RAM receipt")
     if native:
         require(board or bench, "native results require a board or Metal log")
         result["triangles"] = triangle_evidence(lines, data, bool(board), require_queue or combined, require_sm2)
         result["passed"] &= result.get("direct3d", {}).get("shader_verified", False)
         if require_sm2:
             result["passed"] &= result.get("direct3d", {}).get("hwvp_verified", False)
+    elif require_sm2 and require_render3d:
+        result["passed"] &= (result.get("direct3d", {}).get("shader_verified", False) and
+                             result.get("direct3d", {}).get("hwvp_verified", False))
     return result
 
 
@@ -474,6 +520,8 @@ if __name__ == "__main__":
                         help="require verified batched native queue submissions")
     parser.add_argument("--require-combined", action="store_true",
                         help="require physical GPU queue and verified desktop conversion in the same boot")
+    parser.add_argument("--require-render3d", action="store_true",
+                        help="require physical G15C Render3D v2 init, zero-fault draw counters, and verified desktop conversion")
     parser.add_argument("--require-packed", action="store_true", help="require packed input and bilinear stretch readbacks")
     parser.add_argument("--require-eight", action="store_true", help="require all eight texture stages and samplers")
     parser.add_argument("--require-stress", action="store_true",
@@ -487,13 +535,14 @@ if __name__ == "__main__":
     try:
         result = check(args.guest, args.bench, args.board, args.previous, native=args.require_native,
                        require_queue=args.require_queue, combined=args.require_combined,
-                       require_sm2=args.require_sm2 or (args.require_translation and bool(args.bench or args.board)))
+                       require_sm2=args.require_sm2 or (args.require_translation and not args.require_render3d and bool(args.bench or args.board)),
+                       require_render3d=args.require_render3d)
         if args.require_aniso:
             result["passed"] &= result.get("direct3d", {}).get("aniso_verified", False)
         if args.require_translation:
             direct = result.get("direct3d", {})
             result["passed"] &= direct.get("hwvp_verified", False) and direct.get("translated", False)
-            if args.bench or args.board:
+            if (args.bench or args.board) and not args.require_render3d:
                 result["passed"] &= len(result.get("triangles", {}).get("translated", [])) == 2
         if args.require_hwvp:
             result["passed"] &= result.get("direct3d", {}).get("hwvp_verified", False)

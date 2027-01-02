@@ -108,12 +108,14 @@ static const uint32_t g_vs20_cube[] = {
     0x0000FFFFu  /* end */
 };
 
-/* vs_2_0: clip-space mad transform oPos = v0 * c0 + c1; oD0 = v1 */
+/* vs_2_0: clip-space transform oPos = v0 * c0 + c1; oD0 = v1
+ * (split into mul + add: D3D9 vs_2_0 forbids reading two distinct c# regs per instruction) */
 static const uint32_t g_vs20_col[] = {
     0xFFFE0200u, /* vs_2_0 */
     0x0200001Fu, 0x80000000u, 0x900F0000u, /* dcl_position v0 */
     0x0200001Fu, 0x8000000Au, 0x900F0001u, /* dcl_color    v1 */
-    0x04000004u, 0xC00F0000u, 0x90E40000u, 0xA0E40000u, 0xA0E40001u, /* mad oPos, v0, c0, c1 */
+    0x03000005u, 0x800F0000u, 0x90E40000u, 0xA0E40000u, /* mul r0, v0, c0 */
+    0x03000002u, 0xC00F0000u, 0x80E40000u, 0xA0E40001u, /* add oPos, r0, c1 */
     0x02000001u, 0xD00F0000u, 0x90E40001u, /* mov oD0, v1 */
     0x0000FFFFu  /* end */
 };
@@ -161,23 +163,25 @@ static const uint32_t g_ps20_cubemap[] = {
     0x0000FFFFu  /* end */
 };
 
-/* vs_3_0: SM 3.0 dynamic-constant vertex shader */
+/* vs_3_0: SM 3.0 dynamic-constant vertex shader (1 c# read per instruction) */
 static const uint32_t g_vs30_dyn[] = {
     0xFFFE0300u, /* vs_3_0 */
     0x0200001Fu, 0x80000000u, 0x900F0000u, /* dcl_position v0 */
     0x0200001Fu, 0x8000000Au, 0x900F0001u, /* dcl_color    v1 */
     0x0200001Fu, 0x80000000u, 0xE00F0000u, /* dcl_position o0 */
     0x0200001Fu, 0x8000000Au, 0xE00F0001u, /* dcl_color    o1 */
-    0x04000004u, 0xE00F0000u, 0x90E40000u, 0xA0E40000u, 0xA0E40001u, /* mad o0, v0, c0, c1 */
+    0x03000005u, 0x800F0000u, 0x90E40000u, 0xA0E40000u, /* mul r0, v0, c0 */
+    0x03000002u, 0xE00F0000u, 0x80E40000u, 0xA0E40001u, /* add o0, r0, c1 */
     0x02000001u, 0xE00F0001u, 0x90E40001u, /* mov o1, v1 */
     0x0000FFFFu  /* end */
 };
 
-/* ps_3_0: SM 3.0 dynamic-constant pixel shader */
+/* ps_3_0: SM 3.0 dynamic-constant pixel shader (1 c# read per instruction) */
 static const uint32_t g_ps30_dyn[] = {
     0xFFFF0300u, /* ps_3_0 */
     0x0200001Fu, 0x8000000Au, 0x900F0000u, /* dcl_color v0 */
-    0x04000004u, 0x800F0000u, 0x90E40000u, 0xA0E40000u, 0xA0E40001u, /* mad r0, v0, c0, c1 */
+    0x03000005u, 0x800F0000u, 0x90E40000u, 0xA0E40000u, /* mul r0, v0, c0 */
+    0x03000002u, 0x800F0000u, 0x80E40000u, 0xA0E40001u, /* add r0, r0, c1 */
     0x02000001u, 0x800F0800u, 0x80E40000u, /* mov oC0, r0 */
     0x0000FFFFu  /* end */
 };
@@ -545,46 +549,66 @@ static uint32_t bench_checksum_rect(IDirect3DDevice9Ex *dev,
     return hash;
 }
 
-static void bench_fill_textures(IDirect3DTexture9 *tex_dxt1,
+static void bench_fill_textures(IDirect3DDevice9Ex *dev,
+                                IDirect3DTexture9 *tex_dxt1,
                                 IDirect3DTexture9 *tex_bgra,
                                 IDirect3DCubeTexture9 *tex_cube) {
     D3DLOCKED_RECT lr;
-    /* 64x64 DXT1 (16x16 blocks, 8 bytes/block): crisp asymmetric RGB565 checkerboard */
-    if (tex_dxt1 && SUCCEEDED(IDirect3DTexture9_LockRect(tex_dxt1, 0u, &lr, NULL, 0u))) {
-        uint8_t *base = (uint8_t *)lr.pBits;
-        for (uint32_t by = 0u; by < 16u; ++by) {
-            uint8_t *row = base + (size_t)by * (size_t)lr.Pitch;
-            for (uint32_t bx = 0u; bx < 16u; ++bx) {
-                uint8_t *blk = row + bx * 8u;
-                uint16_t c0 = ((bx ^ by) & 1u) ? 0xF800u : 0x07E0u; /* Red or Green */
-                uint16_t c1 = ((bx + by) & 1u) ? 0x001Fu : 0xFFE0u; /* Blue or Yellow */
-                if (c0 < c1) { uint16_t t = c0; c0 = c1; c1 = t; }
-                blk[0] = (uint8_t)(c0 & 0xFFu);
-                blk[1] = (uint8_t)(c0 >> 8u);
-                blk[2] = (uint8_t)(c1 & 0xFFu);
-                blk[3] = (uint8_t)(c1 >> 8u);
-                blk[4] = 0x55u;
-                blk[5] = 0xAAu;
-                blk[6] = 0x1Bu;
-                blk[7] = 0xE4u;
+    /* Upload via D3DPOOL_SYSTEMMEM staging + UpdateTexture: D3D9Ex forbids LockRect
+     * directly on non-dynamic D3DPOOL_DEFAULT textures. */
+    if (tex_dxt1) {
+        IDirect3DTexture9 *sys_dxt1 = NULL;
+        if (SUCCEEDED(IDirect3DDevice9Ex_CreateTexture(dev, 64u, 64u, 1u, 0u, D3DFMT_DXT1,
+                                                       D3DPOOL_SYSTEMMEM, &sys_dxt1, NULL))) {
+            if (SUCCEEDED(IDirect3DTexture9_LockRect(sys_dxt1, 0u, &lr, NULL, 0u))) {
+                uint8_t *base = (uint8_t *)lr.pBits;
+                for (uint32_t by = 0u; by < 16u; ++by) {
+                    uint8_t *row = base + (size_t)by * (size_t)lr.Pitch;
+                    for (uint32_t bx = 0u; bx < 16u; ++bx) {
+                        uint8_t *blk = row + bx * 8u;
+                        uint16_t c0 = ((bx ^ by) & 1u) ? 0xF800u : 0x07E0u; /* Red or Green */
+                        uint16_t c1 = ((bx + by) & 1u) ? 0x001Fu : 0xFFE0u; /* Blue or Yellow */
+                        if (c0 < c1) { uint16_t t = c0; c0 = c1; c1 = t; }
+                        blk[0] = (uint8_t)(c0 & 0xFFu);
+                        blk[1] = (uint8_t)(c0 >> 8u);
+                        blk[2] = (uint8_t)(c1 & 0xFFu);
+                        blk[3] = (uint8_t)(c1 >> 8u);
+                        blk[4] = 0x55u;
+                        blk[5] = 0xAAu;
+                        blk[6] = 0x1Bu;
+                        blk[7] = 0xE4u;
+                    }
+                }
+                IDirect3DTexture9_UnlockRect(sys_dxt1, 0u);
+                (void)IDirect3DDevice9Ex_UpdateTexture(dev, (IDirect3DBaseTexture9 *)sys_dxt1,
+                                                       (IDirect3DBaseTexture9 *)tex_dxt1);
             }
+            IDirect3DTexture9_Release(sys_dxt1);
         }
-        IDirect3DTexture9_UnlockRect(tex_dxt1, 0u);
     }
 
     /* 64x64 BGRA8 high-contrast diagonal stripes */
-    if (tex_bgra && SUCCEEDED(IDirect3DTexture9_LockRect(tex_bgra, 0u, &lr, NULL, 0u))) {
-        uint8_t *base = (uint8_t *)lr.pBits;
-        for (uint32_t y = 0u; y < 64u; ++y) {
-            uint32_t *row = (uint32_t *)(base + (size_t)y * (size_t)lr.Pitch);
-            for (uint32_t x = 0u; x < 64u; ++x) {
-                uint32_t r = (x * 4u) & 0xFFu;
-                uint32_t g = (y * 4u) & 0xFFu;
-                uint32_t b = (((x ^ y) & 16u) ? 220u : 40u);
-                row[x] = 0xFF000000u | (r << 16u) | (g << 8u) | b;
+    if (tex_bgra) {
+        IDirect3DTexture9 *sys_bgra = NULL;
+        if (SUCCEEDED(IDirect3DDevice9Ex_CreateTexture(dev, 64u, 64u, 1u, 0u, D3DFMT_A8R8G8B8,
+                                                       D3DPOOL_SYSTEMMEM, &sys_bgra, NULL))) {
+            if (SUCCEEDED(IDirect3DTexture9_LockRect(sys_bgra, 0u, &lr, NULL, 0u))) {
+                uint8_t *base = (uint8_t *)lr.pBits;
+                for (uint32_t y = 0u; y < 64u; ++y) {
+                    uint32_t *row = (uint32_t *)(base + (size_t)y * (size_t)lr.Pitch);
+                    for (uint32_t x = 0u; x < 64u; ++x) {
+                        uint32_t r = (x * 4u) & 0xFFu;
+                        uint32_t g = (y * 4u) & 0xFFu;
+                        uint32_t b = (((x ^ y) & 16u) ? 220u : 40u);
+                        row[x] = 0xFF000000u | (r << 16u) | (g << 8u) | b;
+                    }
+                }
+                IDirect3DTexture9_UnlockRect(sys_bgra, 0u);
+                (void)IDirect3DDevice9Ex_UpdateTexture(dev, (IDirect3DBaseTexture9 *)sys_bgra,
+                                                       (IDirect3DBaseTexture9 *)tex_bgra);
             }
+            IDirect3DTexture9_Release(sys_bgra);
         }
-        IDirect3DTexture9_UnlockRect(tex_bgra, 0u);
     }
 
     /* 32x32x6 Cubemap: 6 distinct saturated face colors */
@@ -597,17 +621,24 @@ static void bench_fill_textures(IDirect3DTexture9 *tex_dxt1,
         0xFF20E8E8u  /* -Z Cyan */
     };
     if (tex_cube) {
-        for (uint32_t f = 0u; f < 6u; ++f) {
-            if (SUCCEEDED(IDirect3DCubeTexture9_LockRect(tex_cube, (D3DCUBEMAP_FACES)f,
-                                                         0u, &lr, NULL, 0u))) {
-                uint8_t *base = (uint8_t *)lr.pBits;
-                for (uint32_t y = 0u; y < 32u; ++y) {
-                    uint32_t *row = (uint32_t *)(base + (size_t)y * (size_t)lr.Pitch);
-                    for (uint32_t x = 0u; x < 32u; ++x)
-                        row[x] = face_colors[f];
+        IDirect3DCubeTexture9 *sys_cube = NULL;
+        if (SUCCEEDED(IDirect3DDevice9Ex_CreateCubeTexture(dev, 32u, 1u, 0u, D3DFMT_A8R8G8B8,
+                                                           D3DPOOL_SYSTEMMEM, &sys_cube, NULL))) {
+            for (uint32_t f = 0u; f < 6u; ++f) {
+                if (SUCCEEDED(IDirect3DCubeTexture9_LockRect(sys_cube, (D3DCUBEMAP_FACES)f,
+                                                             0u, &lr, NULL, 0u))) {
+                    uint8_t *base = (uint8_t *)lr.pBits;
+                    for (uint32_t y = 0u; y < 32u; ++y) {
+                        uint32_t *row = (uint32_t *)(base + (size_t)y * (size_t)lr.Pitch);
+                        for (uint32_t x = 0u; x < 32u; ++x)
+                            row[x] = face_colors[f];
+                    }
+                    IDirect3DCubeTexture9_UnlockRect(sys_cube, (D3DCUBEMAP_FACES)f, 0u);
                 }
-                IDirect3DCubeTexture9_UnlockRect(tex_cube, (D3DCUBEMAP_FACES)f, 0u);
             }
+            (void)IDirect3DDevice9Ex_UpdateTexture(dev, (IDirect3DBaseTexture9 *)sys_cube,
+                                                   (IDirect3DBaseTexture9 *)tex_cube);
+            IDirect3DCubeTexture9_Release(sys_cube);
         }
     }
 }
@@ -785,7 +816,7 @@ static uint32_t bench_run(void) {
                                                     D3DPOOL_DEFAULT, &tex_cubemap, NULL)))
         goto cleanup;
 
-    bench_fill_textures(tex_dxt1, tex_bgra, tex_cubemap);
+    bench_fill_textures(dev, tex_dxt1, tex_bgra, tex_cubemap);
 
     /* ---- Deterministic Frame-0 Multi-Pass Verification ---- */
     static const float id_scale[4] = { 1.0f, 1.0f, 1.0f, 1.0f };

@@ -58,12 +58,15 @@ extern void g7_agx_log(const char *name, uint64_t a, uint64_t b, uint64_t c);
     (G72_DESC_PAGES + G72_CDM_PAGES + G72_SCRATCH_PAGES + G72_POOL_PAGES + \
      G72_USC_CODE_PAGES + G72_IOTO_PAGES)
 
-#define G72_UAT_CHUNK_PAGES  1024u /* 16 MiB per mapping record (9 records total) */
+#define G72_UAT_CHUNK_PAGES  2048u /* 32 MiB per mapping record (9 records total: 1+1+1+4+1+1) */
 #define G72_SPAN_COUNT       6u
 #define G72_GUARD_COUNT      13u
 #define G72_MAX_GENERATION   UINT32_C(0xfffffeff)
 #define G72_TAG_PREFIX       UINT64_C(0x4737324400000000) /* "G72D" << 32 */
 #define G72_COMPUTE_CMD_BYTES AGXW_G17_UAPI_COMPUTE_SIZE
+#define G72_MAX_SURF_BYTES   ((G7_2D_MAX_SURF_BYTES > G7_2D_SCRATCH_SIZE) \
+                                  ? (uint64_t)G7_2D_MAX_SURF_BYTES        \
+                                  : G7_2D_SCRATCH_SIZE)
 
 #define G72_CDM_LAUNCH_BYTES  40u
 #define G72_CDM_BARRIER_BYTES 4u
@@ -71,7 +74,7 @@ extern void g7_agx_log(const char *name, uint64_t a, uint64_t b, uint64_t c);
 
 _Static_assert(G72_PAGE_SIZE == NTASI_AGX_UAT_PAGE_SIZE, "16 KiB UAT granule");
 _Static_assert(G72_DESC_PAGES == 16u && G72_CDM_PAGES == 4u &&
-               G72_SCRATCH_PAGES == 1024u && G72_POOL_PAGES == 4096u &&
+               G72_SCRATCH_PAGES == 2048u && G72_POOL_PAGES == 8192u &&
                G72_USC_CODE_PAGES == 4u && G72_IOTO_PAGES == 8u,
                "2D arena page counts must match fixed 16 KiB geometry");
 _Static_assert(G7_2D_DESC_VA == G7_2D_SHADER_DESC_VA &&
@@ -82,9 +85,10 @@ _Static_assert(G7_2D_DESC_VA - G72_PAGE_SIZE >= G72_KMD_HOLE1_END &&
                G7_2D_DESC_VA + G7_2D_DESC_SIZE + G72_PAGE_SIZE <= G7_2D_CDM_VA &&
                G7_2D_CDM_VA + G7_2D_CDM_SIZE + G72_PAGE_SIZE <= G7_2D_SCRATCH_VA &&
                G7_2D_SCRATCH_VA + G7_2D_SCRATCH_SIZE + G72_PAGE_SIZE <= G7_2D_POOL_VA &&
+               G7_2D_POOL_VA + G7_2D_POOL_SIZE + G72_PAGE_SIZE <= UINT64_C(0x4400000000) &&
                G7_2D_POOL_VA + G7_2D_POOL_SIZE + G72_PAGE_SIZE <= UINT64_C(0x5000000000) &&
                G7_2D_POOL_VA + G7_2D_POOL_SIZE + G72_PAGE_SIZE <= G72_KMD_HOLE2_START,
-               "2D data arenas must be guarded and disjoint from g7_present & KMD holes");
+               "2D data arenas must be guarded and disjoint from Render3D, g7_present & KMD holes");
 _Static_assert(G7_2D_USC_CODE_VA - G72_PAGE_SIZE >= UINT64_C(0x10000104000) &&
                G7_2D_USC_CODE_VA + G7_2D_USC_CODE_SIZE + G72_PAGE_SIZE <= G7_2D_IOTO_VA &&
                G7_2D_IOTO_VA + G7_2D_IOTO_SIZE + G72_PAGE_SIZE <= G72_USC_WINDOW_END &&
@@ -127,6 +131,8 @@ struct g72_surface_slot {
     uint32_t pool_page_start;
     uint32_t pool_page_count;
     uint32_t zc_pin_count; /* External scanout pin count (never cleared by unpin_all_surfaces) */
+    uint32_t zc_dirty_min_y;
+    uint32_t zc_dirty_max_y;
     uint64_t last_use_seq;
 };
 
@@ -161,6 +167,8 @@ struct g72_submit_state {
     uint8_t cdm_staging[G7_2D_CDM_SIZE];
     uint8_t cmd_scratch[G72_COMPUTE_CMD_BYTES];
     struct g72_surf_meta_check dry_surfs[G7_2D_MAX_SURFACES * 2u];
+    uint32_t batch_dirty_min_y[G7_2D_MAX_SURFACES];
+    uint32_t batch_dirty_max_y[G7_2D_MAX_SURFACES];
 
     uint64_t cached_counter_hz;
     uint64_t cached_normal_ticks;
@@ -1040,6 +1048,8 @@ static uint32_t upload_surface(uint32_t slot_idx)
     g72_clean_cached(g_2d.vm.boot, cpu, bytes);
     s->cpu_dirty = 0u;
     s->gpu_dirty = 0u;
+    s->zc_dirty_min_y = 0u;
+    s->zc_dirty_max_y = s->height;
     g_2d.uploads++;
     return G7_2D_OK;
 }
@@ -1278,6 +1288,8 @@ static uint32_t ensure_resident(uint32_t slot_idx, int need_upload_if_dirty)
         s->resident = 1u;
         s->cpu_dirty = 1u;
         s->gpu_dirty = 0u;
+        s->zc_dirty_min_y = 0u;
+        s->zc_dirty_max_y = s->height;
         notify_vram_resident(slot_idx);
     }
 
@@ -1303,7 +1315,7 @@ static uint32_t validate_surf_desc(const G7_2D_SURF_DESC *sd,
         sd->pitch > G7_2D_MAX_PITCH)
         return G7_2D_ERR_SURFACE;
     bytes = surf_byte_size(sd->height, sd->pitch);
-    if (bytes == 0u || bytes > G7_2D_MAX_SURF_BYTES)
+    if (bytes == 0u || bytes > G72_MAX_SURF_BYTES)
         return G7_2D_ERR_SURFACE;
     if (sd->format != G7_2D_FMT_X8R8G8B8 && sd->format != G7_2D_FMT_A8R8G8B8)
         return G7_2D_ERR_SURFACE;
@@ -1807,6 +1819,24 @@ static uint32_t emit_staging_copy_rect(struct g72_cdm_builder *b,
 static int32_t i32_max(int32_t a, int32_t b) { return a > b ? a : b; }
 static int32_t i32_min(int32_t a, int32_t b) { return a < b ? a : b; }
 
+static void batch_record_dirty_rows(int dst_slot, int32_t cy0, int32_t cy1)
+{
+    uint32_t y0, y1;
+
+    if (dst_slot < 0 || (uint32_t)dst_slot >= G7_2D_MAX_SURFACES || cy0 >= cy1)
+        return;
+    y0 = (cy0 > 0) ? (uint32_t)cy0 : 0u;
+    y1 = (uint32_t)cy1;
+    if (y1 > g_2d.surfaces[dst_slot].height)
+        y1 = g_2d.surfaces[dst_slot].height;
+    if (y0 >= y1)
+        return;
+    if (y0 < g_2d.batch_dirty_min_y[dst_slot])
+        g_2d.batch_dirty_min_y[dst_slot] = y0;
+    if (y1 > g_2d.batch_dirty_max_y[dst_slot])
+        g_2d.batch_dirty_max_y[dst_slot] = y1;
+}
+
 static uint32_t encode_batch_ops(const uint8_t *page, const G7_2D_BATCH *hdr,
                                  struct g72_cdm_builder *b)
 {
@@ -1895,6 +1925,7 @@ static uint32_t encode_batch_ops(const uint8_t *page, const G7_2D_BATCH *hdr,
                                         dst_slot, 0);
                 if (err != G7_2D_OK)
                     return err;
+                batch_record_dirty_rows(dst_slot, cy0, cy1);
                 g_2d.surfaces[dst_slot].gpu_dirty = 1u;
             }
         } else if (oh.opcode == G7_2D_OP_QUAD2D) {
@@ -2006,6 +2037,7 @@ static uint32_t encode_batch_ops(const uint8_t *page, const G7_2D_BATCH *hdr,
                                         dst_slot, 0);
                 if (err != G7_2D_OK)
                     return err;
+                batch_record_dirty_rows(dst_slot, cy0, cy1);
                 g_2d.surfaces[dst_slot].gpu_dirty = 1u;
             }
         } else if (oh.opcode == G7_2D_OP_BLUR8) {
@@ -2076,6 +2108,7 @@ static uint32_t encode_batch_ops(const uint8_t *page, const G7_2D_BATCH *hdr,
                                         dst_slot, 0);
                 if (err != G7_2D_OK)
                     return err;
+                batch_record_dirty_rows(dst_slot, cy0, cy1);
                 g_2d.surfaces[dst_slot].gpu_dirty = 1u;
             }
         }
@@ -2190,6 +2223,10 @@ uint32_t g7_2d_submit_batch(const void *desc_page, uint32_t desc_bytes)
 
     /* 3. Build multi-op GPU descriptors, patched IOTO programs, and HAL200 CDM. */
     memset(&builder, 0, sizeof(builder));
+    for (i = 0u; i < G7_2D_MAX_SURFACES; ++i) {
+        g_2d.batch_dirty_min_y[i] = UINT32_MAX;
+        g_2d.batch_dirty_max_y[i] = 0u;
+    }
     err = encode_batch_ops(page, hdr, &builder);
     if (err != G7_2D_OK) {
         unpin_all_surfaces();
@@ -2384,6 +2421,18 @@ uint32_t g7_2d_submit_batch(const void *desc_page, uint32_t desc_bytes)
                 g_2d.last_vram_dst_count = 0u;
                 g_2d.last_vram_dst_fence = g_2d.retired_fence_seq;
                 for (i = 0u; i < G7_2D_MAX_SURFACES; ++i) {
+                    if (g_2d.surfaces[i].in_use &&
+                        g_2d.batch_dirty_min_y[i] < g_2d.batch_dirty_max_y[i]) {
+                        if (g_2d.surfaces[i].zc_dirty_min_y >= g_2d.surfaces[i].zc_dirty_max_y) {
+                            g_2d.surfaces[i].zc_dirty_min_y = g_2d.batch_dirty_min_y[i];
+                            g_2d.surfaces[i].zc_dirty_max_y = g_2d.batch_dirty_max_y[i];
+                        } else {
+                            if (g_2d.batch_dirty_min_y[i] < g_2d.surfaces[i].zc_dirty_min_y)
+                                g_2d.surfaces[i].zc_dirty_min_y = g_2d.batch_dirty_min_y[i];
+                            if (g_2d.batch_dirty_max_y[i] > g_2d.surfaces[i].zc_dirty_max_y)
+                                g_2d.surfaces[i].zc_dirty_max_y = g_2d.batch_dirty_max_y[i];
+                        }
+                    }
                     if (((touched_dst_mask >> i) & UINT64_C(1)) != 0u &&
                         g_2d.surfaces[i].in_use &&
                         g_2d.surfaces[i].resident &&
@@ -2496,6 +2545,8 @@ uint32_t g7_2d_sync(uint32_t sync_op, uint32_t sync_arg,
             return g72_fail(G7_2D_ERR_UNKNOWN_SURF, 0);
         g_2d.surfaces[slot].cpu_dirty = 1u;
         g_2d.surfaces[slot].gpu_dirty = 0u;
+        g_2d.surfaces[slot].zc_dirty_min_y = 0u;
+        g_2d.surfaces[slot].zc_dirty_max_y = g_2d.surfaces[slot].height;
         g_2d.sync_ops++;
         return G7_2D_OK;
     }
@@ -2637,6 +2688,39 @@ uint32_t g7_2d_get_last_vram_dsts(uint32_t *surf_ids_out,
     for (i = 0u; i < n; ++i)
         surf_ids_out[i] = g_2d.last_vram_dst_ids[i];
     return n;
+}
+
+int g7_2d_get_dirty_rows(uint32_t surf_id,
+                         uint32_t *min_y_out,
+                         uint32_t *max_y_out,
+                         uint32_t consume)
+{
+    int slot;
+    struct g72_surface_slot *s;
+    uint32_t min_y, max_y;
+
+    if (!g7_2d_is_healthy() || surf_id == 0u)
+        return -1;
+    slot = find_surface_slot(surf_id);
+    if (slot < 0)
+        return -1;
+    s = &g_2d.surfaces[slot];
+    if (!s->resident)
+        return -1;
+
+    min_y = s->zc_dirty_min_y;
+    max_y = s->zc_dirty_max_y;
+    if (consume != 0u) {
+        s->zc_dirty_min_y = UINT32_MAX;
+        s->zc_dirty_max_y = 0u;
+    }
+    if (min_y >= max_y || max_y > s->height)
+        return -1;
+    if (min_y_out != NULL)
+        *min_y_out = min_y;
+    if (max_y_out != NULL)
+        *max_y_out = max_y;
+    return 0;
 }
 
 void g7_2d_submit_get_status(struct g7_2d_submit_status *out)
