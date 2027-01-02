@@ -20,6 +20,13 @@
  */
 #include "render3d_abi.h"
 
+#ifndef G7_3D_CAP_RAM_STATUS
+#define G7_3D_CAP_RAM_STATUS  (1u << 9)
+#endif
+#ifndef G7_3D_RAM_STATUS_OFF
+#define G7_3D_RAM_STATUS_OFF  0xFF00u
+#endif
+
 #if defined(__has_include) && __has_include("g7_render3d_bridge_api.h")
 #include "g7_render3d_bridge_api.h"
 #else
@@ -106,6 +113,41 @@ G7Render3dSrvRamPage (
     return NULL;
   }
   return Ptr;
+}
+
+static inline void
+G7Render3dSrvWriteRamStatus (
+  const CSM_MACHINE  *M,
+  CSM_U64            RingGpa,
+  CSM_U32            DoneSeq,
+  CSM_U32            Status,
+  CSM_U32            LastErr
+  )
+{
+  CSM_U64           StatusGpa;
+  CSM_U8            *PagePtr;
+  volatile CSM_U32  *Blk;
+
+  if (!M || RingGpa == 0ULL || (RingGpa & 0xFFFULL) != 0ULL) {
+    return;
+  }
+  StatusGpa = RingGpa + (CSM_U64)G7_3D_RAM_STATUS_OFF;
+  if (StatusGpa < RingGpa) {
+    return;
+  }
+  PagePtr = G7Render3dSrvRamPage (M, StatusGpa & ~0xFFFULL);
+  if (!PagePtr) {
+    return;
+  }
+  Blk = (volatile CSM_U32 *)(void *)(PagePtr + (StatusGpa & 0xFFFULL));
+  Blk[2] = LastErr;
+  Blk[0] = DoneSeq;
+#if defined(__aarch64__) || defined(_M_ARM64)
+  __asm__ volatile ("dmb ishst" ::: "memory");
+#else
+  __atomic_thread_fence (__ATOMIC_RELEASE);
+#endif
+  __atomic_store_n (&Blk[1], Status, __ATOMIC_RELEASE);
 }
 
 static int
@@ -251,15 +293,20 @@ G7Render3dLatchHardFault (
   uint32_t     Err
   )
 {
-  G7_RENDER3D_STATE  *R = &M->Vga.G7Render3d;
+  G7_RENDER3D_STATE  *R       = &M->Vga.G7Render3d;
+  uint32_t           FinalErr = (Err != G7_3D_OK) ? Err : G7_3D_ERR_GPU_FAULT;
+  CSM_U64            RingGpa;
 
   CsmDevLock (M);
+  RingGpa = R->PendingRingGpa ? R->PendingRingGpa
+            : (((CSM_U64)R->RingGpaHi << 32) | (CSM_U64)R->RingGpaLo);
+  G7Render3dSrvWriteRamStatus (M, RingGpa,
+                               __atomic_load_n (&R->CompletedSeq, __ATOMIC_RELAXED),
+                               G7_3D_STATUS_FAULT, FinalErr);
   R->HardFault = 1u;
   __atomic_store_n (&R->Pending, 0u, __ATOMIC_RELEASE);
   __atomic_store_n (&R->ResetPending, 0u, __ATOMIC_RELEASE);
-  __atomic_store_n (&R->LastErr,
-                    (Err != G7_3D_OK) ? Err : G7_3D_ERR_GPU_FAULT,
-                    __ATOMIC_RELEASE);
+  __atomic_store_n (&R->LastErr, FinalErr, __ATOMIC_RELEASE);
   __atomic_add_fetch (&R->FaultCount, 1u, __ATOMIC_RELEASE);
   __atomic_store_n (&R->Status, G7_3D_STATUS_FAULT, __ATOMIC_RELEASE);
   CsmDevUnlock (M);
@@ -310,6 +357,11 @@ G7Render3dService (
     }
     if (G7Render3dTryDevLock (M)) {
       if (__atomic_load_n (&R->Status, __ATOMIC_RELAXED) != 0u) {
+        CSM_U64  AbortRingGpa = R->PendingRingGpa ? R->PendingRingGpa
+                                : (((CSM_U64)R->RingGpaHi << 32) | (CSM_U64)R->RingGpaLo);
+        G7Render3dSrvWriteRamStatus (M, AbortRingGpa,
+                                     __atomic_load_n (&R->CompletedSeq, __ATOMIC_RELAXED),
+                                     G7_3D_STATUS_FAULT, G7_3D_ERR_GPU_FAULT);
         R->HardFault = 1u;
         __atomic_store_n (&R->Pending, 0u, __ATOMIC_RELEASE);
         __atomic_store_n (&R->ResetPending, 0u, __ATOMIC_RELEASE);
@@ -408,18 +460,24 @@ G7Render3dService (
     IsHardFault = 1;
   }
 
-  /* Commit result in strict release order (fields BEFORE Status). */
+  /* Commit result in strict release order (RAM status block BEFORE BAR2 fields & Status). */
   CsmDevLock (M);
   if (IsHardFault != 0 || R->HardFault != 0u) {
+    uint32_t  FinalErr = (Err != G7_3D_OK) ? Err : G7_3D_ERR_GPU_FAULT;
+    G7Render3dSrvWriteRamStatus (M, RingGpa,
+                                 __atomic_load_n (&R->CompletedSeq, __ATOMIC_RELAXED),
+                                 G7_3D_STATUS_FAULT, FinalErr);
     R->HardFault = 1u;
     __atomic_store_n (&R->Pending, 0u, __ATOMIC_RELEASE);
     __atomic_store_n (&R->ResetPending, 0u, __ATOMIC_RELEASE);
-    __atomic_store_n (&R->LastErr,
-                      (Err != G7_3D_OK) ? Err : G7_3D_ERR_GPU_FAULT,
-                      __ATOMIC_RELEASE);
+    __atomic_store_n (&R->LastErr, FinalErr, __ATOMIC_RELEASE);
     __atomic_add_fetch (&R->FaultCount, 1u, __ATOMIC_RELEASE);
     __atomic_store_n (&R->Status, G7_3D_STATUS_FAULT, __ATOMIC_RELEASE);
   } else if (Err == G7_3D_OK) {
+    CSM_BOOL  ResetNow = (__atomic_load_n (&R->ResetPending, __ATOMIC_RELAXED) != 0u);
+    if (!ResetNow) {
+      G7Render3dSrvWriteRamStatus (M, RingGpa, Seq, G7_3D_STATUS_IDLE, G7_3D_OK);
+    }
     __atomic_store_n (&R->LastErr, G7_3D_OK, __ATOMIC_RELEASE);
     __atomic_store_n (&R->CompletedSeq, Seq, __ATOMIC_RELEASE);
     __atomic_add_fetch (&R->BatchCount, 1u, __ATOMIC_RELEASE);
@@ -431,7 +489,7 @@ G7Render3dService (
     } else {
       CurGpuUs = __atomic_load_n (&R->GpuUs, __ATOMIC_RELAXED);
     }
-    if (__atomic_load_n (&R->ResetPending, __ATOMIC_RELAXED) != 0u) {
+    if (ResetNow) {
       __atomic_store_n (&R->ResetPending, 0u, __ATOMIC_RELEASE);
       PostResetNeeded = CSM_TRUE;
     } else {
@@ -439,9 +497,15 @@ G7Render3dService (
     }
   } else {
     /* Recoverable soft-reject: Status = IDLE | FAULT. */
+    CSM_BOOL  ResetNow = (__atomic_load_n (&R->ResetPending, __ATOMIC_RELAXED) != 0u);
+    if (!ResetNow) {
+      G7Render3dSrvWriteRamStatus (M, RingGpa,
+                                   __atomic_load_n (&R->CompletedSeq, __ATOMIC_RELAXED),
+                                   G7_3D_STATUS_IDLE | G7_3D_STATUS_FAULT, Err);
+    }
     __atomic_store_n (&R->LastErr, Err, __ATOMIC_RELEASE);
     __atomic_add_fetch (&R->FaultCount, 1u, __ATOMIC_RELEASE);
-    if (__atomic_load_n (&R->ResetPending, __ATOMIC_RELAXED) != 0u) {
+    if (ResetNow) {
       __atomic_store_n (&R->ResetPending, 0u, __ATOMIC_RELEASE);
       PostResetNeeded = CSM_TRUE;
     } else {
@@ -457,6 +521,9 @@ G7Render3dService (
       G7Render3dLatchHardFault (M, G7_3D_ERR_GPU_FAULT);
     } else {
       CsmDevLock (M);
+      G7Render3dSrvWriteRamStatus (M, RingGpa,
+                                   __atomic_load_n (&R->CompletedSeq, __ATOMIC_RELAXED),
+                                   G7_3D_STATUS_IDLE, G7_3D_OK);
       __atomic_store_n (&R->LastErr, G7_3D_OK, __ATOMIC_RELEASE);
       __atomic_store_n (&R->Status, G7_3D_STATUS_IDLE, __ATOMIC_RELEASE);
       CsmDevUnlock (M);
@@ -505,7 +572,7 @@ G7Render3dUefiInit (
 
   Rc = g7_agx_3d_open (M, G7Render3dGuestTransfer, &Caps);
   if (Rc == 0) {
-    M->Vga.G7Render3d.Caps = Caps;
+    M->Vga.G7Render3d.Caps = Caps | G7_3D_CAP_RAM_STATUS;
     __atomic_store_n (&M->Vga.G7Render3d.Status, G7_3D_STATUS_IDLE, __ATOMIC_RELEASE);
   } else {
     __atomic_store_n (&M->Vga.G7Render3d.Status, 0u, __ATOMIC_RELEASE);

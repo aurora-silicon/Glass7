@@ -93,8 +93,23 @@ def _apply_d3d10_ogl_inf(text):
     return _apply_optional_inf(text, with_d3d10=True, with_ogl=True)
 
 
+def _parse_default_mode(spec):
+    if spec is None:
+        return None
+    val = spec.strip().lower()
+    if val == "auto":
+        return "auto"
+    if "x" not in val:
+        raise ValueError(f"invalid --default-mode {spec!r}; expected WxH or 'auto'")
+    w_s, h_s = val.split("x", 1)
+    w, h = int(w_s), int(h_s)
+    if not (640 <= w <= 6144 and 480 <= h <= 4096):
+        raise ValueError(f"--default-mode {spec!r} out of range (640..6144 x 480..4096)")
+    return (w, h)
+
+
 def sign_media(out, work, panel, ps20, stress=False, aero=False, with_d3d10_ogl=False,
-               with_d3d10=False, with_ogl=False,
+               with_d3d10=False, with_ogl=False, default_mode=None,
                driver_dir=None, d3dcheck_path=None, d3d10_dir=None, opengl_dir=None):
     # Shared NT 6.0-6.3 signing: SHA-1 cert + dual SHA-1/SHA-256 PE signatures
     # work on unpatched Vista/Win7 SP1 as well as Windows 8.1 Update. Only
@@ -139,12 +154,19 @@ def sign_media(out, work, panel, ps20, stress=False, aero=False, with_d3d10_ogl=
         step1 = work / f"sha1-{name}"
         subprocess.run([*sign_sha1, "-ph", "-in", src_path, "-out", step1], check=True)
         subprocess.run([*sign_sha2, "-ph", "-nest", "-in", step1, "-out", out / name], check=True)
+    parsed_mode = _parse_default_mode(default_mode)
+    if parsed_mode is None and panel:
+        parsed_mode = (3456, 2160)
     for name in ("g7w11.inf", "run.cmd"):
         text = (HERE / name).read_text(encoding="ascii")
         if name == "g7w11.inf":
-            if panel:
-                text = text.replace("XResolution,0x00010001,800", "XResolution,0x00010001,1728")
-                text = text.replace("YResolution,0x00010001,600", "YResolution,0x00010001,1117")
+            if parsed_mode == "auto":
+                text = text.replace("HKR,,DefaultSettings.XResolution,0x00010001,800\n", "")
+                text = text.replace("HKR,,DefaultSettings.YResolution,0x00010001,600\n", "")
+            elif parsed_mode is not None:
+                def_w, def_h = parsed_mode
+                text = text.replace("XResolution,0x00010001,800", f"XResolution,0x00010001,{def_w}")
+                text = text.replace("YResolution,0x00010001,600", f"YResolution,0x00010001,{def_h}")
             if use_d3d10 or use_ogl:
                 text = _apply_optional_inf(text, with_d3d10=use_d3d10, with_ogl=use_ogl)
         if ps20 and name == "run.cmd":
@@ -192,7 +214,10 @@ def sign_media(out, work, panel, ps20, stress=False, aero=False, with_d3d10_ogl=
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", required=True, type=Path)
-    parser.add_argument("--panel", action="store_true", help="package the PANEL=1 1728x1117 build")
+    parser.add_argument("--panel", action="store_true",
+                        help="package the PANEL=1 multi-M-series native Retina build (default 3456x2160)")
+    parser.add_argument("--default-mode", type=str, default=None,
+                        help="override INF DefaultSettings resolution (WxH, e.g. 3456x2160, or 'auto' to use modes.inc preferred mode)")
     parser.add_argument("--ps20", action="store_true", help="package the PS20=1 experimental shader build")
     parser.add_argument("--queue-stress", action="store_true", help="add large grid and two-texture probes")
     parser.add_argument("--aero", action="store_true", help="run genuine WinSAT DWM assessment and restart uxsms before probing")
@@ -227,6 +252,7 @@ def main():
                    with_d3d10_ogl=args.with_d3d10_ogl,
                    with_d3d10=args.with_d3d10,
                    with_ogl=args.with_ogl,
+                   default_mode=args.default_mode,
                    driver_dir=args.driver_dir,
                    d3dcheck_path=args.d3dcheck,
                    d3d10_dir=args.d3d10_dir,

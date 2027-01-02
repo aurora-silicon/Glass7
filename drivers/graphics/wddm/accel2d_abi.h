@@ -76,6 +76,10 @@ G7_2D_STATIC_ASSERT(G7_2D_REG_END < 0x640u, "accel2d must not overlap Triangle V
 #ifndef G7_2D_CAP_ZEROCOPY_SCANOUT
 #define G7_2D_CAP_ZEROCOPY_SCANOUT (1u << 4)
 #endif
+#ifndef G7_2D_CAP_RAM_STATUS
+#define G7_2D_CAP_RAM_STATUS       (1u << 6)
+#endif
+#define G7_2D_RAM_STATUS_OFF       0xFF00u /* +0xFF00 done_seq, +0xFF04 status, +0xFF08 last_err */
 #define G7_2D_CAP_VER_SHIFT    8u
 #define G7_2D_CAP_VER_MASK     (0xFFu << 8)
 #define G7_2D_CAP_BACKEND_METAL (1u << 16)
@@ -123,9 +127,9 @@ G7_2D_STATIC_ASSERT(G7_2D_REG_END < 0x640u, "accel2d must not overlap Triangle V
 #define G7_2D_DESC_PAGE_BYTES  65536u
 #define G7_2D_PAGE_SIZE        16384u            /* 16 KiB GPU UAT granule */
 #define G7_2D_GUEST_PAGE_SIZE  4096u             /* 4 KiB x64 guest PFN granule */
-#define G7_2D_POOL_BYTES       (64u * 1024u * 1024u)
-#define G7_2D_POOL_MB          64u
-#define G7_2D_SCRATCH_BYTES    (16u * 1024u * 1024u)
+#define G7_2D_POOL_BYTES       (128u * 1024u * 1024u)
+#define G7_2D_POOL_MB          128u
+#define G7_2D_SCRATCH_BYTES    (32u * 1024u * 1024u)
 #define G7_2D_MAX_DIM          4096u
 #define G7_2D_MAX_PITCH        16384u            /* bytes (4096 pixels * 4 B) */
 #define G7_2D_MAX_SURF_BYTES   (32u * 1024u * 1024u)

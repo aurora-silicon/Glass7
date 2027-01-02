@@ -1,6 +1,6 @@
 --- a/AuroraCsmMachine.h
 +++ b/AuroraCsmMachine.h
-@@ -42,6 +42,16 @@
+@@ -42,4 +42,14 @@
  #define CSM_GPA_LFB_BASE       0xE0000000ULL  // 128 MiB VBE/GOP Linear FB
  #define CSM_GPA_LFB_SIZE       0x08000000ULL
  #define CSM_GPA_DISPI_BASE     0xFEBC0000u    // VGA BAR2, 4 KiB
@@ -14,9 +14,7 @@
 +#define G7_WDDM_REG_REFRESH_HZ        CSM_VGA_WDDM_REG_REFRESH_HZ
 +#define CSM_VGA_WDDM_REFRESH_DEFAULT  120u
 +#define CSM_VGA_WDDM_VSYNC_NS_DEFAULT 8333333ULL
- #define CSM_GPA_AHCI_ABAR      0xFEBF0000ULL  // 16 KiB AHCI 1.3 ABAR
- #define CSM_GPA_AHCI_SIZE      0x00004000ULL
- #define CSM_GPA_IOAPIC_BASE    0xFEC00000ULL  // I/O APIC MMIO
+ #define G7_DISP_REG_BASE           0x680u
 @@ -574,6 +584,12 @@
    CSM_BOOL LfbTlbMapped;    // True once LFB (0xE0000000) is cached directly in TlbWrite
    CSM_U32  *RenderBuf;      // Width * Height XRGB8888 output for PresentFb
@@ -31,26 +29,29 @@
  
  // AHCI 1.3 Port State (Port 0 = ATAPI CD-ROM, Port 1 = SATA HDD)
 @@ -1156,6 +1172,8 @@
- CSM_U64  CsmHpetRead(CSM_MACHINE *M, CSM_U32 Off, CSM_U32 Size);
  void     CsmHpetWrite(CSM_MACHINE *M, CSM_U32 Off, CSM_U32 Size, CSM_U64 Val);
- CSM_BOOL CsmVgaDispiMmio(CSM_MACHINE *M, CSM_U64 Addr, CSM_U8 *Read, const CSM_U8 *Write);
 +CSM_BOOL CsmVgaWddmMmio(CSM_MACHINE *M, CSM_U64 Addr, CSM_U8 *Read, const CSM_U8 *Write);
 +CSM_BOOL CsmVgaWddmRefreshMmio(CSM_MACHINE *M, CSM_U64 Addr, CSM_U8 *Read, const CSM_U8 *Write);
+ CSM_BOOL CsmVgaDispMmio(CSM_MACHINE *M, CSM_U64 Addr, CSM_U8 *Read, const CSM_U8 *Write);
+ CSM_BOOL CsmVgaDispiMmio(CSM_MACHINE *M, CSM_U64 Addr, CSM_U8 *Read, const CSM_U8 *Write);
  void     CsmVgaPresentIfDirty(CSM_MACHINE *M);
  void     CsmVgaSetMode(CSM_MACHINE *M, CSM_U32 Width, CSM_U32 Height, CSM_U32 Bpp, CSM_BOOL Vbe);
  CSM_U8   CsmVgaPlanarRead(CSM_MACHINE *M, CSM_U32 Offset);
 --- a/AuroraCsmCore.c
 +++ b/AuroraCsmCore.c
-@@ -616,5 +616,20 @@
+@@ -616,5 +616,23 @@
    static const CSM_U64 kInputPollIntervalNs = 4000000ULL;   // 250 Hz low-latency trackpad/keyboard
 -  static const CSM_U64 kFrameIntervalNs     = 16666667ULL;  // 60 Hz display present
 +  const CSM_U64        kFrameIntervalNs     = (M->Vga.WddmVsyncNs != 0ULL)
 +                                                ? M->Vga.WddmVsyncNs
 +                                                : CSM_VGA_WDDM_VSYNC_NS_DEFAULT;  // 120 Hz display present
 +
-+  if (M->Vga.Dirty && NowNs >= kFrameIntervalNs &&
-+      (NowNs < M->LastPresentNs || (NowNs - M->LastPresentNs) >= 1000000ULL)) {
-+    // Immediate low-latency present when guest raises Vga.Dirty on flip/draw.
++  if (__atomic_load_n (&M->Vga.DispFlipPending, __ATOMIC_ACQUIRE) != 0u &&
++      M->Vga.Dirty && NowNs >= kFrameIntervalNs &&
++      (NowNs < M->LastPresentNs || (NowNs - M->LastPresentNs) >= 2000000ULL)) {
++    // Immediate low-latency present ONLY on explicit WDDM flip / accel2d retire
++    // (2 ms cooldown; ordinary mid-frame GDI/VRAM writes stay paced at frame interval).
++    __atomic_store_n (&M->Vga.DispFlipPending, 0u, __ATOMIC_RELEASE);
 +    M->LastPresentNs = NowNs - kFrameIntervalNs;
 +  } else if ((M->Vga.WddmIrqEnable & CSM_VGA_WDDM_IRQ_VSYNC) != 0u &&
 +             M->Vga.WddmVsyncNextNs >= kFrameIntervalNs) {
@@ -130,7 +131,7 @@
        V->AttrFlipFlop = CSM_FALSE;
        return Ret;
      }
-@@ -4038,8 +4076,156 @@
+@@ -4038,8 +4076,191 @@
      VgaIoWrite (M, 0x01CFu, CsmReadLe16 (Write));
    }
    M->Vga.BgaIndex = Saved;
@@ -188,7 +189,16 @@
 +        if ((OldEn & CSM_VGA_WDDM_IRQ_VSYNC) == 0u &&
 +            (NewEn & CSM_VGA_WDDM_IRQ_VSYNC) != 0u)
 +        {
-+          M->Vga.WddmVsyncNextNs = GetNowNs (M) + VgaWddmPeriodNs (M);
++          CSM_U64  NowNs    = GetNowNs (M);
++          CSM_U64  PeriodNs = VgaWddmPeriodNs (M);
++          CSM_U64  DcpNs    = M->Vga.DispDcpVblankNs;
++          if ((M->Vga.DispCaps & G7_DISP_CAP_VSYNC_VALID) != 0u &&
++              DcpNs != 0ULL && NowNs >= DcpNs && (NowNs - DcpNs) < 4ULL * PeriodNs) {
++            CSM_U64  Rem = (NowNs - DcpNs) % PeriodNs;
++            M->Vga.WddmVsyncNextNs = NowNs + (PeriodNs - Rem);
++          } else {
++            M->Vga.WddmVsyncNextNs = NowNs + PeriodNs;
++          }
 +        }
 +        VgaWddmUpdateIrq (M);
 +        break;
@@ -256,6 +266,8 @@
 +{
 +  CSM_VGA_STATE  *V;
 +  CSM_U64        PeriodNs;
++  CSM_U64        NextNs;
++  CSM_U64        DcpNs;
 +
 +  if (!M) {
 +    return;
@@ -278,10 +290,34 @@
 +  }
 +
 +  if ((NowNs - V->WddmVsyncNextNs) >= PeriodNs) {
-+    V->WddmVsyncNextNs = NowNs + PeriodNs;
++    NextNs = NowNs + PeriodNs;
 +  } else {
-+    V->WddmVsyncNextNs += PeriodNs;
++    NextNs = V->WddmVsyncNextNs + PeriodNs;
 +  }
++
++  // Phase-lock 1:1 to physical ProMotion D594 glass refresh (+/- 1.5 ms slew clamp/frame).
++  DcpNs = V->DispDcpVblankNs;
++  if ((V->DispCaps & G7_DISP_CAP_VSYNC_VALID) != 0u &&
++      DcpNs != 0ULL && NowNs >= DcpNs && (NowNs - DcpNs) < 4ULL * PeriodNs &&
++      NextNs > DcpNs) {
++    CSM_U64  Mod = (NextNs - DcpNs) % PeriodNs;
++    if (Mod <= (PeriodNs >> 1)) {
++      CSM_U64  Slew = (Mod > 1500000ULL) ? 1500000ULL : Mod;
++      if (NextNs > NowNs + Slew + 500000ULL) {
++        NextNs -= Slew;
++      }
++    } else {
++      CSM_U64  Behind = PeriodNs - Mod;
++      CSM_U64  Slew   = (Behind > 1500000ULL) ? 1500000ULL : Behind;
++      NextNs += Slew;
++    }
++    V->DispVsyncEdgeNs = DcpNs;
++  } else {
++    V->DispVsyncEdgeNs = NowNs;
++    __atomic_add_fetch (&V->DispVsyncSeq, 1u, __ATOMIC_RELEASE);
++  }
++
++  V->WddmVsyncNextNs = NextNs;
 +  V->WddmIrqPending |= CSM_VGA_WDDM_IRQ_VSYNC;
 +  VgaWddmUpdateIrq (M);
  }
@@ -308,23 +344,25 @@
    if (CsmPcnetIsActive (M)) {
 --- a/AuroraCsmMmu.c
 +++ b/AuroraCsmMmu.c
-@@ -813,6 +813,9 @@
+@@ -813,9 +813,9 @@
      }
      else if (Rem == 2u && CsmVgaDispiMmio(M, Addr, Dst, NULL)) {
        Chunk = 2u;
-+    }
-+    else if (Rem == 4u && (CsmVgaWddmMmio(M, Addr, Dst, NULL) || CsmVgaWddmRefreshMmio(M, Addr, Dst, NULL))) {
-+      Chunk = 4u;
+     }
+-    else if (Rem == 4u && CsmVgaDispMmio(M, Addr, Dst, NULL)) {
++    else if (Rem == 4u && (CsmVgaWddmMmio(M, Addr, Dst, NULL) || CsmVgaWddmRefreshMmio(M, Addr, Dst, NULL) || CsmVgaDispMmio(M, Addr, Dst, NULL))) {
+       Chunk = 4u;
      }
      // 8. AHCI ABAR MMIO
      else if (Addr >= CSM_GPA_AHCI_ABAR &&
-@@ -979,6 +982,9 @@
+@@ -982,9 +982,9 @@
      else if (Rem == 2u && CsmVgaDispiMmio(M, Addr, NULL, Src)) {
        Chunk = 2u;
      }
-+    else if (Rem == 4u && (CsmVgaWddmMmio(M, Addr, NULL, Src) || CsmVgaWddmRefreshMmio(M, Addr, NULL, Src))) {
-+      Chunk = 4u;
-+    }
+-    else if (Rem == 4u && CsmVgaDispMmio(M, Addr, NULL, Src)) {
++    else if (Rem == 4u && (CsmVgaWddmMmio(M, Addr, NULL, Src) || CsmVgaWddmRefreshMmio(M, Addr, NULL, Src) || CsmVgaDispMmio(M, Addr, NULL, Src))) {
+       Chunk = 4u;
+     }
      // 8. AHCI ABAR MMIO
      else if (Addr >= CSM_GPA_AHCI_ABAR &&
               Addr < (CSM_GPA_AHCI_ABAR + CSM_GPA_AHCI_SIZE)) {

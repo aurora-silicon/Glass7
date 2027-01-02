@@ -7841,15 +7841,24 @@ static HRESULT APIENTRY G7UmdIssueQuery(HANDLE hDevice, CONST D3DDDIARG_ISSUEQUE
         return D3DDDIERR_INVALIDHANDLE;
     if (pData->Flags.End) {
 #ifdef G7_LAB_PS20
+        /* Flush pending GPU commands non-blockingly and record fence targets;
+         * retirement is polled asynchronously in G7UmdGetQueryData so DWM and
+         * apps never stall synchronously inside IssueQuery. */
         if (dev->r3d.op_count > 0u || dev->accel2d_batch.op_count > 0u ||
             dev->pending_blts.rect_count > 0u)
             (void)umd_flush_gpu(dev);
-        if (dev->r3d.caps)
-            umd_r3d_wait_idle(dev);
-        if (dev->accel2d_caps)
-            umd_accel2d_wait_idle(dev);
-#endif
+        q->r3d_sync_alloc = (dev->r3d.caps && dev->r3d.last_dst) ? dev->r3d.last_dst : 0u;
+        q->a2d_sync_alloc = (dev->accel2d_caps && dev->accel2d_last_dst) ? dev->accel2d_last_dst : 0u;
+        if (q->r3d_sync_alloc || q->a2d_sync_alloc) {
+            q->pending = TRUE;
+            q->signaled = FALSE;
+        } else {
+            q->pending = FALSE;
+            q->signaled = TRUE;
+        }
+#else
         q->signaled = TRUE;
+#endif
     }
     return S_OK;
 }
@@ -7861,6 +7870,32 @@ static HRESULT APIENTRY G7UmdGetQueryData(HANDLE hDevice, CONST D3DDDIARG_GETQUE
     G7_QUERY *q = umd_find_query(dev, pData->hQuery);
     if (!q)
         return D3DDDIERR_INVALIDHANDLE;
+#ifdef G7_LAB_PS20
+    if (q->pending) {
+        if (q->r3d_sync_alloc) {
+            if (!umd_poll_alloc_retired(dev, q->r3d_sync_alloc)) {
+                if (pData->pData)
+                    *(BOOL *)pData->pData = FALSE;
+                return S_FALSE;
+            }
+            if (dev->r3d.last_dst == q->r3d_sync_alloc)
+                dev->r3d.last_dst = 0u;
+            q->r3d_sync_alloc = 0u;
+        }
+        if (q->a2d_sync_alloc) {
+            if (!umd_poll_alloc_retired(dev, q->a2d_sync_alloc)) {
+                if (pData->pData)
+                    *(BOOL *)pData->pData = FALSE;
+                return S_FALSE;
+            }
+            if (dev->accel2d_last_dst == q->a2d_sync_alloc)
+                dev->accel2d_last_dst = 0u;
+            q->a2d_sync_alloc = 0u;
+        }
+        q->pending = FALSE;
+        q->signaled = TRUE;
+    }
+#endif
     if (pData->pData)
         *(BOOL *)pData->pData = q->signaled ? TRUE : FALSE;
     return S_OK;

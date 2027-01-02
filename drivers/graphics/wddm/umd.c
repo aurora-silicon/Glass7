@@ -88,40 +88,71 @@ static VOID umd_free(VOID *ptr) {
         (void)RtlFreeHeap(h, 0u, ptr);
 }
 
+typedef UINT64 __attribute__((aligned(1))) g7_u64_unaligned;
+
 static VOID umd_zero(VOID *dst, SIZE_T bytes) {
-    volatile UINT8 *p = (volatile UINT8 *)dst;
-    while (bytes--)
-        *p++ = 0u;
+    if (!bytes)
+        return;
+    UINT8 *d = (UINT8 *)dst;
+    SIZE_T q = bytes >> 3;
+    SIZE_T r = bytes & 7u;
+    UINT64 z = 0ull;
+    if (q)
+        __asm__ volatile("rep stosq" : "+D"(d), "+c"(q) : "a"(z) : "memory");
+    if (r)
+        __asm__ volatile("rep stosb" : "+D"(d), "+c"(r) : "a"(z) : "memory");
 }
 
 static VOID umd_copy(VOID *dst, const VOID *src, SIZE_T bytes) {
-    volatile UINT8 *d = (volatile UINT8 *)dst;
-    const volatile UINT8 *s = (const volatile UINT8 *)src;
-    while (bytes--)
-        *d++ = *s++;
+    if (!bytes || dst == src)
+        return;
+    UINT8 *d = (UINT8 *)dst;
+    const UINT8 *s = (const UINT8 *)src;
+    SIZE_T q = bytes >> 3;
+    SIZE_T r = bytes & 7u;
+    if (q)
+        __asm__ volatile("rep movsq" : "+D"(d), "+S"(s), "+c"(q) :: "memory");
+    if (r)
+        __asm__ volatile("rep movsb" : "+D"(d), "+S"(s), "+c"(r) :: "memory");
 }
 
 static VOID umd_move(VOID *dst, const VOID *src, SIZE_T bytes) {
-    volatile UINT8 *d = (volatile UINT8 *)dst;
-    const volatile UINT8 *s = (const volatile UINT8 *)src;
+    UINT8 *d = (UINT8 *)dst;
+    const UINT8 *s = (const UINT8 *)src;
     if (d == s || bytes == 0u)
         return;
-    if (d < s) {
-        while (bytes--)
-            *d++ = *s++;
+    if (d < s || d >= s + bytes) {
+        umd_copy(dst, src, bytes);
     } else {
         d += bytes;
         s += bytes;
-        while (bytes--)
+        while (bytes >= 8u) {
+            d -= 8u;
+            s -= 8u;
+            *(g7_u64_unaligned *)d = *(const g7_u64_unaligned *)s;
+            bytes -= 8u;
+            __asm__ volatile("" ::: "memory");
+        }
+        while (bytes--) {
             *--d = *--s;
+            __asm__ volatile("" ::: "memory");
+        }
     }
 }
 
 /* Provide freestanding compiler-emitted memory intrinsics if referenced under -O2. */
 void *memset(void *dst, int val, size_t n) {
-    volatile UINT8 *p = (volatile UINT8 *)dst;
-    while (n--)
-        *p++ = (UINT8)val;
+    if (!n)
+        return dst;
+    UINT8 *d = (UINT8 *)dst;
+    UINT64 fill = (UINT8)val;
+    fill *= 0x0101010101010101ULL;
+    SIZE_T q = n >> 3;
+    SIZE_T r = n & 7u;
+    if (q)
+        __asm__ volatile("rep stosq" : "+D"(d), "+c"(q) : "a"(fill) : "memory");
+    if (r)
+        __asm__ volatile("rep stosb" : "+D"(d), "+c"(r) : "a"(fill) : "memory");
     return dst;
 }
 

@@ -203,6 +203,9 @@ struct g7_zc_resolved_source {
     uint32_t pitch_bytes;
     uint32_t effective_byte_off;
     uint64_t gpu_va;             /* Bound slot->gpu_va (or G7_ZC_PRESENT_SRC_FALLBACK_VA) */
+    uint64_t pool_pa;            /* Backing physical address in Arena 1 (0 if opaque) */
+    uint32_t pool_page_start;    /* Starting 16 KiB page inside 128 MiB pool */
+    uint32_t reserved_pad;
     uint64_t gpu_backing_bytes;  /* pool_page_count * G7_ZC_PAGE_SIZE */
     uint64_t gpu_fence_seq;      /* Producer accel2d fence sequence to order against */
     uint64_t gpu_gen_epoch;      /* Monotone GPU clean generation epoch */

@@ -9,6 +9,60 @@
  */
 #include "render3d_abi.h"
 
+#ifndef G7_3D_CAP_RAM_STATUS
+#define G7_3D_CAP_RAM_STATUS  (1u << 9)
+#endif
+#ifndef G7_3D_RAM_STATUS_OFF
+#define G7_3D_RAM_STATUS_OFF  0xFF00u
+#endif
+
+static inline void
+G7Render3dWriteRamStatus (
+  const CSM_MACHINE  *M,
+  CSM_U64            RingGpa,
+  CSM_U32            DoneSeq,
+  CSM_U32            Status,
+  CSM_U32            LastErr
+  )
+{
+  CSM_U64           StatusGpa;
+  CSM_U64           PageBase;
+  CSM_U8            *PagePtr;
+  volatile CSM_U32  *Blk;
+
+  if (!M || !M->Ram || RingGpa == 0ULL || (RingGpa & 0xFFFULL) != 0ULL) {
+    return;
+  }
+  StatusGpa = RingGpa + (CSM_U64)G7_3D_RAM_STATUS_OFF;
+  if (StatusGpa < RingGpa) {
+    return;
+  }
+  PageBase = StatusGpa & ~0xFFFULL;
+  if (PageBase < CSM_GPA_PCI_HOLE_BASE) {
+    CSM_U64  LowLimit = M->FwReserveBase
+                        ? M->FwReserveBase
+                        : ((M->LowRamSize > CSM_FW_RESERVE_SIZE)
+                           ? (M->LowRamSize - CSM_FW_RESERVE_SIZE)
+                           : 0ULL);
+    if (PageBase >= LowLimit || (LowLimit - PageBase) < 4096ULL) {
+      return;
+    }
+  }
+  PagePtr = CsmPhysGetRamPagePtr (M, PageBase);
+  if (!PagePtr) {
+    return;
+  }
+  Blk = (volatile CSM_U32 *)(void *)(PagePtr + (StatusGpa & 0xFFFULL));
+  Blk[2] = LastErr;
+  Blk[0] = DoneSeq;
+#if defined(__aarch64__) || defined(_M_ARM64)
+  __asm__ volatile ("dmb ishst" ::: "memory");
+#else
+  __atomic_thread_fence (__ATOMIC_RELEASE);
+#endif
+  __atomic_store_n (&Blk[1], Status, __ATOMIC_RELEASE);
+}
+
 static CSM_U32
 G7Render3dRegister (
   CSM_MACHINE  *M,
@@ -67,8 +121,13 @@ G7Render3dRegister (
 
   if (Off == G7_3D_REG_RESET) {
     if (Value == G7_3D_RESET_MAGIC) {
+      CSM_U64  RingGpa = ((CSM_U64)R->RingGpaHi << 32) | (CSM_U64)R->RingGpaLo;
       if (R->HardFault != 0u) {
         /* Never resurrect a terminally wedged/faulted GPU. */
+        G7Render3dWriteRamStatus (M, RingGpa,
+                                  __atomic_load_n (&R->CompletedSeq, __ATOMIC_RELAXED),
+                                  G7_3D_STATUS_FAULT,
+                                  __atomic_load_n (&R->LastErr, __ATOMIC_RELAXED));
         __atomic_store_n (&R->Status, G7_3D_STATUS_FAULT, __ATOMIC_RELEASE);
       } else if ((Status & G7_3D_STATUS_BUSY) != 0u &&
                  __atomic_load_n (&R->Pending, __ATOMIC_RELAXED) == 0u) {
@@ -82,6 +141,9 @@ G7Render3dRegister (
         __atomic_store_n (&R->Pending, 0u, __ATOMIC_RELEASE);
         __atomic_store_n (&R->LastErr, G7_3D_OK, __ATOMIC_RELEASE);
         __atomic_store_n (&R->ResetPending, 1u, __ATOMIC_RELEASE);
+        G7Render3dWriteRamStatus (M, RingGpa,
+                                  __atomic_load_n (&R->CompletedSeq, __ATOMIC_RELAXED),
+                                  G7_3D_STATUS_IDLE, G7_3D_OK);
         __atomic_store_n (&R->Status, G7_3D_STATUS_IDLE, __ATOMIC_RELEASE);
         if (KickOut) {
           *KickOut = CSM_TRUE;
@@ -135,6 +197,9 @@ G7Render3dRegister (
 
       if (Err != G7_3D_OK) {
         /* Recoverable soft-reject: keep engine alive (IDLE | FAULT). */
+        G7Render3dWriteRamStatus (M, RingGpa,
+                                  __atomic_load_n (&R->CompletedSeq, __ATOMIC_RELAXED),
+                                  G7_3D_STATUS_IDLE | G7_3D_STATUS_FAULT, Err);
         __atomic_store_n (&R->LastErr, Err, __ATOMIC_RELEASE);
         __atomic_add_fetch (&R->FaultCount, 1u, __ATOMIC_RELEASE);
         __atomic_store_n (&R->Status, G7_3D_STATUS_IDLE | G7_3D_STATUS_FAULT, __ATOMIC_RELEASE);
@@ -142,6 +207,14 @@ G7Render3dRegister (
         R->PendingSeq       = Value;
         R->PendingRingGpa   = RingGpa;
         R->PendingRingBytes = R->RingBytes;
+        /* Only pre-write BUSY into RAM[+0xFF04] when command payload does not
+         * overlap the +0xFF00..+0xFF0B status trailer. */
+        if (R->RingBytes <= G7_3D_RAM_STATUS_OFF) {
+          G7Render3dWriteRamStatus (M, RingGpa,
+                                    __atomic_load_n (&R->CompletedSeq, __ATOMIC_RELAXED),
+                                    G7_3D_STATUS_BUSY,
+                                    __atomic_load_n (&R->LastErr, __ATOMIC_RELAXED));
+        }
         __atomic_store_n (&R->Pending, 1u, __ATOMIC_RELEASE);
         __atomic_store_n (&R->Status, G7_3D_STATUS_BUSY, __ATOMIC_RELEASE);
         if (KickOut) {

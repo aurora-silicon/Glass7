@@ -85,6 +85,8 @@ G7_3D_STATIC_ASSERT(G7_3D_REG_END < 0x700u, "render3d must not overlap legacy tr
 #define G7_3D_CAP_SM2_DYNAMIC       (1u << 6)
 #define G7_3D_CAP_SM3_DYNAMIC       (1u << 7)
 #define G7_3D_CAP_SHARED_VM_WITH_2D (1u << 8)
+#define G7_3D_CAP_RAM_STATUS        (1u << 9)
+#define G7_3D_RAM_STATUS_OFF        0xFF00u /* +0xFF00 done_seq, +0xFF04 status, +0xFF08 last_err */
 #define G7_3D_CAPS_ALL_V2           0x000001FFu
 
 /* Engine Status bits (G7_3D_REG_STATUS) */

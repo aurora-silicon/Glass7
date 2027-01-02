@@ -48,17 +48,27 @@
 STATIC UINT32  G7PresentedFrames = 0u;
 STATIC UINT64  G7SubmitNs, G7VerifyNs, G7PanelNs;
 
-// Optional Aura EL2 ProMotion 120 Hz display control (HV_CSM_CTL_OP_DISPLAY_*).
-// Probed lazily once on the BSP via AURORA_CSM_CTL_OP_QUERY BIT7; stays a
-// zero-cost no-op on older Aura builds or non-ProMotion Macs and fails closed
-// to the active GOP framebuffer on any init/present/watchdog error.
+// Optional Aura EL2 ProMotion 120 Hz + Direct Zero-Copy DCP Scanout + Hardware Cursor
+// control (HV_CSM_CTL_OP_DISPLAY_*). Probed lazily once on the BSP via
+// AURORA_CSM_CTL_OP_QUERY BIT7..BIT10; stays a zero-cost no-op on older Aura
+// builds or non-ProMotion Macs and fails closed to AGX Direct-to-GOP / legacy
+// OP_DISPLAY_PRESENT on any init/map/commit/watchdog error.
+#ifndef G7_CSM_CTL_MAGIC
 #define G7_CSM_CTL_MAGIC              0x4155524143534D43ULL
+#endif
+#ifndef G7_CSM_CTL_ACK
 #define G7_CSM_CTL_ACK                0x4155524143534D41ULL
+#endif
+#ifndef G7_CSM_CTL_OP_QUERY
 #define G7_CSM_CTL_OP_QUERY           0ULL
-#define G7_CSM_CTL_OP_DISPLAY_INIT    11ULL
-#define G7_CSM_CTL_OP_DISPLAY_PRESENT 12ULL
-#define G7_CSM_CTL_OP_DISPLAY_STATS   13ULL
-#define G7_CSM_CTL_CAP_PROMOTION_120  (1ULL << 7)
+#endif
+
+#if defined(EFI_BOOT_SERVICES_SIGNATURE) && defined(G7_ZEROCOPY_SCANOUT)
+extern int g7_agx_2d_get_pool_phys (
+  uint64_t  *PaOut,
+  uint64_t  *BytesOut
+  );
+#endif
 
 STATIC BOOLEAN  G7PromoChecked        = FALSE;
 STATIC BOOLEAN  G7PromoActive         = FALSE;
@@ -69,9 +79,335 @@ STATIC UINT32   G7PromoW              = 0u;
 STATIC UINT32   G7PromoH              = 0u;
 STATIC UINT32   G7PromoHz             = 0u;
 
+// Direct Zero-Copy DCP Scanout + Hardware Cursor state (strictly BSP-only).
+STATIC struct hv_csm_display_commit_desc  G7DcpCommitDesc __attribute__((aligned (64)));
+STATIC UINT64   G7DcpQueryCaps        = 0ULL;
+STATIC BOOLEAN  G7DcpActive           = FALSE;
+STATIC BOOLEAN  G7DcpFailed           = FALSE;
+STATIC BOOLEAN  G7DcpHasPrimary       = FALSE;
+STATIC BOOLEAN  G7DcpArena0Mapped     = FALSE;
+STATIC BOOLEAN  G7DcpArena1Mapped     = FALSE;
+STATIC BOOLEAN  G7DcpArena1Failed     = FALSE;
+STATIC UINT64   G7DcpArena1Pa         = 0ULL;
+STATIC UINT64   G7DcpArena1Bytes      = 0ULL;
+STATIC BOOLEAN  G7DcpArena2Mapped     = FALSE;
+STATIC UINT64   G7DcpArena2Gpa        = 0ULL;
+STATIC UINT32   G7DcpPanelW           = 0u;
+STATIC UINT32   G7DcpPanelH           = 0u;
+STATIC UINT32   G7DcpNotchRows        = 0u;
+STATIC UINT32   G7DcpRefreshHz        = 0u;
+STATIC UINT32   G7DcpPrimarySlot      = 0u;
+STATIC UINT32   G7DcpCursorSlot       = 0u;
+STATIC UINT32   G7DcpMinScaleQ8       = G7_DCP_SCALE_MIN_Q8_DEFAULT;
+STATIC UINT32   G7DcpMaxScaleQ8       = G7_DCP_SCALE_MAX_Q8_DEFAULT;
+STATIC UINT32   G7DcpDispCaps         = 0u;
+STATIC UINT32   G7DcpLastPriW         = 0u;
+STATIC UINT32   G7DcpLastPriH         = 0u;
+STATIC struct hv_csm_display_rect  G7DcpLastPriDst;
+STATIC UINT32   G7DcpLastArena        = 0xFFFFFFFFu;
+STATIC UINT64   G7DcpLastOffset       = 0ULL;
+STATIC UINT32   G7DcpLastPitch        = 0u;
+STATIC UINT64   G7DcpLastFenceSeq     = 0ULL;
+STATIC UINT64   G7DcpLastGenEpoch     = 0ULL;
+STATIC UINT32   G7DcpCommits          = 0u;
+STATIC UINT32   G7DcpArena1Commits    = 0u;
+STATIC UINT32   G7DcpCursorCommits    = 0u;
+STATIC UINT32   G7DcpCoalesced        = 0u;
+STATIC UINT64   G7DcpLastPollNs       = 0ULL;
+STATIC BOOLEAN  G7DcpPollInProgress   = FALSE;
+
+#if defined(EFI_BOOT_SERVICES_SIGNATURE) && (defined(__aarch64__) || defined(_M_ARM64))
+STATIC inline VOID
+G7DcpCleanDescCache (
+  IN CONST VOID  *Ptr,
+  IN UINTN       Bytes
+  )
+{
+  UINT64  Ctr;
+  UINTN   Step;
+  UINTN   Start;
+  UINTN   End;
+
+  __asm__ volatile ("mrs %0, ctr_el0" : "=r"(Ctr));
+  Step  = (UINTN)4u << ((Ctr >> 16) & 15u);
+  Start = (UINTN)Ptr & ~(Step - 1u);
+  End   = (UINTN)Ptr + Bytes;
+  for (UINTN V = Start; V < End; V += Step) {
+    __asm__ volatile ("dc cvac, %0" :: "r"(V) : "memory");
+  }
+  __asm__ volatile ("dsb sy" ::: "memory");
+}
+
+STATIC inline UINT64
+G7DcpTicks24MhzToNs (
+  IN UINT64  Ticks
+  )
+{
+  return (Ticks / 3ULL) * 125ULL + ((Ticks % 3ULL) * 125ULL) / 3ULL;
+}
+
+STATIC VOID
+G7DirectDcpPublishVsync (
+  IN UEFI_CSM_HOST_CTX  *Host,
+  IN UINT64             VblankSeq,
+  IN UINT64             LastD594Ticks
+  )
+{
+#ifdef G7_DISP_REG_BASE
+  CSM_MACHINE  *M = (Host != NULL) ? Host->Machine : NULL;
+  if (M == NULL) {
+    return;
+  }
+  __atomic_store_n (&M->Vga.DispVsyncSeq, (CSM_U32)VblankSeq, __ATOMIC_RELEASE);
+  if (LastD594Ticks != 0ULL) {
+    UINT64  DcpNs = G7DcpTicks24MhzToNs (LastD594Ticks);
+    M->Vga.DispDcpVblankNs = DcpNs;
+    M->Vga.DispVsyncEdgeNs = DcpNs;
+    M->Vga.DispCaps       |= G7_DISP_CAP_VSYNC_VALID;
+  }
+#else
+  (VOID)Host;
+  (VOID)VblankSeq;
+  (VOID)LastD594Ticks;
+#endif
+}
+
+STATIC BOOLEAN
+G7DirectDcpEnsureArena1 (
+  VOID
+  )
+{
+#ifdef G7_ZEROCOPY_SCANOUT
+  ARM_HVC_ARGS  Args;
+  uint64_t      PoolPa    = 0u;
+  uint64_t      PoolBytes = 0u;
+
+  if (G7DcpArena1Mapped) {
+    return TRUE;
+  }
+  if (G7DcpArena1Failed || !G7DcpActive || G7DcpFailed) {
+    return FALSE;
+  }
+  if (g7_agx_2d_get_pool_phys (&PoolPa, &PoolBytes) != 0 ||
+      PoolPa == 0u || PoolBytes == 0u ||
+      ((PoolPa | PoolBytes) & 0x3FFFULL) != 0ULL) {
+    return FALSE;
+  }
+  ZeroMem (&Args, sizeof (Args));
+  Args.Arg0 = G7_CSM_CTL_MAGIC;
+  Args.Arg1 = G7_CSM_CTL_OP_DISPLAY_MAP_ARENA;
+  Args.Arg2 = (UINT64)G7_DCP_ARENA_G7_2D_POOL;
+  Args.Arg3 = (UINT64)PoolPa;
+  Args.Arg4 = (UINT64)PoolBytes;
+  ArmCallHvc (&Args);
+  if (Args.Arg0 != G7_CSM_CTL_ACK || (INT64)Args.Arg1 < 0) {
+    G7DcpArena1Failed = TRUE;
+    DEBUG ((DEBUG_ERROR,
+            "[G7DISP] direct arena1 map failed ack=0x%Lx rc=%Ld pa=0x%Lx sz=0x%Lx\r\n",
+            Args.Arg0, (INT64)Args.Arg1, (UINT64)PoolPa, (UINT64)PoolBytes));
+    return FALSE;
+  }
+  G7DcpArena1Pa     = (UINT64)PoolPa;
+  G7DcpArena1Bytes  = (UINT64)PoolBytes;
+  G7DcpArena1Mapped = TRUE;
+  DEBUG ((DEBUG_ERROR,
+          "[G7DISP] direct arena1 mapped pa=0x%Lx sz=0x%Lx iova=0x%Lx\r\n",
+          G7DcpArena1Pa, G7DcpArena1Bytes, Args.Arg2));
+  return TRUE;
+#else
+  return FALSE;
+#endif
+}
+
+STATIC BOOLEAN
+G7DirectDcpEnsureCursorArena (
+  IN CSM_MACHINE  *M
+  )
+{
+#ifdef G7_DISP_REG_BASE
+  UINT64        SlabGpa;
+  CSM_U8        *Base;
+  UINT32        Pg;
+  ARM_HVC_ARGS  Args;
+
+  if (M == NULL || !G7DcpActive || G7DcpFailed) {
+    return FALSE;
+  }
+  if ((M->Vga.DispCaps & G7_DISP_CAP_HW_CURSOR) == 0u) {
+    return FALSE;
+  }
+  SlabGpa = M->Vga.CurSlabGpa;
+  if (SlabGpa == 0ULL || (SlabGpa & 0x3FFFULL) != 0ULL) {
+    return FALSE;
+  }
+  if (G7DcpArena2Mapped && G7DcpArena2Gpa == SlabGpa) {
+    return TRUE;
+  }
+  Base = CsmPhysGetRamPagePtr (M, SlabGpa);
+  if (Base == NULL || (((UINT64)(UINTN)Base) & 0x3FFFULL) != 0ULL) {
+    return FALSE;
+  }
+  for (Pg = 1u; Pg < (G7_DCP_CUR_SLAB_BYTES / 4096u); ++Pg) {
+    UINT64  PgGpa = SlabGpa + (UINT64)Pg * 4096ULL;
+    if (PgGpa < SlabGpa ||
+        CsmPhysGetRamPagePtr (M, PgGpa) != Base + (CSM_SIZE)Pg * 4096u) {
+      return FALSE;
+    }
+  }
+  ZeroMem (&Args, sizeof (Args));
+  Args.Arg0 = G7_CSM_CTL_MAGIC;
+  Args.Arg1 = G7_CSM_CTL_OP_DISPLAY_MAP_ARENA;
+  Args.Arg2 = (UINT64)G7_DCP_ARENA_CURSOR_SLAB;
+  Args.Arg3 = (UINT64)(UINTN)Base;
+  Args.Arg4 = (UINT64)G7_DCP_CUR_SLAB_BYTES;
+  ArmCallHvc (&Args);
+  if (Args.Arg0 != G7_CSM_CTL_ACK || (INT64)Args.Arg1 < 0) {
+    DEBUG ((DEBUG_ERROR,
+            "[G7DISP] direct cursor arena2 map failed ack=0x%Lx rc=%Ld gpa=0x%Lx pa=0x%Lx\r\n",
+            Args.Arg0, (INT64)Args.Arg1, SlabGpa, (UINT64)(UINTN)Base));
+    return FALSE;
+  }
+  G7DcpArena2Gpa    = SlabGpa;
+  G7DcpArena2Mapped = TRUE;
+  return TRUE;
+#else
+  (VOID)M;
+  return FALSE;
+#endif
+}
+
+STATIC BOOLEAN
+G7DirectDcpAttachCursor (
+  IN     CSM_MACHINE                       *M,
+  IN OUT struct hv_csm_display_commit_desc *Desc,
+  IN     UINT32                            PriW,
+  IN     UINT32                            PriH,
+  IN     CONST struct hv_csm_display_rect  *PriDst
+  )
+{
+#ifdef G7_DISP_REG_BASE
+  UINT32                      Ctrl;
+  UINT32                      Pos;
+  UINT8                       ReqVis;
+  UINT8                       AlphaMode;
+  UINT32                      Slot;
+  UINT32                      CurW;
+  UINT32                      CurH;
+  INT32                       CurX;
+  INT32                       CurY;
+  UINT8                       OutVis = 0u;
+  struct hv_csm_display_rect  CurSrc;
+  struct hv_csm_display_rect  CurDst;
+
+  if (!G7DirectDcpEnsureCursorArena (M)) {
+    return FALSE;
+  }
+  // Atomically consume W1S shape_dirty (BIT3) without taking blocking CsmDevLock.
+  Ctrl = __atomic_fetch_and (&M->Vga.CurCtrl, ~G7_CUR_CTRL_SHAPE_DIRTY, __ATOMIC_ACQ_REL);
+  Pos  = __atomic_load_n (&M->Vga.CurPos, __ATOMIC_ACQUIRE);
+  __atomic_store_n (&M->Vga.CurDirty, 0u, __ATOMIC_RELEASE);
+
+  ReqVis    = ((Ctrl & G7_CUR_CTRL_VISIBLE) != 0u) ? 1u : 0u;
+  AlphaMode = ((Ctrl & G7_CUR_CTRL_PREMULT) != 0u) ? G7_DCP_ALPHA_PREMULT : G7_DCP_ALPHA_STRAIGHT;
+  Slot      = ((Ctrl & G7_CUR_CTRL_SLOT_MASK) != 0u) ? 1u : 0u;
+  CurW      = (Ctrl >> 8) & 0xFFu;
+  CurH      = (Ctrl >> 16) & 0xFFu;
+  CurX      = (INT32)(INT16)(Pos & 0xFFFFu);
+  CurY      = (INT32)(INT16)(Pos >> 16);
+
+  g7_dcp_compute_cursor_geom (
+    CurX, CurY, CurW, CurH, ReqVis,
+    PriW, PriH, PriDst,
+    G7DcpMinScaleQ8, G7DcpMaxScaleQ8,
+    &OutVis, &CurSrc, &CurDst
+    );
+
+  Desc->cur_arena_id   = G7_DCP_ARENA_CURSOR_SLAB;
+  Desc->cur_offset     = Slot * G7_DCP_CUR_SLOT_BYTES;
+  Desc->cur_surf_w     = (UINT16)G7_DCP_CUR_CANVAS_DIM;
+  Desc->cur_surf_h     = (UINT16)G7_DCP_CUR_CANVAS_DIM;
+  Desc->cur_pitch      = (UINT16)G7_DCP_CUR_CANVAS_PITCH;
+  Desc->cur_visible    = OutVis;
+  Desc->cur_alpha_mode = AlphaMode;
+  Desc->cur_src        = CurSrc;
+  Desc->cur_dst        = CurDst;
+  Desc->flags         |= G7_DCP_COMMIT_CUR_UPD;
+  if ((Ctrl & G7_CUR_CTRL_SHAPE_DIRTY) != 0u) {
+    Desc->flags |= G7_DCP_COMMIT_CURSOR_CLEAN;
+  }
+  return TRUE;
+#else
+  (VOID)M;
+  (VOID)Desc;
+  (VOID)PriW;
+  (VOID)PriH;
+  (VOID)PriDst;
+  return FALSE;
+#endif
+}
+#endif
+
+STATIC VOID
+G7DirectDcpRestoreGop (
+  VOID
+  )
+{
+#if defined(EFI_BOOT_SERVICES_SIGNATURE) && (defined(__aarch64__) || defined(_M_ARM64))
+  ARM_HVC_ARGS  Args;
+
+  if (CsmGetVcpuId () != 0u || (!G7DcpHasPrimary && !G7DcpActive)) {
+    return;
+  }
+  g7_dcp_build_restore_gop_desc (&G7DcpCommitDesc);
+  G7DcpCleanDescCache (&G7DcpCommitDesc, sizeof (G7DcpCommitDesc));
+  ZeroMem (&Args, sizeof (Args));
+  Args.Arg0 = G7_CSM_CTL_MAGIC;
+  Args.Arg1 = G7_CSM_CTL_OP_DISPLAY_COMMIT;
+  Args.Arg2 = (UINT64)(UINTN)&G7DcpCommitDesc;
+  ArmCallHvc (&Args);
+  G7DcpHasPrimary = FALSE;
+  G7DcpLastArena  = 0xFFFFFFFFu;
+  DEBUG ((DEBUG_ERROR,
+          "[G7DISP] direct restore-gop ack=0x%Lx rc=%Ld\r\n",
+          Args.Arg0, (INT64)Args.Arg1));
+#endif
+}
+
+STATIC VOID
+G7DirectDcpFailClosed (
+  IN UEFI_CSM_HOST_CTX  *Host,
+  IN CONST CHAR8        *Reason,
+  IN UINT64             Ack,
+  IN INT64              Rc,
+  IN UINT64             Diag
+  )
+{
+#if defined(EFI_BOOT_SERVICES_SIGNATURE) && (defined(__aarch64__) || defined(_M_ARM64))
+  DEBUG ((DEBUG_ERROR,
+          "[G7DISP] direct fail-closed reason=%a ack=0x%Lx rc=%Ld diag=0x%Lx (fallback GOP)\r\n",
+          Reason, Ack, Rc, Diag));
+  G7DcpFailed = TRUE;
+  G7DcpActive = FALSE;
+#ifdef G7_DISP_REG_BASE
+  if (Host != NULL && Host->Machine != NULL) {
+    Host->Machine->Vga.DispCaps &= ~(G7_DISP_CAP_DIRECT_DCP | G7_DISP_CAP_HW_CURSOR);
+  }
+#else
+  (VOID)Host;
+#endif
+  G7DirectDcpRestoreGop ();
+#else
+  (VOID)Host;
+  (VOID)Reason;
+  (VOID)Ack;
+  (VOID)Rc;
+  (VOID)Diag;
+#endif
+}
+
 STATIC VOID
 G7DisplayPromotionMaybeInit (
-  VOID
+  IN UEFI_CSM_HOST_CTX  *Host
   )
 {
 #if defined(EFI_BOOT_SERVICES_SIGNATURE) && (defined(__aarch64__) || defined(_M_ARM64))
@@ -87,39 +423,113 @@ G7DisplayPromotionMaybeInit (
   Args.Arg0 = G7_CSM_CTL_MAGIC;
   Args.Arg1 = G7_CSM_CTL_OP_QUERY;
   ArmCallHvc (&Args);
-  if (Args.Arg0 != G7_CSM_CTL_ACK ||
-      (Args.Arg1 & G7_CSM_CTL_CAP_PROMOTION_120) == 0ULL) {
+  if (Args.Arg0 != G7_CSM_CTL_ACK) {
     return;
   }
+  G7DcpQueryCaps = Args.Arg1;
 
-  ZeroMem (&Args, sizeof (Args));
-  Args.Arg0 = G7_CSM_CTL_MAGIC;
-  Args.Arg1 = G7_CSM_CTL_OP_DISPLAY_INIT;
-  ArmCallHvc (&Args);
-  Rc = (INT64)Args.Arg1;
-  if (Args.Arg0 != G7_CSM_CTL_ACK || Rc < 0) {
-    G7PromoFailed = TRUE;
+  if ((G7DcpQueryCaps & G7_CSM_CTL_CAP_PROMOTION_120) != 0ULL) {
+    ZeroMem (&Args, sizeof (Args));
+    Args.Arg0 = G7_CSM_CTL_MAGIC;
+    Args.Arg1 = G7_CSM_CTL_OP_DISPLAY_INIT;
+    ArmCallHvc (&Args);
+    Rc = (INT64)Args.Arg1;
+    if (Args.Arg0 != G7_CSM_CTL_ACK || Rc < 0) {
+      G7PromoFailed = TRUE;
+      DEBUG ((
+        DEBUG_ERROR,
+        "[G7DISP] promotion init failed ack=0x%Lx rc=%Ld diag=0x%Lx (staying on GOP)\r\n",
+        Args.Arg0,
+        Rc,
+        Args.Arg3
+        ));
+      return;
+    }
+
+    G7PromoHz     = (UINT32)((Args.Arg2 >> 32) & 0xFFFFu);
+    G7PromoW      = (UINT32)((Args.Arg2 >> 16) & 0xFFFFu);
+    G7PromoH      = (UINT32)(Args.Arg2 & 0xFFFFu);
+    G7PromoActive = TRUE;
     DEBUG ((
       DEBUG_ERROR,
-      "[G7DISP] promotion init failed ack=0x%Lx rc=%Ld diag=0x%Lx (staying on GOP)\r\n",
-      Args.Arg0,
-      Rc,
-      Args.Arg3
+      "[G7DISP] promotion active mode=%ux%u@%uHz\r\n",
+      G7PromoW,
+      G7PromoH,
+      G7PromoHz
       ));
-    return;
   }
 
-  G7PromoHz     = (UINT32)((Args.Arg2 >> 32) & 0xFFFFu);
-  G7PromoW      = (UINT32)((Args.Arg2 >> 16) & 0xFFFFu);
-  G7PromoH      = (UINT32)(Args.Arg2 & 0xFFFFu);
-  G7PromoActive = TRUE;
-  DEBUG ((
-    DEBUG_ERROR,
-    "[G7DISP] promotion active mode=%ux%u@%uHz\r\n",
-    G7PromoW,
-    G7PromoH,
-    G7PromoHz
-    ));
+  // Probe Direct Zero-Copy DCP Scanout (OP_QUERY BIT8) + Arena 0/1 mapping.
+  if ((G7DcpQueryCaps & G7_CSM_CTL_CAP_DISPLAY_ZEROCOPY) != 0ULL &&
+      !G7DcpFailed && Host != NULL && Host->Machine != NULL &&
+      Host->Machine->Vram != NULL &&
+      (((UINT64)(UINTN)Host->Machine->Vram) & 0x3FFFULL) == 0ULL) {
+    ZeroMem (&Args, sizeof (Args));
+    Args.Arg0 = G7_CSM_CTL_MAGIC;
+    Args.Arg1 = G7_CSM_CTL_OP_DISPLAY_GET_CAPS;
+    Args.Arg2 = 0ULL;
+    ArmCallHvc (&Args);
+    Rc = (INT64)Args.Arg1;
+    if (Args.Arg0 == G7_CSM_CTL_ACK && Rc == 0) {
+      UINT32  Pw    = (UINT32)((Args.Arg2 >> 48) & 0xFFFFu);
+      UINT32  Ph    = (UINT32)((Args.Arg2 >> 32) & 0xFFFFu);
+      UINT32  Notch = (UINT32)((Args.Arg2 >> 16) & 0xFFFFu);
+      UINT32  Hz    = (UINT32)(Args.Arg2 & 0xFFFFu);
+      if (Pw >= G7_DCP_MIN_RECT_DIM && Ph >= G7_DCP_MIN_RECT_DIM && Notch < Ph) {
+        G7DcpPanelW      = Pw;
+        G7DcpPanelH      = Ph;
+        G7DcpNotchRows   = Notch;
+        G7DcpRefreshHz   = (Hz != 0u) ? Hz : (G7PromoHz ? G7PromoHz : 120u);
+        G7DcpPrimarySlot = (UINT32)(Args.Arg3 & 0xFu);
+        G7DcpCursorSlot  = (UINT32)((Args.Arg3 >> 4) & 0xFu);
+        G7DcpMinScaleQ8  = (UINT32)((Args.Arg3 >> 8) & 0xFFu);
+        G7DcpMaxScaleQ8  = (UINT32)((Args.Arg3 >> 16) & 0xFFFFu);
+        G7DcpDispCaps    = (UINT32)(Args.Arg3 >> 32);
+
+        // Map Arena 0 (guest 128 MiB 16 KiB-aligned LFB M->Vram) once.
+        ZeroMem (&Args, sizeof (Args));
+        Args.Arg0 = G7_CSM_CTL_MAGIC;
+        Args.Arg1 = G7_CSM_CTL_OP_DISPLAY_MAP_ARENA;
+        Args.Arg2 = (UINT64)G7_DCP_ARENA_LFB;
+        Args.Arg3 = (UINT64)(UINTN)Host->Machine->Vram;
+        Args.Arg4 = (UINT64)CSM_GPA_LFB_SIZE;
+        ArmCallHvc (&Args);
+        if (Args.Arg0 == G7_CSM_CTL_ACK && (INT64)Args.Arg1 == 0) {
+          G7DcpArena0Mapped = TRUE;
+          G7DcpActive       = TRUE;
+          (VOID)G7DirectDcpEnsureArena1 ();
+#ifdef G7_DISP_REG_BASE
+          {
+            UINT32  RegCaps = G7_DISP_CAP_DIRECT_DCP | ((G7DcpRefreshHz & 0xFFFFu) << 16);
+            if ((G7DcpDispCaps & G7_DCP_CAP_CURSOR) != 0u &&
+                (G7DcpQueryCaps & G7_CSM_CTL_CAP_DISPLAY_CURSOR) != 0ULL) {
+              RegCaps |= G7_DISP_CAP_HW_CURSOR;
+            }
+            if ((G7DcpDispCaps & G7_DCP_CAP_XRGB_IS_ALPHA_QUIRK) != 0u) {
+              RegCaps |= G7_DISP_CAP_XRGB_IS_ALPHA;
+            }
+            Host->Machine->Vga.DispCaps      = RegCaps;
+            Host->Machine->Vga.DispPanelSize = (G7DcpPanelW & 0xFFFFu) | ((G7DcpPanelH & 0xFFFFu) << 16);
+            Host->Machine->Vga.DispNotchRows = G7DcpNotchRows;
+          }
+#endif
+          DEBUG ((
+            DEBUG_ERROR,
+            "[G7DISP] direct-dcp active mode=%ux%u@%uHz notch=%u disp_caps=0x%x arena1=%u\r\n",
+            G7DcpPanelW, G7DcpPanelH, G7DcpRefreshHz, G7DcpNotchRows,
+            G7DcpDispCaps, G7DcpArena1Mapped ? 1u : 0u
+            ));
+        } else {
+          G7DcpFailed = TRUE;
+          DEBUG ((DEBUG_ERROR,
+                  "[G7DISP] direct arena0 map failed ack=0x%Lx rc=%Ld vram=0x%Lx\r\n",
+                  Args.Arg0, (INT64)Args.Arg1, (UINT64)(UINTN)Host->Machine->Vram));
+        }
+      }
+    }
+  }
+#else
+  (VOID)Host;
 #endif
 }
 
@@ -137,7 +547,7 @@ G7DisplayPromotionPresent (
     return;
   }
   if (!G7PromoChecked) {
-    G7DisplayPromotionMaybeInit ();
+    G7DisplayPromotionMaybeInit (Host);
   }
   if (!G7PromoActive) {
     return;
@@ -220,6 +630,96 @@ G7DisplayPromotionFlushCoalesced (
     return;
   }
   G7DisplayPromotionPresent (Host, FALSE);
+#else
+  (VOID)Host;
+#endif
+}
+
+STATIC VOID
+G7DisplayPromotionPoll (
+  IN UEFI_CSM_HOST_CTX  *Host
+  )
+{
+#if defined(EFI_BOOT_SERVICES_SIGNATURE) && (defined(__aarch64__) || defined(_M_ARM64))
+  ARM_HVC_ARGS  Args;
+
+  if (Host == NULL || CsmGetVcpuId () != 0u || G7DcpPollInProgress) {
+    return;
+  }
+  G7DcpPollInProgress = TRUE;
+
+  if (!G7PromoChecked) {
+    G7DisplayPromotionMaybeInit (Host);
+  }
+
+  if (G7DcpActive && !G7DcpFailed && Host->Machine != NULL) {
+    // 1. Instant low-latency cursor-only DCP commit on G7_CUR_REG_KICK without marking primary dirty.
+#ifdef G7_DISP_REG_BASE
+    if (G7DcpHasPrimary &&
+        __atomic_load_n (&Host->Machine->Vga.CurDirty, __ATOMIC_ACQUIRE) != 0u) {
+      ZeroMem (&G7DcpCommitDesc, sizeof (G7DcpCommitDesc));
+      G7DcpCommitDesc.version = G7_DCP_COMMIT_VERSION;
+      if (G7DirectDcpAttachCursor (Host->Machine, &G7DcpCommitDesc,
+                                   G7DcpLastPriW, G7DcpLastPriH, &G7DcpLastPriDst)) {
+        G7DcpCleanDescCache (&G7DcpCommitDesc, sizeof (G7DcpCommitDesc));
+        ZeroMem (&Args, sizeof (Args));
+        Args.Arg0 = G7_CSM_CTL_MAGIC;
+        Args.Arg1 = G7_CSM_CTL_OP_DISPLAY_COMMIT;
+        Args.Arg2 = (UINT64)(UINTN)&G7DcpCommitDesc;
+        ArmCallHvc (&Args);
+        if (Args.Arg0 != G7_CSM_CTL_ACK || (INT64)Args.Arg1 < 0) {
+          G7DirectDcpFailClosed (Host, "cursor-commit", Args.Arg0, (INT64)Args.Arg1, Args.Arg3);
+          G7DcpPollInProgress = FALSE;
+          return;
+        }
+        G7DirectDcpPublishVsync (Host, Args.Arg2, Args.Arg3);
+        G7DcpCursorCommits++;
+      } else {
+        __atomic_store_n (&Host->Machine->Vga.CurDirty, 0u, __ATOMIC_RELEASE);
+      }
+    }
+#endif
+    // 2. Poll lockless OP_DISPLAY_VSYNC_INFO (rate-limited to >= 250 us) to refresh
+    //    real ProMotion D594 phase and pump async A456->A458->D594 between guest presents.
+    UINT64  NowNs = G7PowerNowNs (Host);
+    if (NowNs < G7DcpLastPollNs || (NowNs - G7DcpLastPollNs) >= 250000ULL) {
+      G7DcpLastPollNs = NowNs;
+      ZeroMem (&Args, sizeof (Args));
+      Args.Arg0 = G7_CSM_CTL_MAGIC;
+      Args.Arg1 = G7_CSM_CTL_OP_DISPLAY_VSYNC_INFO;
+      ArmCallHvc (&Args);
+      if (Args.Arg0 == G7_CSM_CTL_ACK) {
+        UINT64  StateFlags = Args.Arg3;
+        if ((StateFlags & G7_DCP_STATE_MASK) == G7_DCP_STATE_FAILED) {
+          G7DirectDcpFailClosed (Host, "vsync-state-failed", Args.Arg0, -1, StateFlags);
+          G7DcpPollInProgress = FALSE;
+          return;
+        }
+        G7DirectDcpPublishVsync (Host, Args.Arg1, Args.Arg2);
+        if ((StateFlags & (G7_DCP_STATE_SWAP_INFLIGHT | G7_DCP_STATE_PENDING_COMMIT)) != 0ULL) {
+          ZeroMem (&G7DcpCommitDesc, sizeof (G7DcpCommitDesc));
+          G7DcpCommitDesc.version = G7_DCP_COMMIT_VERSION;
+          G7DcpCommitDesc.flags   = G7_DCP_COMMIT_POLL_ONLY;
+          G7DcpCleanDescCache (&G7DcpCommitDesc, sizeof (G7DcpCommitDesc));
+          ZeroMem (&Args, sizeof (Args));
+          Args.Arg0 = G7_CSM_CTL_MAGIC;
+          Args.Arg1 = G7_CSM_CTL_OP_DISPLAY_COMMIT;
+          Args.Arg2 = (UINT64)(UINTN)&G7DcpCommitDesc;
+          ArmCallHvc (&Args);
+          if (Args.Arg0 != G7_CSM_CTL_ACK || (INT64)Args.Arg1 < 0) {
+            G7DirectDcpFailClosed (Host, "poll-only", Args.Arg0, (INT64)Args.Arg1, Args.Arg3);
+            G7DcpPollInProgress = FALSE;
+            return;
+          }
+          G7DirectDcpPublishVsync (Host, Args.Arg2, Args.Arg3);
+        }
+      }
+    }
+  } else {
+    G7DisplayPromotionFlushCoalesced (Host);
+  }
+
+  G7DcpPollInProgress = FALSE;
 #else
   (VOID)Host;
 #endif
@@ -1164,6 +1664,232 @@ G7PresentCopyToGop (
 #include "G7ZeroCopyScanout.inc"
 #endif
 
+// Direct Zero-Copy DCP Scanout fast path: commits either GPU-resident Arena 1
+// (g_2d.pool_mem, zero AGX present compute shader, zero 30.8 MiB GOP copy,
+// zero dc cvac) or CPU-written Arena 0 (M->Vram with CPU_DIRTY_CLEAN) directly
+// to Apple DCP hardware with optional Layer-1/3 hardware cursor.
+// Returns TRUE if handled directly by DCP, FALSE to fall back to AGX/CPU GOP.
+STATIC BOOLEAN
+G7DirectDcpTryPresentFrame (
+  IN OUT UEFI_CSM_HOST_CTX  *Host,
+  IN     CONST CSM_U32      *Pixels,
+  IN     CSM_U32            W,
+  IN     CSM_U32            H,
+  IN     CSM_U32            Pitch
+  )
+{
+#if defined(EFI_BOOT_SERVICES_SIGNATURE) && (defined(__aarch64__) || defined(_M_ARM64))
+  CSM_MACHINE                 *M;
+  struct hv_csm_display_rect  PriDst;
+  UINT32                      PriArena   = 0u;
+  UINT64                      PriOffset  = 0ULL;
+  UINT32                      PriPitch   = 0u;
+  UINT32                      CommitFlags = G7_DCP_COMMIT_PRI_UPD;
+  UINT16                      DirtyY0    = 0u;
+  UINT16                      DirtyY1    = (UINT16)H;
+  BOOLEAN                     UseArena1  = FALSE;
+  UINT32                      Arena1SurfId = 0u;
+  UINT64                      Arena1Fence  = 0ULL;
+  UINT64                      Arena1Epoch  = 0ULL;
+  ARM_HVC_ARGS                Args;
+  INT64                       Rc;
+
+  if (CsmGetVcpuId () != 0u || Host == NULL || Host->Machine == NULL ||
+      Pixels == NULL || W == 0u || H == 0u || Pitch < W || H > 65535u) {
+    return FALSE;
+  }
+  if (!G7PromoChecked) {
+    G7DisplayPromotionMaybeInit (Host);
+  }
+  if (!G7DcpActive || G7DcpFailed) {
+    return FALSE;
+  }
+
+  M = Host->Machine;
+  if (!g7_dcp_compute_primary_dst (
+         W, H, G7DcpPanelW, G7DcpPanelH, G7DcpNotchRows,
+         G7DcpMinScaleQ8, G7DcpMaxScaleQ8, &PriDst)) {
+    if (G7DcpHasPrimary) {
+      G7DirectDcpRestoreGop ();
+    }
+    return FALSE;
+  }
+
+  // 1. Prefer GPU-resident Arena 1 (g_2d.pool_mem): ZERO AGX present shader,
+  //    ZERO 30.8 MiB GOP copy, ZERO dc cvac!
+#ifdef G7_ZEROCOPY_SCANOUT
+  G7ZeroCopySyncMmioEpochs (M);
+  if (G7DirectDcpEnsureArena1 ()) {
+    struct g7_zc_resolved_source  Probe;
+    if (G7ZeroCopyResolvePrimaryForDcp (M, W, H, Pitch, &Probe) &&
+        Probe.pool_pa >= G7DcpArena1Pa) {
+      UINT64  Off   = Probe.pool_pa - G7DcpArena1Pa;
+      UINT64  Span  = (UINT64)H * (UINT64)Probe.pitch_bytes;
+      if ((Off & 63ULL) == 0ULL && (Probe.pitch_bytes & 63u) == 0u &&
+          Off <= G7DcpArena1Bytes && Span <= G7DcpArena1Bytes - Off) {
+        UINT32  AccMinY = 0u, AccMaxY = 0u;
+        UseArena1    = TRUE;
+        PriArena     = G7_DCP_ARENA_G7_2D_POOL;
+        PriOffset    = Off;
+        PriPitch     = Probe.pitch_bytes;
+        CommitFlags  = G7_DCP_COMMIT_PRI_UPD;
+        Arena1SurfId = Probe.surf_id;
+        Arena1Fence  = Probe.gpu_fence_seq;
+        Arena1Epoch  = Probe.gpu_gen_epoch;
+        if (g7_agx_2d_get_dirty_rows (Probe.surf_id, &AccMinY, &AccMaxY, 0u) == 0 &&
+            AccMinY < AccMaxY && AccMaxY <= H) {
+          DirtyY0 = (UINT16)AccMinY;
+          DirtyY1 = (UINT16)AccMaxY;
+        }
+      }
+    }
+  }
+#endif
+
+  // 2. Otherwise scan directly from CPU-written Arena 0 (M->Vram) when Pixels
+  //    points into guest LFB with 64-byte aligned offset & pitch.
+  if (!UseArena1) {
+    UINTN   VramBase = (UINTN)M->Vram;
+    UINTN   PxAddr   = (UINTN)Pixels;
+    UINT64  PitchB   = (UINT64)Pitch * 4ULL;
+    UINT64  Span     = (UINT64)H * PitchB;
+    if (M->Vram == NULL || !G7DcpArena0Mapped ||
+        PxAddr < VramBase || PxAddr >= VramBase + (UINTN)CSM_GPA_LFB_SIZE) {
+      if (G7DcpHasPrimary) {
+        G7DirectDcpRestoreGop ();
+      }
+      return FALSE;
+    }
+    PriOffset = (UINT64)(PxAddr - VramBase);
+    if ((PriOffset & 63ULL) != 0ULL || (PitchB & 63ULL) != 0ULL ||
+        PriOffset > CSM_GPA_LFB_SIZE || Span > CSM_GPA_LFB_SIZE - PriOffset) {
+      if (G7DcpHasPrimary) {
+        G7DirectDcpRestoreGop ();
+      }
+      return FALSE;
+    }
+    PriArena    = G7_DCP_ARENA_LFB;
+    PriPitch    = (UINT32)PitchB;
+    CommitFlags = G7_DCP_COMMIT_PRI_UPD | G7_DCP_COMMIT_CPU_DIRTY_CLEAN;
+    DirtyY0     = 0u;
+    DirtyY1     = (UINT16)H;
+  }
+
+  // Idle skip when scanning the exact same Arena 1 surface/fence with clean cursor.
+  if (UseArena1 && G7DcpHasPrimary &&
+      G7DcpLastArena == G7_DCP_ARENA_G7_2D_POOL &&
+      G7DcpLastOffset == PriOffset &&
+      G7DcpLastPriW == W && G7DcpLastPriH == H &&
+      G7DcpLastPitch == PriPitch &&
+      G7DcpLastFenceSeq == Arena1Fence &&
+      G7DcpLastGenEpoch == Arena1Epoch
+#ifdef G7_DISP_REG_BASE
+      && __atomic_load_n (&M->Vga.CurDirty, __ATOMIC_ACQUIRE) == 0u
+#endif
+      ) {
+    G7PresentState.SkippedFrames++;
+    G7DisplayPromotionPoll (Host);
+    return TRUE;
+  }
+
+  ZeroMem (&G7DcpCommitDesc, sizeof (G7DcpCommitDesc));
+  G7DcpCommitDesc.version        = G7_DCP_COMMIT_VERSION;
+  G7DcpCommitDesc.flags          = CommitFlags;
+  G7DcpCommitDesc.pri_arena_id   = PriArena;
+  G7DcpCommitDesc.pri_format     = G7_DCP_FMT_BGRA8888;
+  G7DcpCommitDesc.pri_offset     = PriOffset;
+  G7DcpCommitDesc.pri_surf_w     = W;
+  G7DcpCommitDesc.pri_surf_h     = H;
+  G7DcpCommitDesc.pri_pitch      = PriPitch;
+  G7DcpCommitDesc.pri_colorspace = G7_DCP_CS_P3_D65;
+  G7DcpCommitDesc.pri_dirty_y0   = DirtyY0;
+  G7DcpCommitDesc.pri_dirty_y1   = DirtyY1;
+  G7DcpCommitDesc.pri_src        = (struct hv_csm_display_rect){ 0u, 0u, W, H };
+  G7DcpCommitDesc.pri_dst        = PriDst;
+
+  (VOID)G7DirectDcpAttachCursor (M, &G7DcpCommitDesc, W, H, &PriDst);
+  G7DcpCleanDescCache (&G7DcpCommitDesc, sizeof (G7DcpCommitDesc));
+
+  ZeroMem (&Args, sizeof (Args));
+  Args.Arg0 = G7_CSM_CTL_MAGIC;
+  Args.Arg1 = G7_CSM_CTL_OP_DISPLAY_COMMIT;
+  Args.Arg2 = (UINT64)(UINTN)&G7DcpCommitDesc;
+  ArmCallHvc (&Args);
+  Rc = (INT64)Args.Arg1;
+  if (Args.Arg0 != G7_CSM_CTL_ACK || Rc < 0) {
+    G7DirectDcpFailClosed (Host, "pri-commit", Args.Arg0, Rc, Args.Arg3);
+    return FALSE;
+  }
+
+  G7DirectDcpPublishVsync (Host, Args.Arg2, Args.Arg3);
+  if (Rc > 0) {
+    G7DcpCoalesced++;
+  }
+  G7DcpHasPrimary   = TRUE;
+  G7DcpLastPriW     = W;
+  G7DcpLastPriH     = H;
+  G7DcpLastPriDst   = PriDst;
+  G7DcpLastArena    = PriArena;
+  G7DcpLastOffset   = PriOffset;
+  G7DcpLastPitch    = PriPitch;
+  G7DcpLastFenceSeq = Arena1Fence;
+  G7DcpLastGenEpoch = Arena1Epoch;
+  G7DcpCommits++;
+  if (UseArena1) {
+    G7DcpArena1Commits++;
+#ifdef G7_ZEROCOPY_SCANOUT
+    (VOID)g7_agx_2d_get_dirty_rows (Arena1SurfId, NULL, NULL, 1u);
+#endif
+  }
+
+  G7PresentedFrames++;
+  G7PresentState.VerifiedFrames++;
+  G7PresentState.Valid            = FALSE;
+  G7PresentState.BorderGuardValid = FALSE;
+  G7PresentState.LastW            = W;
+  G7PresentState.LastH            = H;
+  G7PresentState.LastGopW         = Host->GopW;
+  G7PresentState.LastGopH         = Host->GopH;
+  G7PresentState.LastFbStride     = Host->FbStride;
+  G7PresentState.LastFbBase       = Host->FbBase;
+  G7PresentState.GpuOwnedDisplay  = TRUE;
+  G7PresentState.LastStartNs      = Host->StartNs;
+  Host->LastPresentW              = W;
+  Host->LastPresentH              = H;
+  Host->LastFrameValid            = FALSE;
+  Host->PresentCount++;
+  G7PresentState.LastPresentCount = Host->PresentCount;
+
+  if (G7PresentedFrames == 1u) {
+    DEBUG ((
+      DEBUG_ERROR,
+      "[G7GPU] first frames=%u partial=%u skipped=%u verified=%u src=%ux%u(p=%u) dcp=1 arena=%u\r\n",
+      G7PresentedFrames,
+      G7PresentState.PartialFrames,
+      G7PresentState.SkippedFrames,
+      G7PresentState.VerifiedFrames,
+      W, H, Pitch, PriArena
+      ));
+  }
+  if (G7DcpCommits == 1u || (G7DcpCommits % G7_PRESENT_LOG_INTERVAL) == 0u) {
+    DEBUG ((
+      DEBUG_ERROR,
+      "[G7DISP] direct commits=%u arena1=%u cur=%u coal=%u src=%ux%u(p=%u) dst=%ux%u@%u,%u\r\n",
+      G7DcpCommits, G7DcpArena1Commits, G7DcpCursorCommits, G7DcpCoalesced,
+      W, H, PriPitch, PriDst.w, PriDst.h, PriDst.x, PriDst.y
+      ));
+  }
+  return TRUE;
+#else
+  (VOID)Host;
+  (VOID)Pixels;
+  (VOID)W;
+  (VOID)H;
+  (VOID)Pitch;
+  return FALSE;
+#endif
+}
+
 // Entry hook called from UefiPresentFb:
 //   if (G7PresentFrame (Host, Pixels, W, H, Pitch)) { return; }
 // Returns TRUE if the frame was skipped (identical) or successfully presented
@@ -1215,6 +1941,12 @@ G7PresentFrame (
       G7PresentState.BorderGuardValid = FALSE;
     }
     return FALSE;
+  }
+
+  // Prefer Direct Zero-Copy DCP Scanout (Arena 1 GPU pool / Arena 0 LFB + HW cursor)
+  // when Aura advertises BIT(8) DISPLAY_ZEROCOPY; fails closed seamlessly to AGX GOP.
+  if (G7DirectDcpTryPresentFrame (Host, Pixels, W, H, Pitch)) {
+    return TRUE;
   }
 
   // Enforce native 30-bit centered scaling, alignment, and source/dest caps.

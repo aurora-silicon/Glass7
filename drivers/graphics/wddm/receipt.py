@@ -248,7 +248,7 @@ def check(guest, bench=None, board=None, previous=None, *, native=False, require
         return int(fields[0])
 
     width, height = number("disp_w"), number("disp_h")
-    require((width, height) in ((800, 600), (1728, 1117)), "unexpected mode")
+    require((width, height) in ((800, 600), (1728, 1117), (3456, 2160), (3456, 2234)), "unexpected mode")
     vram_mb = number("vram_mb")
     require(vram_mb in (16, 32, 64, 128, 256), f"unexpected vram_mb={vram_mb}")
     mode = f"{width}x{height}".encode()
@@ -473,8 +473,23 @@ def check(guest, bench=None, board=None, previous=None, *, native=False, require
             result["render3d"] = render3d_evidence(lines, data)
         if not native or combined or require_render3d:
             frames = re.findall(rb"\[G7GPU\] \w+ frames=(\d+) .*?verified=(\d+) src=" + mode + rb"\(", data)
-            require(frames and int(frames[-1][1]) > 0, "no checked presentation in the guest mode")
-            result.update(frames=int(frames[-1][0]), verified=int(frames[-1][1]))
+            direct = re.findall(
+                rb"\[G7DISP\] direct commits=(\d+) arena1=(\d+) cur=(\d+) coal=(\d+) src=" + mode + rb"\(",
+                data,
+            )
+            has_gpu_frames = bool(frames and int(frames[-1][1]) > 0)
+            has_direct = bool(direct and int(direct[-1][0]) > 0 and int(direct[-1][1]) > 0)
+            require(has_gpu_frames or has_direct, "no checked presentation in the guest mode")
+            if has_gpu_frames:
+                result.update(frames=int(frames[-1][0]), verified=int(frames[-1][1]))
+            else:
+                commits, arena1, cur, coal = (int(x) for x in direct[-1])
+                result.update(frames=commits, verified=arena1, direct_dcp=True,
+                              direct_arena1=arena1, hw_cursor=cur > 0, coalesced=coal)
+            if has_direct and has_gpu_frames:
+                commits, arena1, cur, coal = (int(x) for x in direct[-1])
+                result.update(direct_dcp=True, direct_commits=commits,
+                              direct_arena1=arena1, hw_cursor=cur > 0, coalesced=coal)
     if combined:
         require(board, "combined mode requires a physical RAM receipt")
     if require_render3d:

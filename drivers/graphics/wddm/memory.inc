@@ -37,7 +37,10 @@ static BOOLEAN valid_surface(const SURFACE *s) {
         return FALSE;
     if (s->format != D3DDDIFMT_X8R8G8B8 && s->format != D3DDDIFMT_A8R8G8B8)
         return FALSE;
-    return s->pitch == s->width * 4 && (UINT64)s->height * s->pitch <= 64u * 1024 * 1024;
+    BOOLEAN pitch_ok = (s->pitch == s->width * 4u) ? TRUE : FALSE;
+    if (!pitch_ok && s->type == D3DKMDT_STANDARDALLOCATION_SHAREDPRIMARYSURFACE)
+        pitch_ok = (s->pitch == g7_primary_stride(s->width)) ? TRUE : FALSE;
+    return pitch_ok && (UINT64)s->height * s->pitch <= 64u * 1024 * 1024;
 }
 static NTSTATUS
 G7GetStandardAllocationDriverData(IN_CONST_HANDLE ctx,
@@ -94,7 +97,9 @@ G7GetStandardAllocationDriverData(IN_CONST_HANDLE ctx,
     trace("Width", s.width);
     trace("Height", s.height);
     trace("Format", s.format);
-    s.pitch = s.width * 4;
+    s.pitch = (s.type == D3DKMDT_STANDARDALLOCATION_SHAREDPRIMARYSURFACE)
+                  ? g7_primary_stride(s.width)
+                  : (s.width * 4u);
     if (!valid_surface(&s))
         return STATUS_NOT_SUPPORTED;
     RtlCopyMemory(q->pAllocationPrivateDriverData, &s, sizeof(s));

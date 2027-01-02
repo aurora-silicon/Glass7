@@ -202,6 +202,7 @@ struct g72_submit_state {
     uint8_t  initialized;
     uint8_t  closed;
     uint8_t  faulted;
+    uint8_t  steady_vm_verified;
 };
 
 static struct g72_submit_state g_2d;
@@ -2265,6 +2266,7 @@ uint32_t g7_2d_submit_batch(const void *desc_page, uint32_t desc_bytes)
 
     /* 4. Acquire VM_present exclusively on q_cp (handoff from VM_render if needed). */
     if (g_2d.vm.shared != NULL) {
+        int role_switched = (g_2d.vm.shared->active_role != G7_AGX_SHARED_ROLE_PRESENT);
         int ast = g7_agx_shared_job_acquire(g_2d.vm.shared, G7_AGX_SHARED_ROLE_PRESENT);
         if (ast == G7_AGX_SHARED_ERR_BUSY) {
             unpin_all_surfaces();
@@ -2278,6 +2280,8 @@ uint32_t g7_2d_submit_batch(const void *desc_page, uint32_t desc_bytes)
             }
             return g72_fail(G7_2D_ERR_STATE, g_2d.vm.shared->last_upstream_status);
         }
+        if (role_switched)
+            g_2d.steady_vm_verified = 0u;
     } else {
         uint64_t ttbat_cur[2] = {0u, 0u};
         if (job->inflight_generation != 0u || job->inflight_count != 0u ||
@@ -2318,51 +2322,56 @@ uint32_t g7_2d_submit_batch(const void *desc_page, uint32_t desc_bytes)
     agxw_boot_clean_poc(boot, g_2d.cdm_mem.cpu, builder.cdm_len);
     agxw_boot_barrier(boot);
 
-    {
-        int st = agxw_g15_job_check_compute_vm(job, g_2d.vm.user_vm,
-                                               g_2d.cmd_scratch, G72_COMPUTE_CMD_BYTES);
-        if (st != 0) {
-            unpin_all_surfaces();
-            return terminal_fault("g72_check_vm", G7_2D_ERR_GPU_SUBMIT, st,
-                                  AGXW_G17_JOB_ERR_TRANSLATE,
-                                  job->refusal.detail.range_address, 0, 0u);
+    /* Verify compute VM + CDM physical readback on first batch after open or
+     * shared-job VM switch; skip redundant per-batch re-walks on steady-state UAT. */
+    if (!g_2d.steady_vm_verified) {
+        {
+            int st = agxw_g15_job_check_compute_vm(job, g_2d.vm.user_vm,
+                                                   g_2d.cmd_scratch, G72_COMPUTE_CMD_BYTES);
+            if (st != 0) {
+                unpin_all_surfaces();
+                return terminal_fault("g72_check_vm", G7_2D_ERR_GPU_SUBMIT, st,
+                                      AGXW_G17_JOB_ERR_TRANSLATE,
+                                      job->refusal.detail.range_address, 0, 0u);
+            }
         }
-    }
 
-    /* Verify CDM stream head (first launch) and tail (barrier+terminate) in physical RAM. */
-    {
-        uint8_t rb[48];
-        uint32_t head_n = builder.cdm_len < 44u ? builder.cdm_len : 44u;
-        uint64_t tail_va = G7_2D_CDM_VA + (uint64_t)(builder.cdm_len - 8u);
-        uint64_t tail_pa = 0u, tail_pte = 0u;
-        int32_t ust;
-        int st;
+        /* Verify CDM stream head (first launch) and tail (barrier+terminate) in physical RAM. */
+        {
+            uint8_t rb[48];
+            uint32_t head_n = builder.cdm_len < 44u ? builder.cdm_len : 44u;
+            uint64_t tail_va = G7_2D_CDM_VA + (uint64_t)(builder.cdm_len - 8u);
+            uint64_t tail_pa = 0u, tail_pte = 0u;
+            int32_t ust;
+            int st;
 
-        memset(rb, 0, sizeof(rb));
-        st = job->ops.read_physical(job->ops.context, g_2d.cdm_mem.physical, rb, head_n);
-        if (st != 0 || memcmp(rb, g_2d.cdm_staging, head_n) != 0) {
-            unpin_all_surfaces();
-            return terminal_fault("g72_cdm_head_phys", G7_2D_ERR_GPU_FAULT,
-                                  st != 0 ? st : -1, AGXW_G17_JOB_ERR_MAPPING,
-                                  G7_2D_CDM_VA, 0, 0u);
+            memset(rb, 0, sizeof(rb));
+            st = job->ops.read_physical(job->ops.context, g_2d.cdm_mem.physical, rb, head_n);
+            if (st != 0 || memcmp(rb, g_2d.cdm_staging, head_n) != 0) {
+                unpin_all_surfaces();
+                return terminal_fault("g72_cdm_head_phys", G7_2D_ERR_GPU_FAULT,
+                                      st != 0 ? st : -1, AGXW_G17_JOB_ERR_MAPPING,
+                                      G7_2D_CDM_VA, 0, 0u);
+            }
+            ust = agxw_kernel_uat_translate(g_2d.vm.user_vm, tail_va & ~(G72_PAGE_SIZE - 1u),
+                                            &tail_pa, &tail_pte);
+            if (ust != AGXW_KERNEL_UAT_OK) {
+                unpin_all_surfaces();
+                return terminal_fault("g72_cdm_tail_uat", G7_2D_ERR_GPU_FAULT, ust,
+                                      AGXW_G17_JOB_ERR_MAPPING, tail_va, 0, 0u);
+            }
+            memset(rb, 0, 8u);
+            st = job->ops.read_physical(job->ops.context,
+                                        tail_pa + (tail_va & (G72_PAGE_SIZE - 1u)),
+                                        rb, 8u);
+            if (st != 0 || memcmp(rb, g_2d.cdm_staging + (builder.cdm_len - 8u), 8u) != 0) {
+                unpin_all_surfaces();
+                return terminal_fault("g72_cdm_tail_phys", G7_2D_ERR_GPU_FAULT,
+                                      st != 0 ? st : -1, AGXW_G17_JOB_ERR_MAPPING,
+                                      tail_va, 0, 0u);
+            }
         }
-        ust = agxw_kernel_uat_translate(g_2d.vm.user_vm, tail_va & ~(G72_PAGE_SIZE - 1u),
-                                        &tail_pa, &tail_pte);
-        if (ust != AGXW_KERNEL_UAT_OK) {
-            unpin_all_surfaces();
-            return terminal_fault("g72_cdm_tail_uat", G7_2D_ERR_GPU_FAULT, ust,
-                                  AGXW_G17_JOB_ERR_MAPPING, tail_va, 0, 0u);
-        }
-        memset(rb, 0, 8u);
-        st = job->ops.read_physical(job->ops.context,
-                                    tail_pa + (tail_va & (G72_PAGE_SIZE - 1u)),
-                                    rb, 8u);
-        if (st != 0 || memcmp(rb, g_2d.cdm_staging + (builder.cdm_len - 8u), 8u) != 0) {
-            unpin_all_surfaces();
-            return terminal_fault("g72_cdm_tail_phys", G7_2D_ERR_GPU_FAULT,
-                                  st != 0 ? st : -1, AGXW_G17_JOB_ERR_MAPPING,
-                                  tail_va, 0, 0u);
-        }
+        g_2d.steady_vm_verified = 1u;
     }
 
     {
@@ -2720,6 +2729,22 @@ int g7_2d_get_dirty_rows(uint32_t surf_id,
         *min_y_out = min_y;
     if (max_y_out != NULL)
         *max_y_out = max_y;
+    return 0;
+}
+
+int g7_2d_get_pool_phys(uint64_t *pa_out, uint64_t *bytes_out)
+{
+    if (pa_out != NULL)
+        *pa_out = 0u;
+    if (bytes_out != NULL)
+        *bytes_out = 0u;
+    if (!g_2d.initialized || g_2d.closed || g_2d.faulted ||
+        g_2d.pool_mem.physical == 0u || g_2d.pool_mem.bytes == 0u)
+        return -1;
+    if (pa_out != NULL)
+        *pa_out = g_2d.pool_mem.physical;
+    if (bytes_out != NULL)
+        *bytes_out = g_2d.pool_mem.bytes;
     return 0;
 }
 

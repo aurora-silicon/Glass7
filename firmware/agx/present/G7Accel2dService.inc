@@ -16,6 +16,13 @@
 #endif
 #include "accel2d_abi.h"
 
+#ifndef G7_2D_CAP_RAM_STATUS
+#define G7_2D_CAP_RAM_STATUS  (1u << 6)
+#endif
+#ifndef G7_2D_RAM_STATUS_OFF
+#define G7_2D_RAM_STATUS_OFF  0xFF00u
+#endif
+
 typedef int (*G7_ACCEL2D_GUEST_COPY_FN)(
   void            *Ctx,
   uint32_t        Seg,
@@ -209,6 +216,36 @@ G7Accel2dSrvRamPage (
     }
   }
   return CsmPhysGetRamPagePtr (M, PhysPage);
+}
+
+static inline void
+G7Accel2dSrvWriteRamStatus (
+  const CSM_MACHINE  *M,
+  CSM_U64            DescGpa,
+  CSM_U32            DoneSeq,
+  CSM_U32            Status,
+  CSM_U32            LastErr
+  )
+{
+  CSM_U8            *Page15;
+  volatile CSM_U32  *Blk;
+
+  if (!M || DescGpa == 0ULL || (DescGpa & 0xFFFULL) != 0ULL) {
+    return;
+  }
+  Page15 = G7Accel2dSrvRamPage (M, DescGpa + (G7_2D_RAM_STATUS_OFF & ~0xFFFu));
+  if (!Page15) {
+    return;
+  }
+  Blk = (volatile CSM_U32 *)(void *)(Page15 + (G7_2D_RAM_STATUS_OFF & 0xFFFu));
+  Blk[2] = LastErr;
+  Blk[0] = DoneSeq;
+#if defined(__aarch64__) || defined(_M_ARM64)
+  __asm__ volatile ("dmb ishst" ::: "memory");
+#else
+  __atomic_thread_fence (__ATOMIC_RELEASE);
+#endif
+  __atomic_store_n (&Blk[1], Status, __ATOMIC_RELEASE);
 }
 
 static CSM_BOOL
@@ -416,6 +453,9 @@ G7Accel2dService (
     }
     if (G7Accel2dTryDevLock (M)) {
       if (__atomic_load_n (&A->Status, __ATOMIC_RELAXED) == G7_2D_STATUS_PENDING) {
+        G7Accel2dSrvWriteRamStatus (M, A->PendingDescGpa ? A->PendingDescGpa : A->DescGpa,
+                                    __atomic_load_n (&A->DoneSeq, __ATOMIC_RELAXED),
+                                    G7_2D_STATUS_FAULT, G7_2D_ERR_GPU_FAULT);
         __atomic_store_n (&A->LastErr, G7_2D_ERR_GPU_FAULT, __ATOMIC_RELEASE);
         __atomic_store_n (&A->Status, G7_2D_STATUS_FAULT, __ATOMIC_RELEASE);
       }
@@ -534,14 +574,23 @@ G7Accel2dService (
   }
 
   CsmDevLock (M);
-  __atomic_store_n (&A->LastErr, Err, __ATOMIC_RELEASE);
-  if (Kind == 1u && Err == G7_2D_OK) {
-    __atomic_store_n (&A->DoneSeq, Seq, __ATOMIC_RELEASE);
-  }
-  if (Fatal || __atomic_load_n (&A->Status, __ATOMIC_RELAXED) != G7_2D_STATUS_BUSY) {
-    __atomic_store_n (&A->Status, G7_2D_STATUS_FAULT, __ATOMIC_RELEASE);
-  } else {
-    __atomic_store_n (&A->Status, G7_2D_STATUS_IDLE, __ATOMIC_RELEASE);
+  {
+    CSM_U32  NewDone   = (Kind == 1u && Err == G7_2D_OK)
+                         ? Seq
+                         : __atomic_load_n (&A->DoneSeq, __ATOMIC_RELAXED);
+    CSM_U32  NewStatus = (Fatal || __atomic_load_n (&A->Status, __ATOMIC_RELAXED) != G7_2D_STATUS_BUSY)
+                         ? G7_2D_STATUS_FAULT
+                         : G7_2D_STATUS_IDLE;
+    /* Publish RAM-resident completion status (+0xFF00..+0xFF08) with release
+     * barrier BEFORE updating BAR2 registers so lockless guest RAM polls see
+     * coherent DoneSeq/Status/LastErr with zero MMIO HWMMU bails. */
+    G7Accel2dSrvWriteRamStatus (M, DescGpa ? DescGpa : A->DescGpa,
+                                NewDone, NewStatus, Err);
+    __atomic_store_n (&A->LastErr, Err, __ATOMIC_RELEASE);
+    if (Kind == 1u && Err == G7_2D_OK) {
+      __atomic_store_n (&A->DoneSeq, Seq, __ATOMIC_RELEASE);
+    }
+    __atomic_store_n (&A->Status, NewStatus, __ATOMIC_RELEASE);
   }
   CsmDevUnlock (M);
 
@@ -577,7 +626,7 @@ G7Accel2dHostInit (
   CsmZeroMem (&M->Vga.G7Accel2d, sizeof (M->Vga.G7Accel2d));
   Rc = g7_metal_2d_init (M, G7Accel2dGuestCopy);
   if (Rc == G7_2D_OK) {
-    M->Vga.G7Accel2d.Caps = G7_2D_CAPS_CORE | G7_2D_CAP_BACKEND_METAL;
+    M->Vga.G7Accel2d.Caps = G7_2D_CAPS_CORE | G7_2D_CAP_BACKEND_METAL | G7_2D_CAP_RAM_STATUS;
     __atomic_store_n (&M->Vga.G7Accel2d.Status, G7_2D_STATUS_IDLE, __ATOMIC_RELEASE);
   } else {
     fprintf (stderr, "[G72D] init failed rc=%u (disabled)\n", Rc);
@@ -598,7 +647,7 @@ G7Accel2dUefiInit (
   CsmZeroMem (&M->Vga.G7Accel2d, sizeof (M->Vga.G7Accel2d));
   Rc = g7_agx_2d_open (M, G7Accel2dGuestCopy);
   if (Rc == G7_2D_OK) {
-    M->Vga.G7Accel2d.Caps = G7_2D_CAPS_CORE | G7_2D_CAP_BACKEND_G15C;
+    M->Vga.G7Accel2d.Caps = G7_2D_CAPS_CORE | G7_2D_CAP_BACKEND_G15C | G7_2D_CAP_RAM_STATUS;
     __atomic_store_n (&M->Vga.G7Accel2d.Status, G7_2D_STATUS_IDLE, __ATOMIC_RELEASE);
 #ifdef G7_ZEROCOPY_SCANOUT
     gG7ZcSeenVbeEpoch  = __atomic_load_n (&M->Vga.G7Accel2d.ZcVbeEpoch, __ATOMIC_ACQUIRE);

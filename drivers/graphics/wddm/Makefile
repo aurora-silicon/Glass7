@@ -42,7 +42,7 @@ check-kit: out-dir
 	@test -f "$(KM)/dispmprt.h" && test -f "$(LIB)/displib.lib" && test -f "$(SHARED)/shared/d3dukmdt.h" || \
 	  { echo 'Set KITS or WDK and SDK to matching kit roots. See README.md.' >&2; exit 1; }
 
-$(OUT)/$(OBJECT): miniport.c modes.inc memory.inc present.inc raster.inc dispatch.inc triangle_escape.inc triangle.h render_cmd.h accel2d_abi.h kmd_render3d.inc render3d_abi.h Makefile | check-kit
+$(OUT)/$(OBJECT): miniport.c modes.inc memory.inc present.inc raster.inc dispatch.inc triangle_escape.inc triangle.h render_cmd.h accel2d_abi.h kmd_render3d.inc render3d_abi.h g7_disp_helpers.h Makefile | check-kit
 	$(CLANG) $(KFLAGS) -c "$<" -o "$@"
 
 $(OUT)/driver.res: driver.rc Makefile | check-kit

@@ -1866,7 +1866,10 @@ int main(int argc, char **argv)
     REQUIRE(g7_render3d_mmio_read(G7_3D_REG_VERSION) == G7_3D_VERSION, "MMIO VERSION mismatch");
     {
         uint32_t caps = g7_render3d_mmio_read(G7_3D_REG_CAPS);
-        REQUIRE(caps == G7_3D_CAPS_DEFAULT, "MMIO CAPS != G7_3D_CAPS_DEFAULT (0x3F)");
+        REQUIRE(caps == G7_3D_CAPS_DEFAULT, "MMIO CAPS != G7_3D_CAPS_DEFAULT");
+        REQUIRE((caps & G7_3D_CAP_RAM_STATUS) == G7_3D_CAP_RAM_STATUS &&
+                G7_3D_CAP_RAM_STATUS == (1u << 9),
+                "G7_3D_CAP_RAM_STATUS (BIT9) must be advertised");
         REQUIRE((caps & G7_3D_CAP_SHARED_VM_WITH_2D) == 0u,
                 "Phase 1 CAPS must keep SHARED_VM_WITH_2D = 0");
     }
@@ -4259,6 +4262,63 @@ int main(int argc, char **argv)
                     "subsequent valid batch must clear STATUS back to IDLE");
         }
         REQUIRE(g7_render3d_reset_soft(ctx) == 0, "reset_soft after dirty RT guard test");
+    }
+
+    /* ---- Test 16B: RAM-Resident Completion Status Block (ring_page + 0xFF00) - */
+    {
+        const uint64_t ram_ring_gpa = GUEST_RAM_BASE + 0x02000000u;
+        uint8_t *ring_cpu = sim->guest_ram + (ram_ring_gpa - GUEST_RAM_BASE);
+        uint32_t test_seq = seq++;
+
+        /* Seed sentinel values at +0xFF00..+0xFF0B */
+        wr32(ring_cpu + G7_3D_RAM_STATUS_OFF + 0u, 0xDEADBEEFu);
+        wr32(ring_cpu + G7_3D_RAM_STATUS_OFF + 4u, 0xDEADBEEFu);
+        wr32(ring_cpu + G7_3D_RAM_STATUS_OFF + 8u, 0xDEADBEEFu);
+
+        cb_begin(cb, test_seq, 0u);
+        {
+            G7_3D_CMD_BIND_RT br; memset(&br, 0, sizeof(br));
+            br.color.surf_id = 1400u; br.color.w = 128u; br.color.h = 128u;
+            br.color.pitch = 512u; br.color.fmt = G7_3D_RT_FMT_BGRA8;
+            br.color.flags = G7_3D_RT_FLAG_STORE;
+            cb_append(cb, &br, G7_3D_OP_BIND_RT, sizeof(br), 0u);
+            G7_3D_CMD_CLEAR cl; memset(&cl, 0, sizeof(cl));
+            cl.color_argb = 0xFF112233u;
+            cb_append(cb, &cl, G7_3D_OP_CLEAR, sizeof(cl), G7_3D_CLEAR_COLOR);
+        }
+        cb_finish(cb);
+        memcpy(ring_cpu, cb->buf, cb->pos);
+
+        g7_render3d_mmio_write(G7_3D_REG_RING_GPA_LO, (uint32_t)(ram_ring_gpa & 0xFFFFFFFFu));
+        g7_render3d_mmio_write(G7_3D_REG_RING_GPA_HI, (uint32_t)(ram_ring_gpa >> 32));
+        g7_render3d_mmio_write(G7_3D_REG_RING_BYTES, cb->pos);
+        g7_render3d_mmio_write(G7_3D_REG_DOORBELL, test_seq);
+
+        REQUIRE(rd32(ring_cpu + G7_3D_RAM_STATUS_OFF + 0u) == test_seq,
+                "Test 16B RAM DoneSeq mismatch");
+        REQUIRE(rd32(ring_cpu + G7_3D_RAM_STATUS_OFF + 4u) == G7_3D_STATUS_IDLE,
+                "Test 16B RAM Status != IDLE");
+        REQUIRE(rd32(ring_cpu + G7_3D_RAM_STATUS_OFF + 8u) == G7_3D_OK,
+                "Test 16B RAM LastErr != OK");
+
+        /* Soft-reject via bad magic -> RAM status reflects IDLE|FAULT + ERR_HEADER */
+        memset(ring_cpu, 0, 64u);
+        g7_render3d_mmio_write(G7_3D_REG_RING_BYTES, 64u);
+        g7_render3d_mmio_write(G7_3D_REG_DOORBELL, seq++);
+        REQUIRE(rd32(ring_cpu + G7_3D_RAM_STATUS_OFF + 0u) == test_seq,
+                "Test 16B soft-reject must preserve prior DoneSeq in RAM");
+        REQUIRE(rd32(ring_cpu + G7_3D_RAM_STATUS_OFF + 4u) ==
+                (G7_3D_STATUS_IDLE | G7_3D_STATUS_FAULT),
+                "Test 16B soft-reject RAM Status != IDLE|FAULT");
+        REQUIRE(rd32(ring_cpu + G7_3D_RAM_STATUS_OFF + 8u) == G7_3D_ERR_HEADER,
+                "Test 16B soft-reject RAM LastErr != ERR_HEADER");
+
+        /* RST3 soft reset -> RAM status returns to IDLE + OK */
+        g7_render3d_mmio_write(G7_3D_REG_RESET, G7_3D_RESET_MAGIC);
+        REQUIRE(rd32(ring_cpu + G7_3D_RAM_STATUS_OFF + 4u) == G7_3D_STATUS_IDLE,
+                "Test 16B RST3 RAM Status != IDLE");
+        REQUIRE(rd32(ring_cpu + G7_3D_RAM_STATUS_OFF + 8u) == G7_3D_OK,
+                "Test 16B RST3 RAM LastErr != OK");
     }
 
     /* ---- Test 17: Soft-Reject (IDLE|FAULT) vs Hard-Fault (FAULT) + reset_soft - */

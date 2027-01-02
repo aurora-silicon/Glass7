@@ -13,32 +13,35 @@
    }
  
 +  // Never extend a reduced wait beyond SMC release or a missed sample window.
-+  if (H->PowerDelay < 20000ULL && H->CoolSamples &&
++  if (H->PowerDelay < 20000ULL &&
 +      (H->PowerReleased || G7PowerNowNs (H) - H->PowerLastNs >= 2ULL * G7PowerIntervalNs (H))) {
 +    H->PowerDelay = 20000ULL;
 +  }
    // Delay the next slice of guest work while hot. Use a firmware timer that
    // has already fired successfully on this boot. Never spin in the guest.
    if (AllowWait && (H->PowerDelay != 0ULL) && (H->PowerTimer != NULL) && GetInterruptState ()) {
-@@ -2530,7 +2537,31 @@
+@@ -2530,7 +2537,34 @@
      }
    }
  
 -  H->PowerDelay = MAX (H->PowerDelay, 20000ULL);
 +  // Eliminate the unconditional sleep floor while fans are spinning at max
-+  // cooling and SoC temperature is cool (< 75.0 C). Ramp smoothly only once
-+  // Hot >= 78.0 C via ComputeThermalWorkloadDelay, keeping startup/fault
-+  // floors, AP budget, spin-up checks, and all >= 85.0 C over-temp guards.
-+  // Require two consecutive full-boost samples below 72.0 C to enter.
-+  // Disarm at 75.0 C or on the first missing field. No credit on rollback.
-+  BOOLEAN WasCool = H->CoolSamples == 2u;
-+  BOOLEAN FansCool = Valid == 0x3FFu && HotValid && (Args.Arg1 & BIT48) &&
-+                     (UINT8)(Args.Arg1 >> 16) >= 20u && (UINT8)(Args.Arg1 >> 24) == 1u &&
-+                     (UINT8)(Args.Arg1 >> 40) == 2u && (UINT16)(Args.Arg2 >> 16) < 380u &&
-+                     Rpm0 >= 4500u && Rpm1 >= 4500u;
-+  BOOLEAN Cool = FansCool && Hot < (WasCool ? 750u : 720u);
-+  H->CoolSamples = Cool ? MIN (2u, H->CoolSamples + 1u) : 0u;
-+  if (H->CoolSamples == 2u && Hot < 750u) {
++  // cooling and SoC temperature is cool (< 75.0 C), or immediately during
++  // startup (< 74.0 C) once SMC boost is active without pausing 12-14 s for
++  // fans to hit 4500 RPM. Ramp smoothly once Hot >= 78.0 C via
++  // ComputeThermalWorkloadDelay, keeping startup/fault floors, AP budget,
++  // spin-up checks, and all >= 75.0 C / >= 85.0 C thermal safety guards intact.
++  BOOLEAN WasCool    = H->CoolSamples == 2u;
++  BOOLEAN BoostValid = Valid == 0x3FFu && HotValid && (Args.Arg1 & BIT48) &&
++                       (UINT8)(Args.Arg1 >> 16) >= 20u && (UINT8)(Args.Arg1 >> 24) == 1u &&
++                       (UINT8)(Args.Arg1 >> 40) == 2u && (UINT16)(Args.Arg2 >> 16) < 380u;
++  BOOLEAN FansCool   = BoostValid && Rpm0 >= 4500u && Rpm1 >= 4500u;
++  BOOLEAN ColdBoost  = BoostValid && Hot < 740u && H->PowerSessionOpen && !H->PowerReleased;
++  BOOLEAN Cool       = FansCool && Hot < (WasCool ? 750u : 720u);
++  H->CoolSamples     = Cool ? MIN (2u, H->CoolSamples + 1u) : 0u;
++  if (ColdBoost) {
++    H->PowerDelay = 0ULL;
++  } else if (H->CoolSamples == 2u && Hot < 750u) {
 +    H->PowerDelay = 0ULL;
 +  } else if (FansCool && Hot < 780u && H->CoolTransitions != 0u) {
 +    // Verified cooling active below 78.0 C: defer to ComputeThermalWorkloadDelay

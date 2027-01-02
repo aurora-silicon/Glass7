@@ -1,17 +1,62 @@
 --- a/AuroraCsmMachine.h
 +++ b/AuroraCsmMachine.h
-@@ -41,5 +41,6 @@
+@@ -41,5 +41,29 @@
  #define CSM_GPA_PCI_HOLE_BASE  0xC0000000ULL  // 3 GiB PCI MMIO hole
 -#define CSM_GPA_LFB_BASE       0xE0000000ULL  // 16 MiB VBE/GOP Linear FB
 -#define CSM_GPA_LFB_SIZE       0x01000000ULL
 +#define CSM_GPA_LFB_BASE       0xE0000000ULL  // 128 MiB VBE/GOP Linear FB
 +#define CSM_GPA_LFB_SIZE       0x08000000ULL
 +#define CSM_GPA_DISPI_BASE     0xFEBC0000u    // VGA BAR2, 4 KiB
++#define G7_DISP_REG_BASE           0x680u
++#define G7_DISP_REG_CAPS           0x680u     // RO: BIT0=direct_dcp, BIT1=cursor, BIT2=xrgb_is_alpha, BIT3=vsync_valid, [31:16]=hz
++#define G7_DISP_REG_PANEL_SIZE     0x684u     // RO: (panel_w & 0xFFFF) | ((panel_h & 0xFFFF) << 16)
++#define G7_DISP_REG_NOTCH_ROWS     0x688u     // RO: notch_rows
++#define G7_DISP_REG_VSYNC_SEQ      0x68Cu     // RO: low 32 bits of vblank_seq
++#define G7_DISP_REG_VSYNC_PHASE_US 0x690u     // RO: microseconds since last VSync edge
++#define G7_CUR_REG_CTRL            0x694u     // RW: BIT0=vis, BIT1=premult, BIT2=slot, BIT3=shape_dirty(W1S), [15:8]=w, [23:16]=h
++#define G7_CUR_REG_POS             0x698u     // RW: (INT16)x | ((UINT32)(UINT16)(INT16)y << 16)
++#define G7_CUR_REG_SLAB_LO         0x69Cu     // RW: 128 KiB 16 KiB-aligned guest RAM cursor slab GPA [31:0]
++#define G7_CUR_REG_SLAB_HI         0x6A0u     // RW: GPA [63:32]
++#define G7_CUR_REG_KICK            0x6A4u     // WO: cursor-only DCP commit kick seq
++#define G7_DISP_REG_PRI_PITCH      0x6A8u     // RW: active WDDM primary stride bytes (64 B aligned; 0 = legacy w*4)
++#define G7_DISP_REG_PRI_OFFSET     0x6ACu     // RW: active WDDM primary byte offset in LFB (64 B aligned)
++#define G7_DISP_REG_END            0x6ACu
++#define G7_DISP_CAP_DIRECT_DCP     (1u << 0)
++#define G7_DISP_CAP_HW_CURSOR      (1u << 1)
++#define G7_DISP_CAP_XRGB_IS_ALPHA  (1u << 2)
++#define G7_DISP_CAP_VSYNC_VALID    (1u << 3)
++#define G7_CUR_CTRL_VISIBLE        (1u << 0)
++#define G7_CUR_CTRL_PREMULT        (1u << 1)
++#define G7_CUR_CTRL_SLOT_MASK      (1u << 2)
++#define G7_CUR_CTRL_SHAPE_DIRTY    (1u << 3)
++#define G7_CUR_SLAB_BYTES          (128u * 1024u)
  #define CSM_GPA_AHCI_ABAR      0xFEBF0000ULL  // 16 KiB AHCI 1.3 ABAR
  #define CSM_GPA_AHCI_SIZE      0x00004000ULL
-@@ -1155,4 +1156,5 @@
+@@ -567,4 +596,20 @@
+   CSM_U8   Palette[768];
+   CSM_U8   Latches[4];      // VGA 4-plane read latches for Mode 12h planar graphics
++  CSM_U32  DispCaps;            // BAR2 +0x680: direct DCP caps + refresh_hz<<16
++  CSM_U32  DispPanelSize;       // BAR2 +0x684: panel_w | (panel_h << 16)
++  CSM_U32  DispNotchRows;       // BAR2 +0x688: notch height in physical pixels
++  volatile CSM_U32 DispVsyncSeq;// BAR2 +0x68C: low 32 bits of vblank_seq
++  CSM_U64  DispVsyncEdgeNs;     // Host ns timestamp of last VSync edge
++  CSM_U64  DispDcpVblankNs;     // Host ns timestamp of last physical DCP D594 edge
++  CSM_U32  DispPriPitch;        // BAR2 +0x6A8: active WDDM primary stride bytes (0=legacy)
++  CSM_U32  DispPriOffset;       // BAR2 +0x6AC: active WDDM primary LFB byte offset
++  volatile CSM_U32 DispFlipPending; // 1 when explicit flip/pan/accel2d retire requests present
++  volatile CSM_U32 CurCtrl;     // BAR2 +0x694: cursor visibility/alpha/slot/dirty/w/h
++  volatile CSM_U32 CurPos;      // BAR2 +0x698: (INT16)x | ((UINT32)(UINT16)(INT16)y << 16)
++  CSM_U32  CurSlabLo;           // BAR2 +0x69C: cursor slab GPA [31:0]
++  CSM_U32  CurSlabHi;           // BAR2 +0x6A0: cursor slab GPA [63:32]
++  CSM_U64  CurSlabGpa;          // Validated 128 KiB 16 KiB-aligned guest RAM cursor slab GPA
++  volatile CSM_U32 CurKickSeq;  // BAR2 +0x6A4: last cursor kick sequence
++  volatile CSM_U32 CurDirty;    // 1 when cursor-only DCP commit awaits BSP service
+   CSM_BOOL VbeEnabled;
+   CSM_U32  Width, Height, Bpp;
+@@ -1155,4 +1200,6 @@
  CSM_U64  CsmHpetRead(CSM_MACHINE *M, CSM_U32 Off, CSM_U32 Size);
  void     CsmHpetWrite(CSM_MACHINE *M, CSM_U32 Off, CSM_U32 Size, CSM_U64 Val);
++CSM_BOOL CsmVgaDispMmio(CSM_MACHINE *M, CSM_U64 Addr, CSM_U8 *Read, const CSM_U8 *Write);
 +CSM_BOOL CsmVgaDispiMmio(CSM_MACHINE *M, CSM_U64 Addr, CSM_U8 *Read, const CSM_U8 *Write);
  void     CsmVgaPresentIfDirty(CSM_MACHINE *M);
  void     CsmVgaSetMode(CSM_MACHINE *M, CSM_U32 Width, CSM_U32 Height, CSM_U32 Bpp, CSM_BOOL Vbe);
@@ -27,7 +72,22 @@
 +    *TypeBitsOut = 0u;
      return CSM_TRUE;
    }
-@@ -3714,11 +3719,13 @@
+@@ -3700,23 +3705,32 @@
+   if (M->Vga.VbeEnabled) {
+     CSM_U32  W     = M->Vga.Width;
+     CSM_U32  H     = M->Vga.Height;
+     CSM_U32  Bpp   = M->Vga.Bpp;
+     CSM_U32  VirtW = (M->Vga.BgaRegs[6] >= W) ? M->Vga.BgaRegs[6] : W;
+     CSM_U32  XOff  = M->Vga.BgaRegs[8];
+     CSM_U32  YOff  = M->Vga.BgaRegs[9];
++    CSM_U32  PriPitch  = M->Vga.DispPriPitch;
++    CSM_U32  PriOffset = M->Vga.DispPriOffset;
+     CSM_U32  BppBy = (Bpp + 7u) / 8u;
+     CSM_U32  Y;
+     CSM_U32  X;
+ 
++    __atomic_store_n (&M->Vga.DispFlipPending, 0u, __ATOMIC_RELEASE);
+     CsmDevUnlock (M);
      if (W == 0 || H == 0 || BppBy == 0) {
        return;
      }
@@ -36,18 +96,208 @@
 -    if (Bpp == 32u && XOff == 0 && YOff == 0) {
 -      if ((CSM_U64)VirtW * (CSM_U64)H * 4ULL <= CSM_GPA_LFB_SIZE) {
 -        M->Host.PresentFb (M->Host.Ctx, (const CSM_U32 *)M->Vram, W, H, VirtW);
-+    // Zero-copy fast path for 32-bpp XRGB8888 LFB (supports double/triple-buffered flips)
++    // Zero-copy fast path for 32-bpp XRGB8888 LFB (supports double/triple-buffered flips & WDDM pitch/offset)
 +    if (Bpp == 32u) {
-+      CSM_U64  BaseOff   = ((CSM_U64)YOff * (CSM_U64)VirtW + (CSM_U64)XOff) * 4ULL;
-+      CSM_U64  SpanBytes = ((CSM_U64)(H - 1u) * (CSM_U64)VirtW + (CSM_U64)W) * 4ULL;
++      CSM_U32  PitchPx   = (PriPitch != 0u && (PriPitch & 63u) == 0u && (PriPitch >> 2) >= W && (PriPitch >> 2) <= 16384u)
++                           ? (PriPitch >> 2) : VirtW;
++      CSM_U64  BaseOff   = (PriOffset != 0u && (PriOffset & 63u) == 0u && XOff == 0u && YOff == 0u)
++                           ? (CSM_U64)PriOffset
++                           : (((CSM_U64)YOff * (CSM_U64)PitchPx + (CSM_U64)XOff) * 4ULL);
++      CSM_U64  SpanBytes = ((CSM_U64)(H - 1u) * (CSM_U64)PitchPx + (CSM_U64)W) * 4ULL;
 +      if (BaseOff <= CSM_GPA_LFB_SIZE && SpanBytes <= CSM_GPA_LFB_SIZE - BaseOff) {
-+        M->Host.PresentFb (M->Host.Ctx, (const CSM_U32 *)(M->Vram + BaseOff), W, H, VirtW);
++        M->Host.PresentFb (M->Host.Ctx, (const CSM_U32 *)(M->Vram + BaseOff), W, H, PitchPx);
          return;
        }
      }
-@@ -4006,4 +4013,36 @@
+@@ -3950,6 +3965,8 @@
+               V->BgaRegs[7] = (CSM_U16)H;
+               V->BgaRegs[8] = 0;
+               V->BgaRegs[9] = 0;
++              V->DispPriPitch  = 0u;
++              V->DispPriOffset = 0u;
+             }
+             CsmVgaSetMode (M, W, H, Bpp, CSM_TRUE);
+             if ((Val & 0x0080u) == 0 && M->Vram != NULL) {
+@@ -3960,9 +3977,14 @@
+               CsmZeroMem (M->Vram, (CSM_SIZE)Bytes);
+             }
+           } else {
++            V->DispPriPitch  = 0u;
++            V->DispPriOffset = 0u;
+             CsmVgaSetMode (M, 640u, 400u, 32u, CSM_FALSE);
+           }
+         } else if (V->BgaIndex == 6u || V->BgaIndex == 8u || V->BgaIndex == 9u) {
+           V->Dirty = CSM_TRUE;
++          if (V->BgaIndex == 8u || V->BgaIndex == 9u) {
++            __atomic_store_n (&V->DispFlipPending, 1u, __ATOMIC_RELEASE);
++          }
+         }
+       }
+@@ -4006,4 +4028,198 @@
  
  // ---------------------------------------------------------------------------
++static CSM_BOOL
++VgaCursorSlabValid (
++  const CSM_MACHINE  *M,
++  CSM_U64            Gpa
++  )
++{
++  CSM_U8   *Base;
++  CSM_U32  Pg;
++
++  if (!M || !M->Ram || Gpa == 0ULL || (Gpa & 0x3FFFULL) != 0ULL) {
++    return CSM_FALSE;
++  }
++  if (Gpa < CSM_GPA_PCI_HOLE_BASE) {
++    CSM_U64  LowLimit = M->FwReserveBase
++                        ? M->FwReserveBase
++                        : ((M->LowRamSize > CSM_FW_RESERVE_SIZE)
++                           ? (M->LowRamSize - CSM_FW_RESERVE_SIZE)
++                           : 0ULL);
++    if (Gpa >= LowLimit || (LowLimit - Gpa) < (CSM_U64)G7_CUR_SLAB_BYTES) {
++      return CSM_FALSE;
++    }
++  }
++  Base = CsmPhysGetRamPagePtr (M, Gpa);
++  if (!Base || (((CSM_U64)(CSM_SIZE)Base) & 0x3FFFULL) != 0ULL) {
++    return CSM_FALSE;
++  }
++  for (Pg = 1u; Pg < (G7_CUR_SLAB_BYTES / 4096u); ++Pg) {
++    CSM_U64  PgGpa = Gpa + (CSM_U64)Pg * 4096ULL;
++    if (PgGpa < Gpa || CsmPhysGetRamPagePtr (M, PgGpa) != Base + (CSM_SIZE)Pg * 4096u) {
++      return CSM_FALSE;
++    }
++  }
++  return CSM_TRUE;
++}
++
++// BAR2 +0x680..+0x6AC Direct DCP Display Caps & Hardware Cursor registers.
++// Dispatched after CsmVgaWddmMmio (when present) so legacy Mode 5/6 triangle
++// mailbox builds retain +0x680..+0x73C without conflict.
++CSM_BOOL
++CsmVgaDispMmio (CSM_MACHINE *M, CSM_U64 Addr, CSM_U8 *Read, const CSM_U8 *Write)
++{
++  CSM_U32        Off = (CSM_U32)(Addr & 0xFFFu);
++  CSM_PCI_DEV    *D;
++  CSM_U32        DispBar2;
++  CSM_VGA_STATE  *V;
++  CSM_BOOL       KickCursor = CSM_FALSE;
++
++  if (Off < G7_DISP_REG_BASE || Off > G7_DISP_REG_END || (Off & 3u) != 0u ||
++      Addr < CSM_GPA_PCI_HOLE_BASE || Addr >= CSM_GPA_IOAPIC_BASE) {
++    return CSM_FALSE;
++  }
++  CsmDevLock (M);
++  D = PciFindDev (M, 2u << 3);
++  if (!D || !(D->Cfg[4] & 2u)) {
++    CsmDevUnlock (M);
++    return CSM_FALSE;
++  }
++  DispBar2 = CsmReadLe32 (D->Cfg + 0x18) & 0xFFFFF000u;
++  if ((CSM_U64)DispBar2 != (Addr - (CSM_U64)Off)) {
++    CsmDevUnlock (M);
++    return CSM_FALSE;
++  }
++
++  V = &M->Vga;
++  if (Read) {
++    CSM_U32  Val = 0u;
++    switch (Off) {
++      case G7_DISP_REG_CAPS:           Val = V->DispCaps; break;
++      case G7_DISP_REG_PANEL_SIZE:     Val = V->DispPanelSize; break;
++      case G7_DISP_REG_NOTCH_ROWS:     Val = V->DispNotchRows; break;
++      case G7_DISP_REG_VSYNC_SEQ:      Val = __atomic_load_n (&V->DispVsyncSeq, __ATOMIC_ACQUIRE); break;
++      case G7_DISP_REG_VSYNC_PHASE_US:
++      {
++        CSM_U64  EdgeNs = V->DispVsyncEdgeNs;
++        CSM_U64  NowNs  = GetNowNs (M);
++        if (EdgeNs != 0ULL && NowNs >= EdgeNs) {
++          CSM_U64  DeltaUs = (NowNs - EdgeNs) / 1000ULL;
++          Val = (DeltaUs > 1000000ULL) ? 1000000u : (CSM_U32)DeltaUs;
++        }
++        break;
++      }
++      case G7_CUR_REG_CTRL:            Val = __atomic_load_n (&V->CurCtrl, __ATOMIC_ACQUIRE); break;
++      case G7_CUR_REG_POS:             Val = __atomic_load_n (&V->CurPos, __ATOMIC_ACQUIRE); break;
++      case G7_CUR_REG_SLAB_LO:         Val = V->CurSlabLo; break;
++      case G7_CUR_REG_SLAB_HI:         Val = V->CurSlabHi; break;
++      case G7_CUR_REG_KICK:            Val = 0u; break;
++      case G7_DISP_REG_PRI_PITCH:      Val = V->DispPriPitch; break;
++      case G7_DISP_REG_PRI_OFFSET:     Val = V->DispPriOffset; break;
++      default: break;
++    }
++    CsmWriteLe32 (Read, Val);
++  } else if (Write) {
++    CSM_U32  Val = CsmReadLe32 (Write);
++    switch (Off) {
++      case G7_CUR_REG_CTRL:
++      {
++        // Lock-free CAS preserves W1S BIT3 (shape_dirty) against BSP __atomic_fetch_and.
++        CSM_U32  Old = __atomic_load_n (&V->CurCtrl, __ATOMIC_ACQUIRE);
++        for (;;) {
++          CSM_U32  Next = (Val & 0x00FFFF0Fu) | (Old & G7_CUR_CTRL_SHAPE_DIRTY);
++          if (__atomic_compare_exchange_n (&V->CurCtrl, &Old, Next, CSM_FALSE,
++                                           __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
++            break;
++          }
++        }
++        break;
++      }
++      case G7_CUR_REG_POS:
++        __atomic_store_n (&V->CurPos, Val, __ATOMIC_RELEASE);
++        break;
++      case G7_CUR_REG_SLAB_LO:
++      {
++        CSM_U64  Gpa;
++        V->CurSlabLo = Val;
++        Gpa = ((CSM_U64)V->CurSlabHi << 32) | (CSM_U64)V->CurSlabLo;
++        V->CurSlabGpa = (Gpa != 0ULL && VgaCursorSlabValid (M, Gpa)) ? Gpa : 0ULL;
++        break;
++      }
++      case G7_CUR_REG_SLAB_HI:
++      {
++        CSM_U64  Gpa;
++        V->CurSlabHi = Val;
++        Gpa = ((CSM_U64)V->CurSlabHi << 32) | (CSM_U64)V->CurSlabLo;
++        V->CurSlabGpa = (Gpa != 0ULL && VgaCursorSlabValid (M, Gpa)) ? Gpa : 0ULL;
++        break;
++      }
++      case G7_CUR_REG_KICK:
++        // Cursor-only DCP commit kick: never mark Vga.Dirty!
++        __atomic_store_n (&V->CurKickSeq, Val, __ATOMIC_RELEASE);
++        __atomic_store_n (&V->CurDirty, 1u, __ATOMIC_RELEASE);
++        KickCursor = CSM_TRUE;
++        break;
++      case G7_DISP_REG_PRI_PITCH:
++        if (Val == 0u || ((Val & 63u) == 0u && Val <= 65536u)) {
++          V->DispPriPitch = Val;
++        }
++        break;
++      case G7_DISP_REG_PRI_OFFSET:
++        if ((Val & 63u) == 0u && (CSM_U64)Val < CSM_GPA_LFB_SIZE) {
++          V->DispPriOffset = Val;
++          V->Dirty         = CSM_TRUE;
++          __atomic_store_n (&V->DispFlipPending, 1u, __ATOMIC_RELEASE);
++        }
++        break;
++      default:
++        break;
++    }
++  }
++  CsmDevUnlock (M);
++  if (KickCursor) {
++    if (CsmGetVcpuId () == 0u) {
++      if (M->Host.BspService &&
++          (M->NumVcpus <= 1u || __atomic_load_n (&M->DevLockOwner, __ATOMIC_RELAXED) == 0u)) {
++        M->Host.BspService (M->Host.Ctx);
++      }
++    } else {
++      CsmWakeEvent ();
++    }
++  }
++  return CSM_TRUE;
++}
++
 +// Windows VideoPort can omit the legacy 01CEh range from assigned resources.
 +// Expose the stdvga BAR2 DISPI words at +500h without changing the port
 +// index seen by the BIOS. Respect PCI memory decoding and BAR relocation.
@@ -82,7 +332,7 @@
 +
  // Top-Level x86 I/O Port Dispatch (CsmIoRead / CsmIoWrite)
  // ---------------------------------------------------------------------------
-@@ -4672,4 +4711,5 @@
+@@ -4672,4 +4849,5 @@
      CsmWriteLe16 (D->Cfg + 0x04, 0x0003u);  // IO | Mem
      CsmWriteLe32 (D->Cfg + 0x10, (CSM_U32)CSM_GPA_LFB_BASE | 0x08u);
 +    CsmWriteLe32 (D->Cfg + 0x18, CSM_GPA_DISPI_BASE);
@@ -90,19 +340,51 @@
      CsmWriteLe16 (D->Cfg + 0x2E, 0x1100u);  // Subsys ID
 --- a/AuroraCsmMmu.c
 +++ b/AuroraCsmMmu.c
-@@ -812,4 +812,7 @@
+@@ -812,4 +812,10 @@
        }
      }
 +    else if (Rem == 2u && CsmVgaDispiMmio(M, Addr, Dst, NULL)) {
 +      Chunk = 2u;
 +    }
++    else if (Rem == 4u && CsmVgaDispMmio(M, Addr, Dst, NULL)) {
++      Chunk = 4u;
++    }
      // 8. AHCI ABAR MMIO
      else if (Addr >= CSM_GPA_AHCI_ABAR &&
-@@ -973,4 +976,7 @@
+@@ -973,4 +979,10 @@
          M->Vga.Dirty = CSM_TRUE;
        }
 +    }
 +    else if (Rem == 2u && CsmVgaDispiMmio(M, Addr, NULL, Src)) {
 +      Chunk = 2u;
++    }
++    else if (Rem == 4u && CsmVgaDispMmio(M, Addr, NULL, Src)) {
++      Chunk = 4u;
      }
      // 8. AHCI ABAR MMIO
+--- a/AuroraCsmUefiHost.c
++++ b/AuroraCsmUefiHost.c
+@@ -3400,12 +3400,15 @@
+   }
++  EFI_PHYSICAL_ADDRESS  VramRawAddr  = 0;
++  UINT64                VramRawBytes = CSM_GPA_LFB_SIZE + 0x3000ULL;
+   if (RamBytes == 0ULL ||
+       EFI_ERROR (gBS->AllocatePages (AllocateAnyPages, EfiBootServicesData,
+-                                     EFI_SIZE_TO_PAGES (CSM_GPA_LFB_SIZE), &VramAddr)) ||
++                                     EFI_SIZE_TO_PAGES (VramRawBytes), &VramRawAddr)) ||
+       EFI_ERROR (gBS->AllocatePages (AllocateAnyPages, EfiBootServicesData,
+                                      EFI_SIZE_TO_PAGES (ScratchBytes), &ScratchAddr))) {
+     DEBUG ((DEBUG_ERROR, "[CSM] ERROR: Failed to allocate guest RAM/VRAM\r\n"));
+     AuroraMtpHwYieldToConIn (&H->Mtp);
+     return EFI_OUT_OF_RESOURCES;
+   }
++  VramAddr = (VramRawAddr + 0x3FFFULL) & ~0x3FFFULL;
+   ZeroMem ((VOID *)(UINTN)RamAddr, (UINTN)RamBytes);
+   ZeroMem ((VOID *)(UINTN)VramAddr, (UINTN)CSM_GPA_LFB_SIZE);
+@@ -3950,5 +3953,5 @@
+   gBS->FreePages (RamAllocAddr, EFI_SIZE_TO_PAGES (RamAllocBytes));
+-  gBS->FreePages (VramAddr, EFI_SIZE_TO_PAGES (CSM_GPA_LFB_SIZE));
++  gBS->FreePages (VramRawAddr, EFI_SIZE_TO_PAGES (VramRawBytes));
+   gBS->FreePages (ScratchAddr, EFI_SIZE_TO_PAGES (ScratchBytes));
+   FreePool (M);
+   FreePool (H);
