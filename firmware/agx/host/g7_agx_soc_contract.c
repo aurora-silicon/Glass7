@@ -446,6 +446,49 @@ static const struct g7_agx_soc_desc g7_agx_soc_table[] = {
 _Static_assert(sizeof(g7_agx_soc_table) / sizeof(g7_agx_soc_table[0]) == 15u,
                "g7_agx_soc_table must cover all 15 representative M1-M6 SoCs");
 
+/* Read-only Render3D v2 Multi-SoC HAL descriptor table covering all 15 M1-M6 chips.
+ * Grounded in Aurora Mesa agx_chip.h, agx_zls_pixels.h, agx_vdm_barrier_core.h,
+ * agx_ioto_program_core.h, and cmdbuf.xml. */
+static const g7_agx_render3d_hal_t g7_agx_render3d_hal_table[] = {
+    /* M1 family (G13G/G13X: Gen7 descriptors, AGX2 ISA, 15-bit ZLS, layout=1) */
+    { UINT32_C(0x8103),  7u, G7_AGX_ISA_AGX2,  15u, 1u, UINT32_C(0x000), UINT32_C(0x21000968), 1u, {0u, 0u, 0u} },
+    { UINT32_C(0x6000),  7u, G7_AGX_ISA_AGX2,  15u, 1u, UINT32_C(0x000), UINT32_C(0x21000968), 1u, {0u, 0u, 0u} },
+    { UINT32_C(0x6001),  7u, G7_AGX_ISA_AGX2,  15u, 1u, UINT32_C(0x000), UINT32_C(0x21000968), 1u, {0u, 0u, 0u} },
+    /* M2 family (G14G/G14X: Gen8 descriptors, AGX2 ISA, 15-bit ZLS, layout=1) */
+    { UINT32_C(0x8112),  8u, G7_AGX_ISA_AGX2,  15u, 1u, UINT32_C(0x000), UINT32_C(0x21000968), 1u, {0u, 0u, 0u} },
+    { UINT32_C(0x6020),  8u, G7_AGX_ISA_AGX2,  15u, 1u, UINT32_C(0x000), UINT32_C(0x21000968), 1u, {0u, 0u, 0u} },
+    { UINT32_C(0x6021),  8u, G7_AGX_ISA_AGX2,  15u, 1u, UINT32_C(0x000), UINT32_C(0x21000968), 1u, {0u, 0u, 0u} },
+    /* M3 family (G15G/G15S/G15C: Gen9 descriptors, AGX3B ISA, 0x340 lead, 15-bit ZLS, layout=2) */
+    { UINT32_C(0x8122),  9u, G7_AGX_ISA_AGX3B, 15u, 2u, UINT32_C(0x340), UINT32_C(0x21000968), 1u, {0u, 0u, 0u} },
+    { UINT32_C(0x6030),  9u, G7_AGX_ISA_AGX3B, 15u, 2u, UINT32_C(0x340), UINT32_C(0x21000960), 1u, {0u, 0u, 0u} },
+    { UINT32_C(0x6031),  9u, G7_AGX_ISA_AGX3B, 15u, 2u, UINT32_C(0x340), UINT32_C(0x21000960), 1u, {0u, 0u, 0u} },
+    /* M4 family (G16G/G16S/G16C/G17P: Gen9 descriptors, AGX3B ISA, 0x340 lead, 15-bit ZLS, layout=2) */
+    { UINT32_C(0x8132),  9u, G7_AGX_ISA_AGX3B, 15u, 2u, UINT32_C(0x340), UINT32_C(0x21000960), 1u, {0u, 0u, 0u} },
+    { UINT32_C(0x6040),  9u, G7_AGX_ISA_AGX3B, 15u, 2u, UINT32_C(0x340), UINT32_C(0x21000968), 1u, {0u, 0u, 0u} },
+    { UINT32_C(0x6041),  9u, G7_AGX_ISA_AGX3B, 15u, 2u, UINT32_C(0x340), UINT32_C(0x21000968), 1u, {0u, 0u, 0u} },
+    /* M5 family (G17G/G17C: Gen10 descriptors, AGX3C ISA, 0x340 lead, 16-bit ZLS, layout=2) */
+    { UINT32_C(0x8142), 10u, G7_AGX_ISA_AGX3C, 16u, 2u, UINT32_C(0x340), UINT32_C(0x21000968), 0u, {0u, 0u, 0u} },
+    { UINT32_C(0x6050), 10u, G7_AGX_ISA_AGX3C, 16u, 2u, UINT32_C(0x340), UINT32_C(0x21000968), 1u, {0u, 0u, 0u} },
+    /* M6 family (G18G: Gen10 descriptors, AGX3D ISA, 0x340 lead, 16-bit ZLS, layout=2, coherent UAT) */
+    { UINT32_C(0x8152), 10u, G7_AGX_ISA_AGX3D, 16u, 2u, UINT32_C(0x340), UINT32_C(0x21000968), 0u, {0u, 0u, 0u} },
+};
+
+_Static_assert(sizeof(g7_agx_render3d_hal_table) / sizeof(g7_agx_render3d_hal_table[0]) == 15u,
+               "g7_agx_render3d_hal_table must cover all 15 representative M1-M6 SoCs");
+
+const g7_agx_render3d_hal_t *g7_agx_soc_render3d_hal(uint32_t chip_id)
+{
+    size_t i;
+
+    if (chip_id == 0u)
+        return NULL;
+    for (i = 0u; i < sizeof(g7_agx_render3d_hal_table) / sizeof(g7_agx_render3d_hal_table[0]); ++i) {
+        if (g7_agx_render3d_hal_table[i].chip_id == chip_id)
+            return &g7_agx_render3d_hal_table[i];
+    }
+    return NULL;
+}
+
 static int g7_soc_range_overlaps(uint64_t a_base, uint64_t a_size,
                                  uint64_t b_base, uint64_t b_size)
 {

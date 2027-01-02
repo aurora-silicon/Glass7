@@ -37,6 +37,21 @@
 #ifdef G7_ZEROCOPY_SCANOUT
 #include "g7_zerocopy_present.h"
 #endif
+#ifdef G7_RENDER3D
+#include "g7_render3d.h"
+#if defined(__has_include) && __has_include("g7_render3d_bridge_api.h")
+#include "g7_render3d_bridge_api.h"
+#else
+typedef int (*g7_r3d_guest_xfer_fn)(void *ctx, uint64_t gpa, void *buf, uint32_t len, int is_write);
+int      g7_agx_3d_open(void *guest_ctx, g7_r3d_guest_xfer_fn xfer, uint32_t *caps_out);
+uint32_t g7_agx_3d_submit_batch(const void *cmd_buf, uint32_t cmd_bytes,
+                                uint32_t *draws_out, uint64_t *gpu_us_out,
+                                int *is_hard_fault_out);
+int      g7_agx_3d_reset_soft(void);
+int      g7_agx_3d_is_faulted(void);
+void     g7_agx_3d_close(void);
+#endif
+#endif
 #endif
 
 #if G7_AGX_MODE == 2 || G7_AGX_MODE == 3 || G7_AGX_MODE == 5 || G7_AGX_MODE == 6
@@ -69,17 +84,29 @@ static int accel2d_scratch_allocated;
 #define ACCEL2D_SCRATCH_BYTES UINT64_C(0)
 #define ACCEL2D_CACHED_BYTES  UINT64_C(0)
 #endif
+#ifdef G7_RENDER3D
+#define RENDER3D_POOL_BYTES   G7_3D_RES_POOL_SIZE
+static int render3d_pool_allocated;
+#else
+#define RENDER3D_POOL_BYTES   UINT64_C(0)
+#endif
 #else
 #define READBACK_BYTES        UINT64_C(0)
 #define ACCEL2D_POOL_BYTES    UINT64_C(0)
 #define ACCEL2D_SCRATCH_BYTES UINT64_C(0)
 #define ACCEL2D_CACHED_BYTES  UINT64_C(0)
+#define RENDER3D_POOL_BYTES   UINT64_C(0)
 #endif
 #define RETAIN_BYTES ((UINT64_C(1600) << 20) - READBACK_BYTES)
 #define HOST_BYTES   (UINT64_C(32) << 20)
-#define CACHED_BYTES (READBACK_BYTES + ACCEL2D_CACHED_BYTES + HOST_BYTES)
+#define CACHED_BYTES (READBACK_BYTES + ACCEL2D_CACHED_BYTES + RENDER3D_POOL_BYTES + HOST_BYTES)
+#if defined(G7_RENDER3D) || defined(G7_ACCEL2D)
+_Static_assert(RETAIN_BYTES + CACHED_BYTES <= (UINT64_C(1952) << 20),
+               "total AGX reservation must stay <= 1952 MiB (<= 2048 MiB limit)");
+#else
 _Static_assert(RETAIN_BYTES + CACHED_BYTES <= (UINT64_C(1720) << 20),
                "total AGX reservation must stay <= 1720 MiB (<= 2048 MiB limit)");
+#endif
 
 #define PTR(pa) ((uint8_t *)(uintptr_t)(pa))
 
@@ -328,7 +355,8 @@ static int job_alloc(void *ctx, uint32_t purpose, uint64_t n, struct agxw_g17_jo
     uint64_t pa;
     if (purpose == AGXW_G17_JOB_MEM_HOST) {
         if (n > HOST_BYTES - pool.cached_used) return -1;
-        pa = pool.base + RETAIN_BYTES + READBACK_BYTES + ACCEL2D_CACHED_BYTES + pool.cached_used;
+        pa = pool.base + RETAIN_BYTES + READBACK_BYTES + ACCEL2D_CACHED_BYTES +
+             RENDER3D_POOL_BYTES + pool.cached_used;
         pool.cached_used += n;
 #if G7_AGX_MODE == 4 || G7_AGX_MODE == 6
     } else if (purpose == G7P_MEM_READBACK) {
@@ -338,6 +366,12 @@ static int job_alloc(void *ctx, uint32_t purpose, uint64_t n, struct agxw_g17_jo
 #ifdef G7_ACCEL2D
     } else if (purpose == G7_2D_MEM_POOL || purpose == G7_2D_MEM_SCRATCH) {
         return g7_agx_alloc_accel2d_pool(purpose, n, mem);
+#endif
+#ifdef G7_RENDER3D
+    } else if (purpose == G7_3D_MEM_RES_POOL) {
+        if (render3d_pool_allocated || n != RENDER3D_POOL_BYTES) return -1;
+        pa = pool.base + RETAIN_BYTES + READBACK_BYTES + ACCEL2D_CACHED_BYTES;
+        render3d_pool_allocated = 1;
 #endif
 #endif
     } else {
@@ -364,6 +398,10 @@ static int physical_read(void *ctx, uint64_t pa, void *out, uint32_t n)
     uint64_t a2s = a2p + ACCEL2D_POOL_BYTES;
     allowed |= accel2d_pool_allocated && pa >= a2p && pa - a2p <= ACCEL2D_POOL_BYTES - n;
     allowed |= accel2d_scratch_allocated && pa >= a2s && pa - a2s <= ACCEL2D_SCRATCH_BYTES - n;
+#endif
+#ifdef G7_RENDER3D
+    uint64_t r3p = rb + READBACK_BYTES + ACCEL2D_CACHED_BYTES;
+    allowed |= render3d_pool_allocated && pa >= r3p && pa - r3p <= RENDER3D_POOL_BYTES - n;
 #endif
 #endif
     if (!allowed) return -1;
@@ -481,8 +519,51 @@ uint32_t g7_agx_2d_get_last_vram_dsts(uint32_t *surf_ids_out,
     }
     return g7_2d_get_last_vram_dsts(surf_ids_out, max_out, fence_seq_out);
 }
+
+int g7_agx_2d_get_dirty_rows(uint32_t surf_id,
+                             uint32_t *min_y_out,
+                             uint32_t *max_y_out,
+                             uint32_t consume)
+{
+    if (!pool.active || pool.fault || !gpu.running)
+        return -1;
+    return g7_2d_get_dirty_rows(surf_id, min_y_out, max_y_out, consume);
+}
 #endif
 #if defined(G7_ZEROCOPY_SCANOUT) && (G7_AGX_MODE == 4 || G7_AGX_MODE == 6)
+int g7_agx_present_map_gop(uint64_t phys_base, uint64_t bytes)
+{
+    uint64_t pool_total = RETAIN_BYTES + CACHED_BYTES;
+    const struct agxw_g17_memory_region *regs[7] = {
+        &res.handoff, &res.ttbs, &res.pagetables,
+        &res.shared_l2, &res.gfx_text, &res.gfx_data, &res.gfx_shared_ro
+    };
+
+    if (!pool.active || pool.fault || !gpu.running || g_soc == NULL)
+        return G7P_SUBMIT_ERR_STATE;
+    if (phys_base == 0u || bytes == 0u ||
+        ((phys_base | bytes) & (PAGE_BYTES - 1u)) != 0u ||
+        bytes > READBACK_BYTES)
+        return G7P_SUBMIT_ERR_ARGUMENT;
+    if (phys_base < g_soc->dram_base ||
+        bytes > g_soc->phys_limit ||
+        phys_base > g_soc->phys_limit - bytes)
+        return G7P_SUBMIT_ERR_BOUNDS;
+    if (pool.base != 0u &&
+        phys_base < pool.base + pool_total &&
+        pool.base < phys_base + bytes)
+        return G7P_SUBMIT_ERR_ALLOC;
+    for (unsigned i = 0u; i < 7u; ++i) {
+        uint64_t p = regs[i]->physical;
+        uint64_t sz = regs[i]->size;
+        if (sz != 0u && phys_base < p + sz && p < phys_base + bytes)
+            return G7P_SUBMIT_ERR_ALLOC;
+    }
+    if (g7_agx_overlap(NULL, phys_base, bytes) != 0)
+        return G7P_SUBMIT_ERR_ALLOC;
+    return g7_present_submit_map_gop(phys_base, bytes);
+}
+
 int g7_agx_present_submit_zc(const struct g7_zc_present_uniform *u,
                              const uint32_t *cpu_source,
                              uint32_t **result_out)
@@ -496,6 +577,106 @@ int g7_agx_present_submit_zc(const struct g7_zc_present_uniform *u,
                                 cpu_source, result_out);
 }
 #endif
+#if defined(G7_RENDER3D) && (G7_AGX_MODE == 4 || G7_AGX_MODE == 6)
+static void *g_r3d_guest_ctx;
+static g7_r3d_guest_xfer_fn g_r3d_guest_xfer;
+
+static int r3d_guest_copy_adapter(void *ctx, uint64_t gpa, void *host_buf,
+                                  uint32_t bytes, uint32_t to_gpu)
+{
+    (void)ctx;
+    if (!g_r3d_guest_xfer)
+        return -1;
+    /* Bridge API is_write: 0 = read guest into buf (to_gpu != 0),
+     * 1 = write buf into guest (to_gpu == 0). */
+    return g_r3d_guest_xfer(g_r3d_guest_ctx, gpa, host_buf, bytes,
+                            to_gpu ? 0 : 1);
+}
+
+int g7_agx_3d_open(void *guest_ctx, g7_r3d_guest_xfer_fn xfer, uint32_t *caps_out)
+{
+    if (caps_out)
+        *caps_out = 0u;
+    if (!pool.active || pool.fault || !gpu.running || !xfer)
+        return (int)G7_3D_ERR_STATE;
+
+    g_r3d_guest_ctx = guest_ctx;
+    g_r3d_guest_xfer = xfer;
+    struct g7_render3d_guest_ops gops = { NULL, r3d_guest_copy_adapter };
+    uint32_t err = g7_render3d_open_from_present(&jops, &gops, NULL);
+    if (err != G7_3D_OK) {
+        g_r3d_guest_ctx = NULL;
+        g_r3d_guest_xfer = NULL;
+        return (int)err;
+    }
+    if (caps_out) {
+        struct g7_render3d_status st;
+        g7_render3d_get_status(&st);
+        *caps_out = st.caps;
+    }
+    return 0;
+}
+
+uint32_t g7_agx_3d_submit_batch(const void *cmd_buf, uint32_t cmd_bytes,
+                                uint32_t *draws_out, uint64_t *gpu_us_out,
+                                int *is_hard_fault_out)
+{
+    if (draws_out)
+        *draws_out = 0u;
+    if (gpu_us_out)
+        *gpu_us_out = 0u;
+    if (is_hard_fault_out)
+        *is_hard_fault_out = 0;
+
+    if (!pool.active || pool.fault || !gpu.running || gpu.faulted) {
+        if (is_hard_fault_out)
+            *is_hard_fault_out = 1;
+        return G7_3D_ERR_GPU_FAULT;
+    }
+
+    struct g7_render3d_status before, after;
+    g7_render3d_get_status(&before);
+    uint32_t err = g7_render3d_submit_batch(cmd_buf, cmd_bytes);
+    g7_render3d_get_status(&after);
+
+    if (draws_out) {
+        *draws_out = (after.draw_count >= before.draw_count)
+                     ? (after.draw_count - before.draw_count) : 0u;
+    }
+    if (gpu_us_out) {
+        *gpu_us_out = (after.total_gpu_us >= before.total_gpu_us)
+                      ? (after.total_gpu_us - before.total_gpu_us) : 0u;
+    }
+    if (is_hard_fault_out) {
+        *is_hard_fault_out = (after.faulted || pool.fault || gpu.faulted ||
+                              err == G7_3D_ERR_GPU_FAULT ||
+                              err == G7_3D_ERR_GPU_TIMEOUT ||
+                              err == G7_3D_ERR_GPU_SUBMIT) ? 1 : 0;
+    }
+    return err;
+}
+
+int g7_agx_3d_reset_soft(void)
+{
+    if (!pool.active || pool.fault || !gpu.running || gpu.faulted)
+        return (int)G7_3D_ERR_GPU_FAULT;
+    return (int)g7_render3d_reset();
+}
+
+int g7_agx_3d_is_faulted(void)
+{
+    struct g7_render3d_status st;
+    g7_render3d_get_status(&st);
+    return (st.faulted || pool.fault || gpu.faulted) ? 1 : 0;
+}
+
+void g7_agx_3d_close(void)
+{
+    g7_render3d_close();
+    g_r3d_guest_ctx = NULL;
+    g_r3d_guest_xfer = NULL;
+}
+#endif
 #endif
 
 #if G7_AGX_MODE == 5 || G7_AGX_MODE == 6
@@ -506,6 +687,9 @@ void g7_agx_stop(void)
 {
     if (!pool.active) return;
 #if G7_AGX_MODE == 4
+#ifdef G7_RENDER3D
+    g7_agx_3d_close();
+#endif
 #ifdef G7_ACCEL2D
     g7_2d_close();
 #endif
@@ -515,6 +699,9 @@ void g7_agx_stop(void)
     g7_render_submit_close();
 #elif G7_AGX_MODE == 6
     triangle_out = NULL;
+#ifdef G7_RENDER3D
+    g7_agx_3d_close();
+#endif
 #ifdef G7_ACCEL2D
     g7_2d_close();
 #endif

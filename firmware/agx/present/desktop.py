@@ -224,6 +224,50 @@ ACCEL2D_MMIO_DISPATCH = """#ifdef G7_ACCEL2D
 #endif
 """
 
+RENDER3D_STATE_TYPEDEF = """#ifdef G7_RENDER3D
+typedef struct {
+  volatile CSM_U32 Status;           // BAR2 +0x64C: 0=disabled, G7_3D_STATUS_*
+  CSM_U32          Caps;             // BAR2 +0x648: G7_3D_CAP_*
+  CSM_U32          RingGpaLo;        // BAR2 +0x650: cmd ring GPA [31:0]
+  CSM_U32          RingGpaHi;        // BAR2 +0x654: cmd ring GPA [63:32]
+  CSM_U32          RingBytes;        // BAR2 +0x658: cmd ring bytes (32..262144)
+  volatile CSM_U32 CompletedSeq;     // BAR2 +0x660: last retired batch sequence
+  volatile CSM_U32 LastErr;          // BAR2 +0x664: last G7_3D_ERR_*
+  volatile CSM_U32 BatchCount;       // BAR2 +0x668: monotonic lifetime retired batches
+  volatile CSM_U32 DrawCount;        // BAR2 +0x66C: monotonic lifetime retired 3D draws
+  volatile CSM_U32 FaultCount;       // BAR2 +0x670: monotonic lifetime fault/reject count
+  volatile CSM_U64 GpuUs;            // BAR2 +0x674/+0x678: monotonic lifetime GPU active us
+  volatile CSM_U32 Pending;          // 1 when a batch doorbell awaits BSP service
+  volatile CSM_U32 ResetPending;     // 1 when a soft reset ("RST3") awaits BSP service
+  CSM_U32          HardFault;        // 1 when terminally faulted (latch until reboot)
+  CSM_U32          PendingSeq;       // Snapshot of doorbell target seq
+  CSM_U64          PendingRingGpa;   // Snapshot of ring GPA
+  CSM_U32          PendingRingBytes; // Snapshot of ring bytes
+} G7_RENDER3D_STATE;
+#endif
+"""
+
+RENDER3D_MMIO_DISPATCH = """#ifdef G7_RENDER3D
+  if (Off >= G7_3D_REG_BASE && Off <= G7_3D_REG_END) {
+    CSM_BOOL Kick = CSM_FALSE;
+    CSM_U32  Val  = G7Render3dRegister (M, Off, Write != NULL, Write ? CsmReadLe32 (Write) : 0u, &Kick);
+    if (Read) CsmWriteLe32 (Read, Val);
+    CsmDevUnlock (M);
+    if (Kick) {
+      if (CsmGetVcpuId () == 0u) {
+        if (M->Host.BspService &&
+            (M->NumVcpus <= 1u || __atomic_load_n (&M->DevLockOwner, __ATOMIC_RELAXED) == 0u)) {
+          M->Host.BspService (M->Host.Ctx);
+        }
+      } else {
+        CsmWakeEvent ();
+      }
+    }
+    return CSM_TRUE;
+  }
+#endif
+"""
+
 
 def patch_accel2d_csm(directory: Path, *, zerocopy: bool = False) -> None:
     """Wire BAR2 +0x610..+0x63C accel2d register hooks cleanly into AuroraCsm."""
@@ -352,7 +396,137 @@ def patch_accel2d_csm(directory: Path, *, zerocopy: bool = False) -> None:
             shutil.copyfile(src, directory / src.name)
 
 
-def patch_host(overlay, triangle=False, combined=False, accel2d=False):
+def patch_render3d_csm(directory: Path) -> None:
+    """Wire BAR2 +0x640..+0x67C render3d ('G73D') hooks cleanly into AuroraCsm."""
+    mach_path = directory / "AuroraCsmMachine.h"
+    dev_path = directory / "AuroraCsmDevices.c"
+    if mach_path.is_symlink() or not mach_path.is_file():
+        agx.fail("missing AuroraCsmMachine.h for render3d")
+    if dev_path.is_symlink() or not dev_path.is_file():
+        agx.fail("missing AuroraCsmDevices.c for render3d")
+
+    mach = mach_path.read_text(encoding="utf-8")
+    if "G7_RENDER3D_STATE" in mach:
+        agx.fail("AuroraCsmMachine.h already contains render3d hooks")
+    mach = agx.replace_exact(
+        mach,
+        '#include "AuroraCsmTypes.h"\n',
+        '#include "AuroraCsmTypes.h"\n' + RENDER3D_STATE_TYPEDEF,
+        "render3d_state_typedef",
+    )
+    mach = agx.replace_exact(
+        mach,
+        "  CSM_U64  WddmVsyncNextNs;     // Next virtual 60 Hz VSync timestamp when bit1 enabled\n",
+        "  CSM_U64  WddmVsyncNextNs;     // Next virtual 60 Hz VSync timestamp when bit1 enabled\n"
+        "#ifdef G7_RENDER3D\n"
+        "  G7_RENDER3D_STATE G7Render3d;\n"
+        "#endif\n",
+        "render3d_vga_field",
+    )
+    mach_path.write_text(mach, encoding="utf-8")
+
+    dev = dev_path.read_text(encoding="utf-8")
+    if "G7Render3d.inc" in dev:
+        agx.fail("AuroraCsmDevices.c already contains render3d hooks")
+    dev = agx.replace_exact(
+        dev,
+        "CSM_BOOL\nCsmVgaWddmMmio (",
+        '#ifdef G7_RENDER3D\n#include "G7Render3d.inc"\n#endif\n\nCSM_BOOL\nCsmVgaWddmMmio (',
+        "render3d_devices_include",
+    )
+
+    a2d_tri_block = (
+        "#ifdef G7_ACCEL2D\n"
+        "  if (Off < 0x600u || (Off > 0x63Cu && Off < G7_TRI_BASE) || (Off & 3u) != 0u ||\n"
+        "#else\n"
+        "  if (Off < 0x600u || (Off > 0x60Cu && Off < G7_TRI_BASE) || (Off & 3u) != 0u ||\n"
+        "#endif\n"
+    )
+    a2d_plain_block = (
+        "#ifdef G7_ACCEL2D\n"
+        "  if (Off < 0x600u || Off > 0x63Cu || (Off & 3u) != 0u ||\n"
+        "#else\n"
+        "  if (Off < 0x600u || Off > 0x60Cu || (Off & 3u) != 0u ||\n"
+        "#endif\n"
+    )
+    tri_cond = "  if (Off < 0x600u || (Off > 0x60Cu && Off < G7_TRI_BASE) || (Off & 3u) != 0u ||\n"
+    plain_cond = "  if (Off < 0x600u || Off > 0x60Cu || (Off & 3u) != 0u ||\n"
+    if a2d_tri_block in dev:
+        dev = agx.replace_exact(
+            dev,
+            a2d_tri_block,
+            "#if defined(G7_RENDER3D)\n"
+            "  if (Off < 0x600u || (Off > 0x67Cu && Off < G7_TRI_BASE) || (Off & 3u) != 0u ||\n"
+            "#elif defined(G7_ACCEL2D)\n"
+            "  if (Off < 0x600u || (Off > 0x63Cu && Off < G7_TRI_BASE) || (Off & 3u) != 0u ||\n"
+            "#else\n"
+            + tri_cond +
+            "#endif\n",
+            "render3d_mmio_range_a2d_tri",
+        )
+    elif a2d_plain_block in dev:
+        dev = agx.replace_exact(
+            dev,
+            a2d_plain_block,
+            "#if defined(G7_RENDER3D)\n"
+            "  if (Off < 0x600u || Off > 0x67Cu || (Off & 3u) != 0u ||\n"
+            "#elif defined(G7_ACCEL2D)\n"
+            "  if (Off < 0x600u || Off > 0x63Cu || (Off & 3u) != 0u ||\n"
+            "#else\n"
+            + plain_cond +
+            "#endif\n",
+            "render3d_mmio_range_a2d_plain",
+        )
+    elif tri_cond in dev:
+        dev = agx.replace_exact(
+            dev,
+            tri_cond,
+            "#ifdef G7_RENDER3D\n"
+            "  if (Off < 0x600u || (Off > 0x67Cu && Off < G7_TRI_BASE) || (Off & 3u) != 0u ||\n"
+            "#else\n"
+            + tri_cond +
+            "#endif\n",
+            "render3d_mmio_range_tri",
+        )
+    else:
+        dev = agx.replace_exact(
+            dev,
+            plain_cond,
+            "#ifdef G7_RENDER3D\n"
+            "  if (Off < 0x600u || Off > 0x67Cu || (Off & 3u) != 0u ||\n"
+            "#else\n"
+            + plain_cond +
+            "#endif\n",
+            "render3d_mmio_range_plain",
+        )
+
+    bar2_anchor = (
+        "  Bar2 = CsmReadLe32 (D->Cfg + 0x18) & 0xFFFFF000u;\n"
+        "  if ((CSM_U64)Bar2 != (Addr - (CSM_U64)Off)) {\n"
+        "    CsmDevUnlock (M);\n"
+        "    return CSM_FALSE;\n"
+        "  }\n\n"
+    )
+    dev = agx.replace_exact(
+        dev,
+        bar2_anchor,
+        bar2_anchor + RENDER3D_MMIO_DISPATCH,
+        "render3d_mmio_dispatch",
+    )
+    dev_path.write_text(dev, encoding="utf-8")
+
+    for src in (
+        HERE.parent / "render/G7Render3d.inc",
+        HERE.parent / "render/G7Render3dService.inc",
+        HERE.parents[2] / "drivers/graphics/wddm/render3d_abi.h",
+    ):
+        shutil.copyfile(src, directory / src.name)
+    bridge_hdr = HERE.parent / "render/g7_render3d_bridge_api.h"
+    if bridge_hdr.is_file() and not bridge_hdr.is_symlink():
+        shutil.copyfile(bridge_hdr, directory / bridge_hdr.name)
+
+
+def patch_host(overlay, triangle=False, combined=False, accel2d=False, render3d=False):
     if combined and not triangle:
         agx.fail("combined profile requires triangle=True")
     if accel2d and triangle and not combined:
@@ -411,15 +585,20 @@ def patch_host(overlay, triangle=False, combined=False, accel2d=False):
                        "  (VOID)QueryAuraCsmCaps (NULL, NULL, NULL);\n"
                        "  CSM_U32 Count = G7PollFirmwareInput (Ctx, Events, MaxEvents);\n",
                        "service idle firmware")
-    if accel2d:
+    if accel2d or render3d:
         bsp_disk_done = "    __atomic_store_n (&H->BspDiskReq.State, 2u, __ATOMIC_RELEASE);\n  }\n}\n"
+        svc_calls = ""
+        if accel2d:
+            svc_calls += "    G7Accel2dService (H->Machine);\n"
+        if render3d:
+            svc_calls += "    G7Render3dService (H->Machine);\n"
         text = replace(
             text,
             bsp_disk_done,
             "    __atomic_store_n (&H->BspDiskReq.State, 2u, __ATOMIC_RELEASE);\n"
             "  }\n"
             "  if (H->Machine != NULL) {\n"
-            "    G7Accel2dService (H->Machine);\n"
+            + svc_calls +
             "  }\n"
             "}\n",
             "accel2d bsp service",
@@ -440,7 +619,8 @@ def patch_host(overlay, triangle=False, combined=False, accel2d=False):
             text.count("G7PresentFrame (Host, Pixels, W, H, Pitch)") != int(has_present) or
             text.count("G7PresentService ();") != 1 or
             text.count("G7PresentAbort ();") != 1 or
-            text.count("G7Accel2dService (H->Machine);") != int(accel2d)):
+            text.count("G7Accel2dService (H->Machine);") != int(accel2d) or
+            text.count("G7Render3dService (H->Machine);") != int(render3d)):
         agx.fail("safety check failed: unexpected desktop hook count")
     if profile == "live-status" and (
             "G7_NATIVE_TRIANGLES" in text or "G7_COMBINED_PRESENT_TRIANGLE" in text):
@@ -539,9 +719,15 @@ def compose_desktop(source, output, glass, shaders, render_shaders=None, *, tria
                     agx.fail(f"missing zero-copy overlay artifact: {req_name}")
     else:
         zerocopy = False
-    profile = patch_host(overlay, triangle, combined=combined, accel2d=accel2d)
+    if render3d:
+        patch_render3d_csm(overlay)
+        for req_name in ("G7Render3d.inc", "G7Render3dService.inc", "render3d_abi.h"):
+            req_path = overlay / req_name
+            if req_path.is_symlink() or not req_path.is_file():
+                agx.fail(f"missing render3d overlay artifact: {req_name}")
+    profile = patch_host(overlay, triangle, combined=combined, accel2d=accel2d, render3d=render3d)
     agx.patch_inf(source / agx.CSM_REL / "AuroraCsm.inf", overlay / "AuroraCsm.inf",
-                  accel2d=accel2d, zerocopy=zerocopy)
+                  accel2d=accel2d, zerocopy=zerocopy, render3d=render3d)
     if profile == "trial-console" and ((not triangle) or combined):
         includes.append(HERE / "G7PresentBench.inc")
     for path in includes:
@@ -571,7 +757,7 @@ def compose_desktop(source, output, glass, shaders, render_shaders=None, *, tria
         core_inputs=inputs,
         guest_writes="persistent" if profile == "live-status" else "RAM",
         guest_gpu_caps=0,
-        agx_reserve_mib=1712 if accel2d else 1632,
+        agx_reserve_mib=1632 + (160 if accel2d else 0) + (64 if render3d else 0),
         agx_reserve_limit_mib=2048,
         hardware_tested=False,
     )

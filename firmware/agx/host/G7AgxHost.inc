@@ -11,6 +11,10 @@ static BOOLEAN G7AgxRan;
 static BOOLEAN G7AgxAdmitted;
 static UINT64 G7AgxDramBase  = (1ULL << 40);
 static UINT64 G7AgxPhysLimit = (1ULL << 42);
+#ifdef G7_RENDER3D
+static UINT64 G7AgxReserveBase;
+static UINT64 G7AgxReserveBytes;
+#endif
 
 typedef struct {
   UINT32        ChipId;
@@ -100,6 +104,17 @@ static void G7ZeroCopySyncMmioEpochs (CSM_MACHINE *M) {
 }
 #endif
 #include "G7Accel2dService.inc"
+#endif
+#ifdef G7_RENDER3D
+static BOOLEAN G7Render3dReported;
+static BOOLEAN G7Render3dFaulted;
+#ifndef G7_ACCEL2D
+void g7_agx_log (const char *phase, UINT64 a, UINT64 b, UINT64 c);
+STATIC BOOLEAN G7PresentActive (VOID);
+STATIC BOOLEAN G7PresentReady (VOID);
+STATIC VOID G7PresentAbort (VOID);
+#endif
+#include "G7Render3dService.inc"
 #endif
 #endif
 
@@ -198,9 +213,16 @@ UINT64 g7_agx_reserve (UINT64 bytes, UINT64 cached) {
   ZeroMem (pool, bytes);
   /* The cached tail holds CPU state and, in mode 4, a dedicated surface
    * cleaned before GPU ownership and invalidated after each retirement. */
+#ifdef G7_RENDER3D
+  UINT64 total_bytes = bytes;
+#endif
   bytes -= cached;
   WriteBackInvalidateDataCacheRange (pool, bytes);
   if (g7_agx_map (pa, bytes, 3)) return 0;
+#ifdef G7_RENDER3D
+  G7AgxReserveBase  = pa;
+  G7AgxReserveBytes = total_bytes;
+#endif
   return pa;
 }
 
@@ -351,6 +373,16 @@ static VOID G7AgxSelfTest (UEFI_CSM_HOST_CTX *H) {
       UINT32 Verified2d = 0u;
       g7_agx_2d_get_telemetry (NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, &Verified2d);
 #endif
+#ifdef G7_RENDER3D
+      int Rc3d = G7Render3dUefiInit (H->Machine);
+      if (Rc3d != 0) {
+        g7_agx_log ("render3d-open-failed", (UINT64)(UINT32)Rc3d, 0, 0);
+        G7AgxAdmitted = FALSE;
+        g7_agx_stop ();
+        g7_agx_log ("selftest-done", (UINT64)G7_AGX_MODE_ID, 0ULL, (UINT64)(UINT32)Rc3d);
+        return;
+      }
+#endif
       G7PresentHost = H;
 #ifdef G7_COMBINED_PRESENT_TRIANGLE
       g7_agx_log ("desktop-ready", H->GopW, H->GopH, H->FbStride);
@@ -364,6 +396,9 @@ static VOID G7AgxSelfTest (UEFI_CSM_HOST_CTX *H) {
 #endif
 #ifdef G7_ACCEL2D
       g7_agx_log ("accel2d-ready", G7_2D_POOL_MB, Verified2d, 0);
+#endif
+#ifdef G7_RENDER3D
+      g7_agx_log ("render3d-ready", (UINT64)H->Machine->Vga.G7Render3d.Caps, G7_3D_VERSION, 0);
 #endif
       return;
     }
@@ -392,8 +427,21 @@ STATIC VOID G7PresentAbort (VOID) {
             Batches, Ops, Blt, Quad, Blur, SyncOps, Faults, GpuUs));
   }
 #endif
+#ifdef G7_RENDER3D
+  if (Host && Host->Machine && !G7Render3dReported) {
+    G7_RENDER3D_STATE *R3d = &Host->Machine->Vga.G7Render3d;
+    G7Render3dReported = TRUE;
+    DEBUG ((DEBUG_ERROR,
+            "[G73D] batches=%u draws=%u faults=%u err=%u gpu_us=%llu\r\n",
+            __atomic_load_n (&R3d->BatchCount, __ATOMIC_ACQUIRE),
+            __atomic_load_n (&R3d->DrawCount, __ATOMIC_ACQUIRE),
+            __atomic_load_n (&R3d->FaultCount, __ATOMIC_ACQUIRE),
+            __atomic_load_n (&R3d->LastErr, __ATOMIC_ACQUIRE),
+            (unsigned long long)__atomic_load_n (&R3d->GpuUs, __ATOMIC_ACQUIRE)));
+  }
+#endif
   if (Host) {
-#if defined(G7_NATIVE_TRIANGLES) || defined(G7_ACCEL2D)
+#if defined(G7_NATIVE_TRIANGLES) || defined(G7_ACCEL2D) || defined(G7_RENDER3D)
     if (Host->Machine) {
 #ifdef G7_ACCEL2D
       if (__atomic_load_n (&Host->Machine->Vga.G7Accel2d.Status, __ATOMIC_ACQUIRE) != G7_2D_STATUS_DISABLED) {
@@ -401,6 +449,14 @@ STATIC VOID G7PresentAbort (VOID) {
           __atomic_store_n (&Host->Machine->Vga.G7Accel2d.LastErr, G7_2D_ERR_GPU_FAULT, __ATOMIC_RELEASE);
         }
         __atomic_store_n (&Host->Machine->Vga.G7Accel2d.Status, G7_2D_STATUS_FAULT, __ATOMIC_RELEASE);
+      }
+#endif
+#ifdef G7_RENDER3D
+      if (__atomic_load_n (&Host->Machine->Vga.G7Render3d.Status, __ATOMIC_ACQUIRE) != 0u) {
+        if (__atomic_load_n (&Host->Machine->Vga.G7Render3d.LastErr, __ATOMIC_ACQUIRE) == G7_3D_OK) {
+          __atomic_store_n (&Host->Machine->Vga.G7Render3d.LastErr, G7_3D_ERR_GPU_FAULT, __ATOMIC_RELEASE);
+        }
+        __atomic_store_n (&Host->Machine->Vga.G7Render3d.Status, G7_3D_STATUS_FAULT, __ATOMIC_RELEASE);
       }
 #endif
       CsmDevLock (Host->Machine);
@@ -415,6 +471,17 @@ STATIC VOID G7PresentAbort (VOID) {
         __atomic_store_n (&Host->Machine->Vga.G7Accel2d.Status, G7_2D_STATUS_FAULT, __ATOMIC_RELEASE);
       }
 #endif
+#ifdef G7_RENDER3D
+      if (__atomic_load_n (&Host->Machine->Vga.G7Render3d.Status, __ATOMIC_RELAXED) != 0u) {
+        Host->Machine->Vga.G7Render3d.HardFault = 1u;
+        __atomic_store_n (&Host->Machine->Vga.G7Render3d.Pending, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n (&Host->Machine->Vga.G7Render3d.ResetPending, 0u, __ATOMIC_RELEASE);
+        if (__atomic_load_n (&Host->Machine->Vga.G7Render3d.LastErr, __ATOMIC_RELAXED) == G7_3D_OK) {
+          __atomic_store_n (&Host->Machine->Vga.G7Render3d.LastErr, G7_3D_ERR_GPU_FAULT, __ATOMIC_RELEASE);
+        }
+        __atomic_store_n (&Host->Machine->Vga.G7Render3d.Status, G7_3D_STATUS_FAULT, __ATOMIC_RELEASE);
+      }
+#endif
       CsmDevUnlock (Host->Machine);
     }
 #endif
@@ -424,6 +491,9 @@ STATIC VOID G7PresentAbort (VOID) {
   }
 #ifdef G7_ZEROCOPY_SCANOUT
   G7ZeroCopyAbort (Host ? Host->Machine : NULL);
+#endif
+#ifdef G7_RENDER3D
+  g7_agx_3d_close ();
 #endif
   g7_agx_stop ();
   G7AgxAborting = FALSE;
@@ -436,6 +506,9 @@ STATIC BOOLEAN G7PresentActive (VOID) {
          !G7PresentHost->PowerReleased && !G7PresentHost->PowerInvalidStreak
 #ifdef G7_ACCEL2D
          && !G7Accel2dFaulted
+#endif
+#ifdef G7_RENDER3D
+         && !G7Render3dFaulted
 #endif
          ;
 }
@@ -460,6 +533,12 @@ STATIC VOID G7PresentService (VOID) {
 #ifdef G7_ACCEL2D
   if (G7PresentHost && G7PresentHost->Machine) {
     G7Accel2dService (G7PresentHost->Machine);
+    if (!G7PresentHost) return;
+  }
+#endif
+#ifdef G7_RENDER3D
+  if (G7PresentHost && G7PresentHost->Machine) {
+    G7Render3dService (G7PresentHost->Machine);
     if (!G7PresentHost) return;
   }
 #endif

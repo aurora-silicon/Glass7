@@ -21,6 +21,8 @@
 
 #include "agxw_agx3_boot.h"
 #include "agxw_agx3_job.h"
+#include "g7_3d_ail.h"
+#include "g7_agx_socs.h"
 #include "g7_present_submit.h"
 #include "render3d_abi.h"
 
@@ -76,25 +78,28 @@ extern "C" {
 #define G7_3D_VDM_STREAM_CAP        (G7_3D_VDM_SIZE - G7_3D_VDM_STREAM_OFF)
 
 /* Descriptor / uniform arena internal offsets (inside 1 MiB G7_3D_DATA_VA). */
-#define G7_3D_DATA_CLEAR_COLOR_OFF  0x00000u /* 16 B float4 clear RGBA */
-#define G7_3D_DATA_PBE_OFF          0x00040u /* 32 B Gen9 linear PBE descriptor */
-#define G7_3D_DATA_PASS_UNIF_OFF    0x00080u /* 128 B pass metadata */
-#define G7_3D_DATA_VIT_OFF          0x00100u /* 256 B default VIT (64-B aligned) */
-#define G7_3D_DATA_VIT_MAX_BYTES    256u
-#define G7_3D_DATA_RODATA_OFF       0x00200u /* 512 B rodata */
-#define G7_3D_DATA_RODATA_MAX_BYTES 512u
-#define G7_3D_DATA_DRAWS_BASE_OFF   0x01000u /* 64 draws * 12 KiB = 768 KiB */
-#define G7_3D_DRAW_DATA_STRIDE      0x03000u
+#define G7_3D_DATA_CLEAR_COLOR_OFF   0x00000u /* 16 B float4 clear RGBA (BG_CLEAR) */
+#define G7_3D_DATA_PBE_OFF           0x00040u /* 32 B Gen9 linear PBE descriptor (EOT_STORE) */
+#define G7_3D_DATA_RT_TEX_OFF        0x00080u /* 32 B Gen9 linear RT Texture descriptor (BG_LOAD) */
+#define G7_3D_DATA_RT_SMP_OFF        0x000A0u /*  8 B HAL200 point-clamp Sampler descriptor (BG_LOAD) */
+#define G7_3D_DATA_BG_LOAD_PTRS_OFF  0x000B0u /* 16 B {tex_desc_va, smp_desc_va} for BG_LOAD IOTO */
+#define G7_3D_DATA_PASS_UNIF_OFF     0x000C0u /* 64 B pass metadata (width, height, ...; ffp_vs RHW) */
+#define G7_3D_DATA_VIT_OFF           0x00100u /* 256 B default VIT (64-B aligned) */
+#define G7_3D_DATA_VIT_MAX_BYTES     256u
+#define G7_3D_DATA_RODATA_OFF        0x00200u /* 512 B rodata */
+#define G7_3D_DATA_RODATA_MAX_BYTES  512u
+#define G7_3D_DATA_DRAWS_BASE_OFF    0x01000u /* 64 draws * 12 KiB = 768 KiB */
+#define G7_3D_DRAW_DATA_STRIDE       0x03000u
 
 /* Per-draw data slot offsets (relative to G7_3D_DATA_DRAWS_BASE_OFF + i * STRIDE). */
 #define G7_3D_DRAW_UNIF_HDR_OFF     0x0000u  /* 64 B G7_3D_GPU_DRAW_UNIFORMS */
 #define G7_3D_DRAW_RES_PAIR_OFF     0x0040u  /* 64 B resource-pair pointer header */
 #define G7_3D_DRAW_TEX_TABLE_OFF    0x0100u  /* 8 * 32 B = 256 B Texture Gen9 table */
-#define G7_3D_DRAW_SMP_TABLE_OFF    0x0200u  /* 8 * 8 B  =  64 B Sampler HAL200 table */
-#define G7_3D_DRAW_BORDER_OFF       0x0240u  /* 8 * 16 B = 128 B border color table */
-#define G7_3D_DRAW_VIT_OFF          0x0300u  /* 256 B per-draw VIT */
-#define G7_3D_DRAW_VS_CONST_OFF     0x0400u  /* 256 * 16 B = 4096 B VS constants */
-#define G7_3D_DRAW_PS_CONST_OFF     0x1400u  /* 256 * 16 B = 4096 B PS constants */
+#define G7_3D_DRAW_SMP_TABLE_OFF    0x0200u  /* 8 * 32 B = 256 B Sampler HAL200 table (AGX3 32-B stride) */
+#define G7_3D_DRAW_BORDER_OFF       0x0300u  /* 8 * 16 B = 128 B border color table */
+#define G7_3D_DRAW_VIT_OFF          0x0380u  /* 256 B per-draw VIT (64-B aligned) */
+#define G7_3D_DRAW_VS_CONST_OFF     0x0500u  /* 256 * 16 B = 4096 B VS constants */
+#define G7_3D_DRAW_PS_CONST_OFF     0x1500u  /* 256 * 16 B = 4096 B PS constants */
 
 /* IOTO arena layout (inside 256 KiB G7_3D_IOTO_VA). */
 #define G7_3D_IOTO_SLOT_BYTES       0x0400u  /* 1024 B per IOTO slot (64-B aligned) */
@@ -110,9 +115,35 @@ extern "C" {
  * ============================================================================ */
 
 #define G7_3D_RENDER_CMD_BYTES         320u
-#define G7_3D_AGX3_CONTAINER_LEAD_SIZE UINT32_C(0x380)
+#define G7_3D_AGX3_CONTAINER_LEAD_SIZE UINT32_C(0x340)
 #define G7_3D_AGX3_ENTRY_OFFSET        UINT32_C(0x3c0)
 #define G7_3D_AGX3_STOP_WORD           UINT32_C(0x0000000e)
+
+/* Default build-time shader bundle & runtime SM 2.0 compiler ON under G7_RENDER3D=1. */
+#if defined(G7_RENDER3D) && (G7_RENDER3D != 0)
+#ifndef G7_3D_HAS_SHADER_BUNDLE
+#define G7_3D_HAS_SHADER_BUNDLE 1
+#endif
+#ifndef G7_3D_HAS_RUNTIME_SHADER
+#define G7_3D_HAS_RUNTIME_SHADER 1
+#endif
+#endif
+
+/* Sentinel for explicit "no IOTO LDIMM relocation" (byte offset +0 is valid!). */
+#define G7_3D_IOTO_RELOC_NONE          UINT32_MAX
+
+/* Phase 1 runtime capability bitmasks:
+ *   0x0000003F = RENDER3D | DEPTH_STENCIL | ALPHA_BLEND | TEXTURES_8 | DXT_BC123 | CUBEMAP
+ *   + G7_3D_CAP_SM2_DYNAMIC when compiled with G7_3D_HAS_RUNTIME_SHADER=1
+ *   G7_3D_CAP_SHARED_VM_WITH_2D stays 0 by default for Phase 1 safety. */
+#define G7_3D_CAPS_BASE_V2             (G7_3D_CAP_RENDER3D | G7_3D_CAP_DEPTH_STENCIL | \
+                                        G7_3D_CAP_ALPHA_BLEND | G7_3D_CAP_TEXTURES_8 | \
+                                        G7_3D_CAP_DXT_BC123 | G7_3D_CAP_CUBEMAP)
+#if defined(G7_3D_HAS_RUNTIME_SHADER) && (G7_3D_HAS_RUNTIME_SHADER != 0)
+#define G7_3D_CAPS_DEFAULT             (G7_3D_CAPS_BASE_V2 | G7_3D_CAP_SM2_DYNAMIC)
+#else
+#define G7_3D_CAPS_DEFAULT             G7_3D_CAPS_BASE_V2
+#endif
 
 #define G7_3D_VDM_BARRIER_G15C         UINT32_C(0x21000960)
 #define G7_3D_VDM_STREAM_TERMINATE     UINT32_C(0xc0000000)
@@ -160,6 +191,7 @@ extern "C" {
 /* Resource & shader cache capacities */
 #define G7_3D_MAX_CACHED_RESOURCES     128u
 #define G7_3D_MAX_PINNED_SHADERS       32u
+#define G7_3D_MAX_RUNTIME_SHADERS      64u
 #define G7_3D_SHADER_BUNDLE_MAGIC      UINT32_C(0x47375332) /* "G7S2" */
 #define G7_3D_SHADER_BUNDLE_VERSION    UINT32_C(2)
 
@@ -191,6 +223,14 @@ typedef struct G7_3D_GPU_DRAW_UNIFORMS {
 
 G7_3D_STATIC_ASSERT(sizeof(G7_3D_GPU_DRAW_UNIFORMS) == 64u,
                     "G7_3D_GPU_DRAW_UNIFORMS must be 64 bytes");
+G7_3D_STATIC_ASSERT(
+    G7_3D_DRAW_TEX_TABLE_OFF -
+        (G7_3D_DRAW_UNIF_HDR_OFF + offsetof(G7_3D_GPU_DRAW_UNIFORMS, blend_pack)) == 0xC8u,
+    "blend_pack must sit at exact tex_table_va - 0xC8 for FS epilogue");
+G7_3D_STATIC_ASSERT(
+    G7_3D_DRAW_TEX_TABLE_OFF -
+        (G7_3D_DRAW_UNIF_HDR_OFF + offsetof(G7_3D_GPU_DRAW_UNIFORMS, blend_factor)) == 0xC4u,
+    "blend_factor must sit at exact tex_table_va - 0xC4 for FS epilogue");
 
 /* ============================================================================
  * 4. Encoder Structures & Pure-Integer Hardware Descriptor APIs
@@ -255,17 +295,21 @@ struct g7_render3d_zls_packet {
 };
 
 struct g7_render3d_tex_desc_params {
-    uint64_t gpu_va;         /* 0 = blank null descriptor; else 16-B aligned */
-    uint32_t kind;           /* G7_3D_TEX_KIND_2D / CUBE / VOL */
-    uint32_t fmt;            /* G7_3D_TEX_FMT_* */
+    uint64_t gpu_va;                /* 0 = blank null descriptor; else 16-B aligned */
+    uint32_t kind;                  /* G7_3D_TEX_KIND_2D / CUBE / VOL */
+    uint32_t fmt;                   /* G7_3D_TEX_FMT_* */
     uint32_t width;
     uint32_t height;
-    uint32_t depth_or_faces;
+    uint32_t depth_or_faces;        /* 1 (2D), 6 (CUBE), 1..256 (VOL) */
     uint32_t mip_levels;
-    uint32_t linear_stride_B;/* Used when linear!=0 (multiple of 16, >= width*bpp) */
-    uint8_t  linear;         /* 0 = Twiddled (required for BC1-3/mip/cube), 1 = Linear */
-    uint8_t  srgb;           /* 0 or 1 */
-    uint8_t  pad[2];
+    uint32_t linear_stride_B;       /* Used when linear!=0 (multiple of 16, >= width*bpp) */
+    uint64_t linear_layer_stride_B; /* Optional linear array layer stride (128-B aligned) */
+    uint8_t  linear;                /* 0 = GPU-tiled (2 on Gen9+, 1 on M1/M2), 1 = Linear */
+    uint8_t  srgb;                  /* 0 or 1 */
+    uint8_t  page_aligned_layers;   /* 1 iff multi-layer stride is 16 KiB aligned */
+    uint8_t  tiled_layout_val;      /* 0 -> default 2 (AGX_LAYOUT_GPU); M1/M2 HAL passes 1 */
+    uint8_t  is_rgba_order;         /* 0 = D3D9 BGRA/XRGB, 1 = raw RGBA8 (for RT BG_LOAD) */
+    uint8_t  pad[3];
 };
 
 struct g7_render3d_shader_meta {
@@ -292,11 +336,13 @@ struct g7_render3d_shader_meta {
     uint32_t fs_ioto_bytes;          /* 1..1024 */
     uint32_t bg_ioto_bytes;          /* 1..1024 */
     uint32_t eot_ioto_bytes;         /* 1..1024 */
-    uint32_t vs_ioto_reloc_off;      /* Optional LDIMM relocation offset (0 = none) */
+    uint32_t vs_ioto_reloc_off;      /* LDIMM relocation offset (active if vs_ioto_has_reloc!=0) */
     uint16_t vs_ioto_reloc_half;     /* Destination uniform half-register */
     uint16_t fs_ioto_reloc_half;
-    uint32_t fs_ioto_reloc_off;      /* Optional LDIMM relocation offset (0 = none) */
-    uint32_t pad0;
+    uint32_t fs_ioto_reloc_off;      /* LDIMM relocation offset (active if fs_ioto_has_reloc!=0) */
+    uint8_t  vs_ioto_has_reloc;      /* 1 = patch VS IOTO (supports offset +0!), 0 = legacy/none */
+    uint8_t  fs_ioto_has_reloc;      /* 1 = patch FS IOTO (supports offset +0!), 0 = legacy/none */
+    uint8_t  pad0[2];
     uint64_t bg_rsrc_spec;
     uint64_t eot_rsrc_spec;
     uint32_t vdm_state_words[7];     /* Template VDM State Update (word0 == 0x4000002e) */
@@ -306,7 +352,7 @@ struct g7_render3d_shader_program {
     uint8_t  vs_sha256[32];
     uint8_t  ps_sha256[32];
     struct g7_render3d_shader_meta meta;
-    const uint8_t *vs_code;       /* Complete AGX3B container (lead +0x380 + code) */
+    const uint8_t *vs_code;       /* Complete AGX3B container (+0x340 lead -> +0x3c0 entry) */
     uint32_t       vs_code_bytes;
     const uint8_t *fs_code;
     uint32_t       fs_code_bytes;
@@ -332,7 +378,9 @@ struct g7_render3d_bound_tex {
     uint32_t mip_levels;
     uint32_t linear_stride_B;
     uint8_t  linear;
-    uint8_t  pad[3];
+    uint8_t  page_aligned_layers;
+    uint8_t  tiled_layout_val;
+    uint8_t  pad;
 };
 
 struct g7_render3d_draw_desc {
@@ -381,7 +429,10 @@ struct g7_render3d_pass_desc {
     uint64_t color_va;         /* 16-B aligned GPU VA (< 44 bits) */
     uint32_t clear_color_enable;
     uint32_t clear_color_argb;
+    uint32_t rt_load_enable;   /* 1 when BG_LOAD preserves prior RT pixels */
+    uint32_t rt_flags;         /* G7_3D_RT_FLAG_* (e.g. SRGB) */
     uint32_t no_vertex_clustering;
+    const g7_agx_render3d_hal_t *hal; /* Optional; NULL defaults to G15C (0x6031) */
 
     struct g7_render3d_zls_config zls;
 
@@ -535,6 +586,12 @@ struct g7_render3d_status {
     uint64_t total_gpu_us;
 };
 
+/* Opaque engine context handle (singleton backed in g7_render3d_submit.c). */
+typedef struct g73d_state g7_render3d_ctx_t;
+
+/* Return the singleton active Render3D v2 engine context. */
+g7_render3d_ctx_t *g7_render3d_default_ctx(void);
+
 /* Attach the v2 3D Render Engine to an already-open VM_present session. */
 uint32_t g7_render3d_open(const struct g7_present_vm_handles *vm,
                           const struct agxw_g17_job_ops *ops,
@@ -548,6 +605,11 @@ uint32_t g7_render3d_open_from_present(const struct agxw_g17_job_ops *ops,
 
 /* Pin/attest an AGX3B VS+PS+BG+EOT shader program pair into the USC cache. */
 uint32_t g7_render3d_register_shader(const struct g7_render3d_shader_program *prog);
+uint32_t g7_render3d_register_ffp_shader(const struct g7_render3d_shader_program *prog);
+uint32_t g7_render3d_register_partial_clear_shader(const struct g7_render3d_shader_program *prog);
+uint32_t g7_render3d_install_bg_load_ioto(const uint8_t *bg_load_ioto,
+                                          uint32_t bg_load_ioto_bytes,
+                                          uint64_t bg_load_rsrc_spec);
 uint32_t g7_render3d_unregister_shader(const uint8_t vs_sha256[32],
                                        const uint8_t ps_sha256[32]);
 
@@ -559,8 +621,24 @@ uint32_t g7_render3d_mark_shared_dirty(uint32_t res_kind, uint32_t res_id,
                                        uint32_t cpu_dirty, uint32_t gpu_dirty);
 
 /* Validate and synchronously execute one guest command buffer on VM_present's
- * q_ta / q_fs queues (zero VM switches). */
+ * q_ta / q_fs queues (zero VM switches), reporting per-batch draws, GPU time,
+ * and terminal hard-fault vs recoverable soft-reject classification.
+ * Passing ctx == NULL targets the singleton active context. */
+uint32_t g7_render3d_submit_buf(g7_render3d_ctx_t *ctx,
+                                const void *cmd_buf, uint32_t cmd_bytes,
+                                uint32_t *draws_out, uint64_t *gpu_us_out,
+                                int *is_hard_fault_out);
+
+/* Convenience wrapper calling g7_render3d_submit_buf(NULL, ...). */
 uint32_t g7_render3d_submit_batch(const void *cmd_buf, uint32_t cmd_bytes);
+
+/* Soft reset: returns -1 if terminally hard-faulted (or closed/busy),
+ * otherwise drops cached dynamic resources, clears soft errors, and keeps
+ * ctx open + attested shaders intact (returns 0). */
+int      g7_render3d_reset_soft(g7_render3d_ctx_t *ctx);
+
+/* Returns 1 iff a terminal GPU hard fault is latched, 0 otherwise. */
+int      g7_render3d_is_hard_faulted(const g7_render3d_ctx_t *ctx);
 
 /* BAR2 MMIO register interface (+0x640..+0x67C). */
 uint32_t g7_render3d_mmio_read(uint32_t reg_off);

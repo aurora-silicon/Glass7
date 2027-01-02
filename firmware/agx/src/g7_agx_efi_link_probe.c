@@ -49,6 +49,20 @@ extern void g7_agx_2d_get_telemetry(uint32_t *batches, uint32_t *ops,
                                     uint32_t *sync_ops, uint32_t *faults,
                                     uint64_t *gpu_us, uint32_t *verified_pages);
 #endif
+#if defined(G7_RENDER3D) && defined(G7_AGX_MODE) && (G7_AGX_MODE == 4 || G7_AGX_MODE == 6)
+#if defined(__has_include) && __has_include("g7_render3d_bridge_api.h")
+#include "g7_render3d_bridge_api.h"
+#else
+typedef int (*g7_r3d_guest_xfer_fn)(void *ctx, uint64_t gpa, void *buf, uint32_t len, int is_write);
+extern int      g7_agx_3d_open(void *guest_ctx, g7_r3d_guest_xfer_fn xfer, uint32_t *caps_out);
+extern uint32_t g7_agx_3d_submit_batch(const void *cmd_buf, uint32_t cmd_bytes,
+                                       uint32_t *draws_out, uint64_t *gpu_us_out,
+                                       int *is_hard_fault_out);
+extern int      g7_agx_3d_reset_soft(void);
+extern int      g7_agx_3d_is_faulted(void);
+extern void     g7_agx_3d_close(void);
+#endif
+#endif
 
 /* Synthetic BSP host stubs for standalone EFI closed-link verification only. */
 void g7_agx_log(const char *phase, uint64_t a, uint64_t b, uint64_t c)
@@ -109,6 +123,20 @@ uintptr_t EfiMain(void *ImageHandle, void *SystemTable)
         rc |= (int)g7_agx_2d_sync(0u, 0u, NULL, 0u);
         rc |= (int)g7_agx_2d_is_faulted();
         g7_agx_2d_get_telemetry(NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
+#endif
+#if defined(G7_RENDER3D) && defined(G7_AGX_MODE) && (G7_AGX_MODE == 4 || G7_AGX_MODE == 6)
+        {
+            uint32_t r3d_caps = 0u;
+            uint32_t r3d_draws = 0u;
+            uint64_t r3d_gpu_us = 0u;
+            int r3d_hard_fault = 0;
+            rc |= g7_agx_3d_open(NULL, NULL, &r3d_caps);
+            rc |= (int)g7_agx_3d_submit_batch(NULL, 0u, &r3d_draws, &r3d_gpu_us, &r3d_hard_fault);
+            rc |= g7_agx_3d_reset_soft();
+            rc |= g7_agx_3d_is_faulted();
+            g7_agx_3d_close();
+            rc |= (int)(r3d_caps ^ r3d_draws ^ (uint32_t)r3d_gpu_us ^ (uint32_t)r3d_hard_fault);
+        }
 #endif
         g7_agx_stop();
         return (uintptr_t)(rc != 0 || boot_sz == 0u || job_sz == 0u || g15_sz == 0u);

@@ -108,6 +108,8 @@ typedef struct {
     D3DKMT_HANDLE      last_dst;
     D3DKMT_HANDLE      bound_rt_alloc;
     UINT32             bound_ds_id;
+    UINT8              bound_rt_srgb;
+    UINT8              bound_rt_pad[3];
     D3DKMT_HANDLE      upload_alloc[2];
     UINT32             upload_idx;
     UINT32             upload_size;
@@ -388,6 +390,7 @@ static void umd_r3d_init_device(G7_DEVICE *dev) {
         return;
     umd_zero(&dev->r3d, sizeof(dev->r3d));
     dev->r3d.next_res_id = 0x10000u; /* Disjoint from KMD low surf_id range */
+    dev->r3d.bound_rt_srgb = 0xFFu;
 
     if (!dev->adapter || (dev->adapter->render3d_caps & G7_3D_CAP_RENDER3D) == 0u)
         return;
@@ -582,6 +585,7 @@ static HRESULT umd_r3d_flush_batch(G7_DEVICE *dev) {
     dev->r3d.batch_flags = 0u;
     dev->r3d.bound_rt_alloc = 0u;
     dev->r3d.bound_ds_id = 0u;
+    dev->r3d.bound_rt_srgb = 0xFFu;
 
     /* Preserve strict draw order with Accel2D and pending 1:1 KM blts. */
     if (dev->accel2d_batch.op_count > 0u) {
@@ -786,7 +790,9 @@ static BOOLEAN umd_r3d_emit_bind_rt(G7_DEVICE *dev, G7_RESOURCE *rt, UINT rt_sub
     }
 
     D3DKMT_HANDLE rt_h = (rt_s && rt_s->has_km_alloc) ? rt_s->hAllocation : 0u;
+    UINT8 want_srgb = (dev->state.rs[D3DDDIRS_SRGBWRITEENABLE] != 0u) ? 1u : 0u;
     if (dev->r3d.bound_rt_alloc == rt_h && dev->r3d.bound_ds_id == ds_id &&
+        dev->r3d.bound_rt_srgb == want_srgb &&
         (!rt_s || !rt_s->r3d_cpu_dirty))
         return TRUE;
 
@@ -836,11 +842,13 @@ static BOOLEAN umd_r3d_emit_bind_rt(G7_DEVICE *dev, G7_RESOURCE *rt, UINT rt_sub
             return FALSE;
         rt_s->r3d_cpu_dirty = FALSE;
         rt_s->r3d_gpu_dirty = TRUE;
+        rt->r3d_cpu_ver++;
         dev->r3d.last_dst = rt_h;
     }
 
     dev->r3d.bound_rt_alloc = rt_h;
     dev->r3d.bound_ds_id = ds_id;
+    dev->r3d.bound_rt_srgb = want_srgb;
     return TRUE;
 }
 
@@ -866,6 +874,24 @@ static BOOLEAN umd_r3d_try_clear(G7_DEVICE *dev, CONST D3DDDIARG_CLEAR *pData,
 
     G7_RESOURCE *rt = clear_color ? dev->rt0 : NULL;
     G7_RESOURCE *ds = (clear_z || clear_s) ? dev->ds : NULL;
+
+    /* For depth/stencil-only clears, keep dev->rt0 bound with load_color=TRUE
+     * when it is a valid resident/unlocked 32-bit RT whose dimensions match ds,
+     * so the render pass preserves color via BG_LOAD + valid PBE EOT_STORE
+     * instead of encoding a null-color PBE pass. */
+    if (!clear_color && ds && dev->rt0 &&
+        dev->rt0_sub < dev->rt0->surf_count && !dev->rt0->is_volume &&
+        umd_is_color32_format(dev->rt0->format) &&
+        dev->ds_sub < ds->surf_count && ds->is_depth_stencil) {
+        G7_SUBRES *rs = &dev->rt0->subs[dev->rt0_sub];
+        G7_SUBRES *dss = &ds->subs[dev->ds_sub];
+        if (rs->has_km_alloc && !rs->app_locked &&
+            rs->width > 0u && rs->width <= G7_3D_MAX_WIDTH &&
+            rs->height > 0u && rs->height <= G7_3D_MAX_HEIGHT &&
+            dss->width >= rs->width && dss->height >= rs->height) {
+            rt = dev->rt0;
+        }
+    }
 
     if (rt) {
         if (dev->rt0_sub >= rt->surf_count || rt->is_volume ||
@@ -960,7 +986,7 @@ static BOOLEAN umd_r3d_try_clear(G7_DEVICE *dev, CONST D3DDDIARG_CLEAR *pData,
                          bounds.right == (LONG)target_w && bounds.bottom == (LONG)target_h;
 
     if (!umd_r3d_emit_bind_rt(dev, rt, dev->rt0_sub, ds, dev->ds_sub,
-                              full_clear ? FALSE : TRUE)) {
+                              (!clear_color || !full_clear) ? TRUE : FALSE)) {
         if (ds_sub) {
             ds_sub->r3d_cpu_dirty = TRUE;
             ds_sub->r3d_gpu_dirty = FALSE;
@@ -1182,7 +1208,7 @@ static BOOLEAN umd_r3d_build_vdecl_mask(const G7_PIPELINE_STATE *st, const G7_VL
         } else if (e->usage == D3DDECLUSAGE_NORMAL && e->usage_index == 0u) {
             if ((mask & G7_3D_VDECL_NORMAL) != 0u)
                 return FALSE;
-            if (e->type != D3DDECLTYPE_FLOAT3)
+            if (e->type != D3DDECLTYPE_FLOAT3 && e->type != D3DDECLTYPE_FLOAT4)
                 return FALSE;
             mask |= G7_3D_VDECL_NORMAL;
             norm_off = e->offset;
@@ -1256,6 +1282,15 @@ static BOOLEAN umd_r3d_build_vdecl_mask(const G7_PIPELINE_STATE *st, const G7_VL
         } else if (has_diff && n_tex > 0u && extra == 12u + n_tex * 8u) {
             exp_diff = 16u;
             exp_tex = 16u;
+        } else if (has_pos && has_norm && has_diff && extra == 20u) {
+            /* BENCH_CUBE_VERT: FLOAT4 pos + FLOAT4 norm + FLOAT4 color = 48 B */
+            exp_pos = 16u;
+            exp_norm = 16u;
+            exp_diff = 16u;
+        } else if (has_pos && n_tex > 0u && extra == 4u + n_tex * 8u) {
+            /* BENCH_TEX_VERT: FLOAT4 pos + FLOAT4 tex0 = 32 B */
+            exp_pos = 16u;
+            exp_tex = 16u;
         }
     }
 
@@ -1294,6 +1329,13 @@ static BOOLEAN umd_r3d_build_vdecl_mask(const G7_PIPELINE_STATE *st, const G7_VL
 
     *out_mask = mask;
     return TRUE;
+}
+
+static BOOLEAN umd_r3d_tex_needs_upload(const G7_RESOURCE *tex) {
+    return (tex->opened_shared || tex->subs[0].r3d_gpu_dirty ||
+            tex->r3d_gpu_ver != tex->r3d_cpu_ver || tex->r3d_res_id == 0u)
+               ? TRUE
+               : FALSE;
 }
 
 static BOOLEAN umd_r3d_pack_tex_to_staging(G7_DEVICE *dev, G7_RESOURCE *tex,
@@ -1478,20 +1520,80 @@ umd_r3d_try_draw(G7_DEVICE *dev, const G7_VLAYOUT *vl,
     if ((st->vs || st->ps) && !has_sm3 && (dev->r3d.caps & G7_3D_CAP_SM2_DYNAMIC) == 0u)
         goto sw_fallback;
 
-    /* Render3D SET_SHADER does not transport D3D9 vs_bool/ps_bool/const_i registers.
-     * Route SM 2.0 shaders with boolean/integer flow-control (if/ifc/rep/loop/callnz/breakp)
-     * to exact SW umd_sm2, keeping straight-line SM 2.0 shaders on GPU G73D. */
+    /* Render3D runtime compiler targets SM 2.0 (major == 2) straight-line shaders
+     * without boolean/integer flow-control (SET_SHADER does not transport bool/const_i).
+     * Route SM 1.x shaders (major < 2) and flow-control SM 2.0 shaders cleanly to SW. */
     if (!has_sm3) {
-        if (st->vs &&
-            ((st->vs->program.info.flags & G7_SM2_FLAG_HAS_FLOW) != 0u ||
-             st->vs->program.info.bool_read_mask != 0u ||
-             umd_r3d_shader_has_flow_control(st->vs->raw_code, st->vs->raw_words)))
+        if (st->vs) {
+            UINT32 vs_maj = (st->vs->raw_code && st->vs->raw_words >= 1u)
+                                ? ((st->vs->raw_code[0] >> 8u) & 0xFFu)
+                                : 0u;
+            if (vs_maj < 2u ||
+                (st->vs->program.info.flags & G7_SM2_FLAG_HAS_FLOW) != 0u ||
+                st->vs->program.info.bool_read_mask != 0u ||
+                umd_r3d_shader_has_flow_control(st->vs->raw_code, st->vs->raw_words))
+                goto sw_fallback;
+        }
+        if (st->ps) {
+            UINT32 ps_maj = (st->ps->raw_code && st->ps->raw_words >= 1u)
+                                ? ((st->ps->raw_code[0] >> 8u) & 0xFFu)
+                                : 0u;
+            if (ps_maj < 2u ||
+                (st->ps->program.info.flags & G7_SM2_FLAG_HAS_FLOW) != 0u ||
+                st->ps->program.info.bool_read_mask != 0u ||
+                umd_r3d_shader_has_flow_control(st->ps->raw_code, st->ps->raw_words))
+                goto sw_fallback;
+        }
+    }
+
+    /* Check FFP capability gate when no pixel shader is bound:
+     * G73D FFP implements single-stage diffuse and stage-0 texture (SELECTARG1 /
+     * MODULATE with DIFFUSE/TEXTURE). Legacy multi-stage FFP TSS graphs (multi_ff,
+     * eight_ff) and FFP SPECULARENABLE cleanly decline to the software rasterizer. */
+    if (!st->ps) {
+        if (st->rs[D3DDDIRS_SPECULARENABLE] != 0u)
             goto sw_fallback;
-        if (st->ps &&
-            ((st->ps->program.info.flags & G7_SM2_FLAG_HAS_FLOW) != 0u ||
-             st->ps->program.info.bool_read_mask != 0u ||
-             umd_r3d_shader_has_flow_control(st->ps->raw_code, st->ps->raw_words)))
+        if (st->tss[1][D3DDDITSS_COLOROP] != D3DTOP_DISABLE ||
+            st->tss[1][D3DDDITSS_ALPHAOP] != D3DTOP_DISABLE)
             goto sw_fallback;
+        if ((st->tss[0][D3DDDITSS_TEXCOORDINDEX] & 0xFFFFu) != 0u)
+            goto sw_fallback;
+        {
+            UINT cop  = st->tss[0][D3DDDITSS_COLOROP];
+            UINT ca1  = st->tss[0][D3DDDITSS_COLORARG1];
+            UINT ca2  = st->tss[0][D3DDDITSS_COLORARG2];
+            UINT aop  = st->tss[0][D3DDDITSS_ALPHAOP];
+            UINT aa1  = st->tss[0][D3DDDITSS_ALPHAARG1];
+            UINT aa2  = st->tss[0][D3DDDITSS_ALPHAARG2];
+            BOOLEAN has_t0 = (cop != D3DTOP_DISABLE && st->textures[0] != NULL) ? TRUE : FALSE;
+            if (!has_t0) {
+                BOOLEAN cop_ok = (cop == D3DTOP_DISABLE) ||
+                                 (cop == D3DTOP_SELECTARG1 && ca1 == D3DTA_DIFFUSE) ||
+                                 (cop == D3DTOP_SELECTARG2 && ca2 == D3DTA_DIFFUSE) ||
+                                 (cop == D3DTOP_MODULATE &&
+                                  (ca1 == D3DTA_DIFFUSE || ca2 == D3DTA_DIFFUSE));
+                BOOLEAN aop_ok = (aop == D3DTOP_DISABLE) ||
+                                 (aop == D3DTOP_SELECTARG1 && aa1 == D3DTA_DIFFUSE) ||
+                                 (aop == D3DTOP_SELECTARG2 && aa2 == D3DTA_DIFFUSE) ||
+                                 (aop == D3DTOP_MODULATE &&
+                                  (aa1 == D3DTA_DIFFUSE || aa2 == D3DTA_DIFFUSE));
+                if (!cop_ok || !aop_ok)
+                    goto sw_fallback;
+            } else {
+                BOOLEAN cop_ok = (cop == D3DTOP_SELECTARG1 && ca1 == D3DTA_TEXTURE) ||
+                                 (cop == D3DTOP_MODULATE &&
+                                  ((ca1 == D3DTA_TEXTURE && ca2 == D3DTA_DIFFUSE) ||
+                                   (ca1 == D3DTA_DIFFUSE && ca2 == D3DTA_TEXTURE)));
+                BOOLEAN aop_ok = (aop == D3DTOP_DISABLE) ||
+                                 (aop == D3DTOP_SELECTARG1 &&
+                                  (aa1 == D3DTA_TEXTURE || aa1 == D3DTA_DIFFUSE)) ||
+                                 (aop == D3DTOP_MODULATE &&
+                                  ((aa1 == D3DTA_TEXTURE && aa2 == D3DTA_DIFFUSE) ||
+                                   (aa1 == D3DTA_DIFFUSE && aa2 == D3DTA_TEXTURE)));
+                if (!cop_ok || !aop_ok)
+                    goto sw_fallback;
+            }
+        }
     }
 
     /* Check rasterizer / blend state support. (D3DRS_TWOSIDEDSTENCILMODE is lowered
@@ -1685,7 +1787,14 @@ umd_r3d_try_draw(G7_DEVICE *dev, const G7_VLAYOUT *vl,
             if (has_sm3) { *out_hr = D3DDDIERR_NOTAVAILABLE; return TRUE; }
             goto sw_fallback;
         }
-        if (tex->r3d_gpu_ver != tex->r3d_cpu_ver || tex->r3d_res_id == 0u) {
+        BOOLEAN dup = FALSE;
+        for (UINT prev = 0u; prev < s; ++prev) {
+            if ((active_tex_mask & (1u << prev)) != 0u && st->textures[prev] == tex) {
+                dup = TRUE;
+                break;
+            }
+        }
+        if (!dup && umd_r3d_tex_needs_upload(tex)) {
             UINT64 tb = 0ull;
             UINT32 tk = tex->is_cubemap ? G7_3D_TEX_KIND_CUBE : G7_3D_TEX_KIND_2D;
             UINT32 mips = tex->mip_levels ? tex->mip_levels : 1u;
@@ -1806,9 +1915,10 @@ umd_r3d_try_draw(G7_DEVICE *dev, const G7_VLAYOUT *vl,
         }
         if (dup)
             continue;
+        BOOLEAN need_upload = umd_r3d_tex_needs_upload(tex);
         if (tex->r3d_res_id == 0u)
             tex->r3d_res_id = umd_r3d_alloc_res_id(dev);
-        if (tex->r3d_gpu_ver != tex->r3d_cpu_ver) {
+        if (need_upload) {
             UINT32 tk = tex->is_cubemap ? G7_3D_TEX_KIND_CUBE : G7_3D_TEX_KIND_2D;
             UINT32 tfmt = umd_r3d_map_tex_fmt(tex->format);
             if (!umd_r3d_pack_tex_to_staging(dev, tex, tk, tfmt, &tex_soff[s], &tex_tbytes[s])) {
